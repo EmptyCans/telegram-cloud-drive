@@ -1,5 +1,5 @@
 import { createMediaPreview } from "./media-preview.js";
-import { isDocumentPreview, previewType } from "./media-types.js";
+import { previewType } from "./media-types.js";
 import { observeCovers } from "./media-covers.js";
 import { fileIcon } from "./file-icons.js";
 import { formatEntryDate, formatEntryKind, formatEntrySize } from "./entry-format.js";
@@ -12,6 +12,8 @@ localizeDrive();
 const code = location.pathname.match(/^\/s\/([a-zA-Z0-9_-]{12})$/)?.[1];
 let folder = new URLSearchParams(location.search).get("folder");
 const form = $("inbox-form");
+const note = $("inbox-note");
+const sendNote = $("inbox-send-note");
 const panel = $("inbox-panel");
 const input = $("inbox-files");
 const submit = $("inbox-submit");
@@ -26,8 +28,8 @@ let maxUploadMiB;
 let listing = 0;
 let query = "";
 let fileType = "";
-let sort = $("inbox-sort").value;
 let navigating = false;
+let searchTimer;
 let treeSnapshot;
 
 let stopCovers;
@@ -76,21 +78,31 @@ async function downloadFile(item) {
   }
 }
 
-const preview = createMediaPreview($("inbox-preview"), async (item, _type, signal) =>
-  (await request(fileAddress(item), { signal })).blob(), downloadFile, translate);
+function previewAddress(item) {
+  const url = new URL(location.pathname, location.origin);
+  url.searchParams.set("file", item.id);
+  return url.href;
+}
+
+const preview = createMediaPreview($("inbox-preview"), {
+  load: async (item, _type, signal) => (await request(fileAddress(item), { signal })).blob(),
+  download: downloadFile,
+  address: previewAddress,
+  openTab: item => window.open(previewAddress(item), "_blank", "noopener,noreferrer"),
+  translate
+});
 
 function renderEntry(item, entries) {
   const row = document.createElement("li");
   const isFolder = item.kind === "folder";
   const type = previewType(item);
-  const documentPreview = !isFolder && isDocumentPreview(type);
-  const open = document.createElement(!isFolder && !documentPreview && type ? "button" : "a");
+  const open = document.createElement(isFolder ? "a" : "button");
   open.className = "inbox-tile";
   open.title = item.name;
   const icon = document.createElement("span");
   icon.className = "inbox-icon " + (isFolder ? "icon-folder" : "inbox-file-art");
   if (!isFolder) icon.append(fileIcon(item.name, type));
-  if (!isFolder && !documentPreview && (type?.startsWith("image/") || type?.startsWith("video/"))) {
+  if (!isFolder && (type?.startsWith("image/") || type?.startsWith("video/"))) {
     icon.dataset.coverType = type;
     icon.dataset.coverSource = fileAddress(item);
   }
@@ -149,17 +161,9 @@ function renderEntry(item, entries) {
   if (isFolder) {
     open.href = folderAddress(item.id);
     open.dataset.folderLink = "";
-  } else if (documentPreview || type) {
-    if (documentPreview) {
-      const url = new URL(location.pathname, location.origin);
-      url.searchParams.set("file", item.id);
-      open.href = url.href;
-      open.target = "_blank";
-      open.rel = "noopener noreferrer";
-    } else {
-      open.type = "button";
-      open.addEventListener("click", () => preview(item, entries));
-    }
+  } else {
+    open.type = "button";
+    open.addEventListener("click", () => preview(item, entries));
     const download = document.createElement("a");
     download.className = "inbox-download";
     download.href = fileAddress(item);
@@ -167,12 +171,8 @@ function renderEntry(item, entries) {
     localizeValue(download, () => translate("下载"));
     bindDownload(download);
     row.append(download);
-  } else {
-    open.href = fileAddress(item);
-    open.download = item.name;
-    bindDownload(open);
+    row.append(feedback);
   }
-  if (!isFolder) row.append(feedback);
   return row;
 }
 
@@ -190,11 +190,29 @@ function renderBreadcrumbs(data) {
     link.href = folderAddress(id === data.rootId ? null : id);
     link.dataset.folderLink = "";
     link.textContent = item.name;
+    link.title = item.name;
     crumb.append(link);
     ancestors.push(crumb);
     if (id === data.rootId) break;
   }
-  path.replaceChildren(...ancestors.reverse(), current);
+  ancestors.reverse();
+  if (ancestors.length < 3) {
+    path.replaceChildren(...ancestors, current);
+    return;
+  }
+
+  const collapsed = document.createElement("li");
+  const menu = document.createElement("details");
+  menu.className = "inbox-path-menu";
+  const trigger = document.createElement("summary");
+  trigger.textContent = "…";
+  localizeValue(trigger, () => translate("上级目录"), "@aria-label");
+  const links = document.createElement("div");
+  links.className = "action-panel";
+  links.append(...ancestors.slice(1).map(crumb => crumb.firstElementChild));
+  menu.append(trigger, links);
+  collapsed.append(menu);
+  path.replaceChildren(ancestors[0], collapsed, current);
 }
 
 function renderFolderTree(data) {
@@ -271,12 +289,12 @@ function renderFolderTree(data) {
   $("inbox-sidebar").hidden = false;
 }
 
-async function loadFolder(target = folder, offsetPage = page, historyMode, filters = { query, sort, fileType }) {
+async function loadFolder(target = folder, offsetPage = page, historyMode, filters = { query, fileType }) {
   const sequence = ++listing;
   let data;
   try {
     const response = await request(folderQuery({
-      offset: offsetPage * pageSize, q: filters.query, sort: filters.sort, type: filters.fileType
+      offset: offsetPage * pageSize, q: filters.query, sort: "created-desc", type: filters.fileType
     }, target));
     data = await response.json();
   } catch (error) {
@@ -285,21 +303,22 @@ async function loadFolder(target = folder, offsetPage = page, historyMode, filte
   }
   if (sequence !== listing) return;
   if (historyMode === "push") history.pushState(null, "", folderAddress(target));
-  if (folder !== target || page !== offsetPage || query !== filters.query || sort !== filters.sort || fileType !== filters.fileType) {
+  if (folder !== target || page !== offsetPage || query !== filters.query || fileType !== filters.fileType) {
     panel.querySelector(".file-scroll").scrollTop = 0;
   }
-  ({ query, sort, fileType } = filters);
-  $("inbox-query").value = query;
-  $("inbox-type").value = fileType;
-  $("inbox-sort").value = sort;
+  ({ query, fileType } = filters);
+  if (historyMode) {
+    $("inbox-query").value = query;
+    $("inbox-type").value = fileType;
+  }
   folder = target;
   page = offsetPage;
   maxUploadMiB = data.maxUploadMiB;
   document.title = data.name;
   $("inbox-title").textContent = data.name;
+  $("inbox-title").title = data.name;
   renderBreadcrumbs(data);
   if (data.folders) renderFolderTree(data);
-  localizeValue($("inbox-limit"), () => translate("单个文件不超过 {limit} MiB", { limit: maxUploadMiB }));
   const grid = $("inbox-entries");
   stopCovers?.();
   grid.replaceChildren(...data.entries.map(item => renderEntry(item, data.entries)));
@@ -311,18 +330,17 @@ async function loadFolder(target = folder, offsetPage = page, historyMode, filte
   $("inbox-next").disabled = !data.hasMore;
   localizeValue($("inbox-page"), () => translate("第 {page} 页", { page: page + 1 }));
   form.hidden = false;
-  viewSwitch.hidden = false;
   $("inbox-search").hidden = false;
-  $("inbox-list-toolbar").hidden = false;
 }
 
 async function navigateFolder(target, historyMode) {
+  clearTimeout(searchTimer);
   navigating = true;
   const loading = $("inbox-folder-loading");
   loading.hidden = false;
   const expected = listing + 1;
   try {
-    await loadFolder(target, 0, historyMode, { query: "", sort, fileType: "" });
+    await loadFolder(target, 0, historyMode, { query: "", fileType: "" });
   } catch (error) {
     if (historyMode === "pop") history.replaceState(null, "", folderAddress(folder));
     clearLocalizedValue(status);
@@ -353,9 +371,7 @@ function folderError(error) {
   if (error.status === 404) {
     $("inbox-sidebar").hidden = true;
     form.hidden = true;
-    viewSwitch.hidden = true;
     $("inbox-search").hidden = true;
-    $("inbox-list-toolbar").hidden = true;
     stopCovers?.();
     $("inbox-entries").replaceChildren();
     $("inbox-empty").hidden = $("inbox-pagination").hidden = true;
@@ -373,6 +389,12 @@ async function createFolder(name, target = folder) {
 
 function setUploadBusy(busy) {
   input.disabled = directoryInput.disabled = submit.disabled = chooseDirectory.disabled = mkdir.disabled = busy;
+  note.readOnly = busy;
+  updateSendNote();
+}
+
+function updateSendNote() {
+  sendNote.disabled = submit.disabled || !note.value.trim();
 }
 
 async function uploadItems(items) {
@@ -428,16 +450,52 @@ async function uploadItems(items) {
     progress.hidden = true;
     setUploadBusy(false);
   }
+  return completed;
 }
+
+note.addEventListener("input", updateSendNote);
+form.addEventListener("submit", async event => {
+  event.preventDefault();
+  if (sendNote.disabled || form.hidden || navigating) return;
+  const timestamp = new Date().toISOString().replaceAll(":", "-");
+  const file = new File([note.value], timestamp + ".txt", { type: "text/plain" });
+  if (await uploadItems([{ file, path: [] }])) {
+    note.value = "";
+    updateSendNote();
+  }
+});
 
 function uploadFiles(files) {
   if (files.length) void uploadItems(files.map(file => ({ file, path: [] })));
 }
 
-submit.addEventListener("click", () => input.click());
+const uploadOptions = $("inbox-upload-options");
+const uploadTrigger = uploadOptions.querySelector("summary");
+function openUploadPicker(picker) {
+  uploadOptions.open = false;
+  uploadTrigger.focus();
+  picker.click();
+}
+document.addEventListener("click", event => {
+  if (!uploadOptions.contains(event.target)) uploadOptions.open = false;
+  const pathMenu = $("inbox-path").querySelector("details[open]");
+  if (pathMenu && (!pathMenu.contains(event.target) || event.target.closest("a"))) pathMenu.open = false;
+});
+$("inbox-path").addEventListener("keydown", event => {
+  const menu = event.target.closest(".inbox-path-menu[open]");
+  if (!menu || event.key !== "Escape") return;
+  menu.open = false;
+  menu.querySelector("summary").focus();
+});
+uploadOptions.addEventListener("keydown", event => {
+  if (event.key !== "Escape" || !uploadOptions.open) return;
+  uploadOptions.open = false;
+  uploadTrigger.focus();
+});
+submit.addEventListener("click", () => openUploadPicker(input));
 input.addEventListener("change", () => uploadFiles(Array.from(input.files)));
 chooseDirectory.hidden = !("webkitdirectory" in directoryInput);
-chooseDirectory.addEventListener("click", () => directoryInput.click());
+chooseDirectory.addEventListener("click", () => openUploadPicker(directoryInput));
 directoryInput.addEventListener("change", () => {
   const items = selectedDirectoryItems(directoryInput.files);
   if (items.length) void uploadItems(items);
@@ -457,7 +515,6 @@ mkdir.addEventListener("click", async () => {
     setUploadBusy(false);
   }
 });
-form.addEventListener("submit", (event) => event.preventDefault());
 document.addEventListener("paste", (event) => {
   if (form.hidden || $("inbox-preview").open) return;
   const files = pastedFiles(event);
@@ -490,9 +547,10 @@ window.addEventListener("drop", (event) => {
 });
 
 function applyFilters() {
-  if (navigating || submit.disabled) return;
+  clearTimeout(searchTimer);
+  if (navigating || submit.disabled || form.hidden) return;
   loadFolder(folder, 0, undefined, {
-    query: $("inbox-query").value.trim(), sort: $("inbox-sort").value, fileType: $("inbox-type").value
+    query: $("inbox-query").value.trim(), fileType: $("inbox-type").value
   }).catch(folderError);
 }
 
@@ -500,10 +558,15 @@ $("inbox-search").addEventListener("submit", event => {
   event.preventDefault();
   applyFilters();
 });
+function scheduleSearch() {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(applyFilters, 250);
+}
 $("inbox-query").addEventListener("input", event => {
-  if (!event.target.value && query) applyFilters();
+  if (!event.isComposing) scheduleSearch();
 });
-$("inbox-sort").addEventListener("change", applyFilters);
+$("inbox-query").addEventListener("compositionstart", () => clearTimeout(searchTimer));
+$("inbox-query").addEventListener("compositionend", scheduleSearch);
 $("inbox-type").addEventListener("change", applyFilters);
 
 $("inbox-previous").addEventListener("click", () => {

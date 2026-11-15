@@ -1,5 +1,5 @@
 import { createMediaPreview } from "./media-preview.js";
-import { isDocumentPreview, previewType } from "./media-types.js";
+import { previewType } from "./media-types.js";
 import { observeCovers } from "./media-covers.js";
 import { fileIcon } from "./file-icons.js";
 import { language, localizeDrive, localizeValue, translate } from "./drive-i18n.js";
@@ -8,6 +8,10 @@ import { bindViewSwitch } from "./view-switch.js";
 import { droppedItems, pastedFiles, selectedDirectoryItems, showUploadProgress, uploadDirectories, uploadFile } from "./uploads.js";
 
 const $ = (id) => document.getElementById(id);
+const uploadForm = $("upload-form");
+const uploadNote = $("upload-note");
+const sendNote = $("send-note");
+const searchForm = $("search");
 localizeDrive();
 const MiB = 1024 * 1024;
 const pageSize = 50;
@@ -22,6 +26,7 @@ let page = 0;
 let query = "";
 let tag = "";
 let fileType = "";
+let searchTimer;
 let listing = 0;
 let uploading = false;
 
@@ -114,9 +119,7 @@ function loggedOut() {
   folderIndex.clear();
   expandedFolders.clear();
   setBranchExpanded($("root-toggle"), $("folder-tree"), "", true);
-  page = 0;
-  query = tag = fileType = "";
-  $("search").reset();
+  resetFilters();
   stopCovers?.();
   stopCovers = undefined;
   $("entries").replaceChildren();
@@ -144,9 +147,10 @@ async function loggedIn() {
 }
 
 function resetFilters() {
+  clearTimeout(searchTimer);
   query = tag = fileType = "";
   page = 0;
-  $("search").reset();
+  searchForm.reset();
 }
 
 async function goRoot() {
@@ -357,30 +361,37 @@ async function download(item) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function openDocument(item, type) {
-  const tab = window.open("about:blank", "_blank");
-  if (!tab) throw new Error(translate("浏览器拦截了新标签页，请允许弹出窗口后重试。"));
-  tab.opener = null;
+function previewAddress(item) {
   if (item.share_code && !shareExpired(item)) {
-    tab.location.replace(shareAddress(item));
-    return;
+    return shareAddress(item);
   }
   const sharedFolder = folderPath(item.parent_id).findLast((folder) => folder.share_code && !shareExpired(folder));
   if (sharedFolder) {
     const url = new URL(shareAddress(sharedFolder));
     url.searchParams.set("file", item.id);
-    tab.location.replace(url);
-    return;
+    return url.href;
   }
-  tab.sessionStorage.setItem("cloud-drive-token", token);
   const url = new URL("/html-preview", location.origin);
   url.searchParams.set("id", item.id);
-  if (type === "application/pdf") url.searchParams.set("type", "pdf");
-  tab.location.replace(url);
+  return url.href;
 }
 
-const preview = createMediaPreview($("preview-dialog"), (item, type, signal) =>
-  api(itemPath(item) + (type.startsWith("image/") ? "/preview" : "/download"), { signal }, "blob"), download, translate);
+function openPreviewTab(item) {
+  const address = previewAddress(item);
+  const tab = window.open("about:blank", "_blank");
+  if (!tab) throw new Error(translate("浏览器拦截了新标签页，请允许弹出窗口后重试。"));
+  tab.opener = null;
+  if (new URL(address).pathname === "/html-preview") tab.sessionStorage.setItem("cloud-drive-token", token);
+  tab.location.replace(address);
+}
+
+const preview = createMediaPreview($("preview-dialog"), {
+  load: (item, type, signal) => api(itemPath(item) + (type.startsWith("image/") ? "/preview" : "/download"), { signal }, "blob"),
+  download,
+  address: previewAddress,
+  openTab: openPreviewTab,
+  translate
+});
 
 function shareExpired(item) {
   return !!item.share_expires_at && Date.parse(item.share_expires_at) <= Date.now();
@@ -582,9 +593,7 @@ async function runBatch(items, label, operation) {
 function renderItem(item, entries) {
   const folder = item.kind === "folder";
   const type = previewType(item);
-  const openPreview = isDocumentPreview(type)
-    ? () => openDocument(item, type)
-    : type ? () => preview(item, entries) : null;
+  const openPreview = () => preview(item, entries);
   const li = document.createElement("li");
   const check = document.createElement("input");
   check.type = "checkbox";
@@ -636,7 +645,7 @@ function renderItem(item, entries) {
   }
   const name = document.createElement("div");
   name.className = "entry-name";
-  const open = button(item.name, folder ? () => openFolder(item) : openPreview ?? (() => download(item)));
+  const open = button(item.name, folder ? () => openFolder(item) : openPreview);
   open.className = "entry-title";
   open.title = item.name;
   const titleText = document.createElement("span");
@@ -689,11 +698,11 @@ function renderItem(item, entries) {
     if (extension) {
       const badge = document.createElement("span");
       badge.className = "entry-extension";
-      badge.textContent = badge.title = "." + extension.toLowerCase();
+      badge.textContent = badge.title = extension.toUpperCase();
       actions.append(badge);
     }
     actions.append(localizedButton("下载", () => download(item)));
-    if (openPreview) menu.append(localizedButton("预览", openPreview));
+    menu.append(localizedButton("预览", openPreview));
   }
   if (item.share_code) {
     if (!shareExpired(item)) menu.append(localizedButton("复制链接", () => copyShare(item)));
@@ -719,20 +728,18 @@ function renderItem(item, entries) {
   menu.addEventListener("click", () => { details.open = false; });
   actions.append(details);
   li.append(tile, name, actions);
-  if (folder || openPreview) {
-    li.classList.add("entry-openable");
-    li.addEventListener("click", (event) => {
-      if (event.target === check || open.hidden || open.contains(event.target) || actions.contains(event.target)) return;
-      open.click();
-    });
-  }
+  li.classList.add("entry-openable");
+  li.addEventListener("click", (event) => {
+    if (event.target === check || open.hidden || open.contains(event.target) || actions.contains(event.target)) return;
+    open.click();
+  });
   return li;
 }
 
 async function refresh(focus = null) {
   const sequence = ++listing;
   const params = new URLSearchParams({
-    parent: currentFolder(), q: query, tag, type: fileType, sort: $("sort").value, offset: page * pageSize
+    parent: currentFolder(), q: query, tag, type: fileType, sort: "created-desc", offset: page * pageSize
   });
   if (focus) params.set("focus", focus);
   const result = await api("/api/entries?" + params);
@@ -761,6 +768,7 @@ async function refresh(focus = null) {
     localizeValue(label, () => " / " + translate("全局搜索"), "data");
     crumbs.append(label);
   }
+  crumbs.scrollLeft = crumbs.scrollWidth;
   const entries = $("entries");
   stopCovers?.();
   visibleEntries = result.entries;
@@ -774,7 +782,7 @@ async function refresh(focus = null) {
     row?.querySelector(".entry-title").focus({ preventScroll: true });
   }
   $("empty").hidden = result.entries.length > 0;
-  localizeValue($("empty-message"), () => query || tag || fileType ? translate("没有符合条件的项目。") : translate("拖放或粘贴文件，或点击「上传文件」。"));
+  localizeValue($("empty-message"), () => query || tag || fileType ? translate("没有符合条件的项目。") : translate("这个文件夹还没有文件。"));
   $("pagination").hidden = !page && !result.hasMore;
   $("previous").disabled = page === 0;
   $("next").disabled = !result.hasMore;
@@ -785,14 +793,24 @@ function upload(files) {
   if (files.length) return uploadItems(files.map(file => ({ file, path: [] })));
 }
 
+function updateSendNote() {
+  sendNote.disabled = uploading || !uploadNote.value.trim();
+}
+
+function setUploadBusy(busy) {
+  uploading = busy;
+  $("choose-files").disabled = $("choose-directory").disabled = busy;
+  uploadNote.readOnly = busy;
+  updateSendNote();
+}
+
 async function uploadItems(items, parent = currentFolder()) {
   if (!token) return;
   if (uploading) {
     notice(translate("正在上传其他文件，请等待当前批次完成。"));
     return;
   }
-  uploading = true;
-  $("choose-files").disabled = $("choose-directory").disabled = true;
+  setUploadBusy(true);
   const failures = [];
   let completed = 0;
   let created = 0;
@@ -828,17 +846,33 @@ async function uploadItems(items, parent = currentFolder()) {
         if (!token) throw error;
       }
     }
-    if (created) await loadFolderTree();
-    if (completed || created) await refresh();
     const summary = [translate("已上传 {done}/{total} 个文件", { done: completed, total })];
     if (created) summary.push(translate("已创建 {count} 个文件夹", { count: created }));
     notice([...summary, ...failures].join("\n"), failures.length > 0);
+    try {
+      if (created) await loadFolderTree();
+      if (completed || created) await refresh();
+    } catch (error) {
+      notice(error.message, true);
+    }
+    return completed;
   } finally {
     progress.hidden = true;
-    uploading = false;
-    $("choose-files").disabled = $("choose-directory").disabled = false;
+    setUploadBusy(false);
   }
 }
+
+uploadNote.addEventListener("input", updateSendNote);
+uploadForm.addEventListener("submit", action(async event => {
+  event.preventDefault();
+  if (sendNote.disabled) return;
+  const timestamp = new Date().toISOString().replaceAll(":", "-");
+  const file = new File([uploadNote.value], timestamp + ".txt", { type: "text/plain" });
+  if (await upload([file])) {
+    uploadNote.value = "";
+    updateSendNote();
+  }
+}));
 
 $("batch-toggle").addEventListener("click", () => {
   const enabled = $("batch-toolbar").hidden;
@@ -928,20 +962,28 @@ document.addEventListener("keydown", (event) => {
     menu.open = false;
   }
 });
-$("search").addEventListener("submit", action(async (event) => {
+searchForm.addEventListener("submit", action(async (event) => {
   event.preventDefault();
-  const form = new FormData(event.target);
+  clearTimeout(searchTimer);
+  const form = new FormData(searchForm);
   query = form.get("q").trim();
   tag = form.get("tag").trim();
   fileType = form.get("type");
   page = 0;
   await refresh();
 }));
-$("file-type").addEventListener("change", () => $("search").requestSubmit());
-$("sort").addEventListener("change", action(async () => {
-  page = 0;
-  await refresh();
-}));
+function scheduleSearch() {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => searchForm.requestSubmit(), 250);
+}
+for (const input of searchForm.querySelectorAll('input[type="search"]')) {
+  input.addEventListener("input", event => {
+    if (!event.isComposing) scheduleSearch();
+  });
+  input.addEventListener("compositionstart", () => clearTimeout(searchTimer));
+  input.addEventListener("compositionend", scheduleSearch);
+}
+$("file-type").addEventListener("change", () => searchForm.requestSubmit());
 $("new-folder").addEventListener("click", action(async () => {
   const name = prompt(translate("目录名称"));
   if (name === null) return;
@@ -952,10 +994,16 @@ $("new-folder").addEventListener("click", action(async () => {
 }));
 $("previous").addEventListener("click", action(async () => { page -= 1; await refresh(); }));
 $("next").addEventListener("click", action(async () => { page += 1; await refresh(); }));
-$("choose-files").addEventListener("click", () => $("file-input").click());
+const uploadOptions = $("upload-options");
+function openUploadPicker(input) {
+  uploadOptions.open = false;
+  uploadOptions.querySelector("summary").focus();
+  input.click();
+}
+$("choose-files").addEventListener("click", () => openUploadPicker($("file-input")));
 const directoryInput = $("directory-input");
 $("choose-directory").hidden = !("webkitdirectory" in directoryInput);
-$("choose-directory").addEventListener("click", () => directoryInput.click());
+$("choose-directory").addEventListener("click", () => openUploadPicker(directoryInput));
 directoryInput.addEventListener("change", action(async () => {
   const items = selectedDirectoryItems(directoryInput.files);
   directoryInput.value = "";
@@ -981,7 +1029,8 @@ $("manager").addEventListener("dragover", (event) => {
   if (draggedItem || !event.dataTransfer.types.includes("Files")) return;
   event.preventDefault();
   event.dataTransfer.dropEffect = uploading ? "none" : "copy";
-  showUploadTarget(uploading ? undefined : folderUnderPointer(event) ?? $("drop-zone"));
+  const target = folderUnderPointer(event) ?? event.target.closest("#upload-form") ?? $("drop-zone");
+  showUploadTarget(uploading ? undefined : target);
 });
 $("manager").addEventListener("dragleave", (event) => {
   if (!$("manager").contains(event.relatedTarget)) showUploadTarget(undefined);
