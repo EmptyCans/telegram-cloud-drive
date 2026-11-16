@@ -1,11 +1,12 @@
 import { createMediaPreview } from "./media-preview.js";
+import "./notifications.js";
 import { previewType } from "./media-types.js";
 import { observeCovers } from "./media-covers.js";
 import { fileIcon } from "./file-icons.js";
 import { language, localizeDrive, localizeValue, translate } from "./drive-i18n.js";
 import { formatEntryDate, entryExtension, formatEntryKind, formatEntrySize } from "./entry-format.js";
 import { bindViewSwitch } from "./view-switch.js";
-import { droppedItems, pastedFiles, selectedDirectoryItems, showUploadProgress, uploadDirectories, uploadFile } from "./uploads.js";
+import { createUploadFeedback, droppedItems, pastedFiles, selectedDirectoryItems, uploadDirectories, uploadFile } from "./uploads.js";
 
 const $ = (id) => document.getElementById(id);
 const uploadForm = $("upload-form");
@@ -120,7 +121,7 @@ function loggedOut() {
   expandedFolders.clear();
   setBranchExpanded($("root-toggle"), $("folder-tree"), "", true);
   resetFilters();
-  stopCovers?.();
+  stopCovers?.disconnect();
   stopCovers = undefined;
   $("entries").replaceChildren();
   $("folder-tree").replaceChildren();
@@ -141,8 +142,7 @@ async function loggedIn() {
   $("login").hidden = true;
   $("notice").textContent = "";
   $("manager").hidden = $("account-actions").hidden = false;
-  await loadFolderTree();
-  await refresh();
+  await refresh(null, loadFolderTree());
   await showLinksView();
 }
 
@@ -150,7 +150,9 @@ function resetFilters() {
   clearTimeout(searchTimer);
   query = tag = fileType = "";
   page = 0;
+  const sort = searchForm.elements.sort.value;
   searchForm.reset();
+  searchForm.elements.sort.value = sort;
 }
 
 async function goRoot() {
@@ -736,13 +738,13 @@ function renderItem(item, entries) {
   return li;
 }
 
-async function refresh(focus = null) {
+async function refresh(focus = null, folderTree = null) {
   const sequence = ++listing;
   const params = new URLSearchParams({
-    parent: currentFolder(), q: query, tag, type: fileType, sort: "created-desc", offset: page * pageSize
+    parent: currentFolder(), q: query, tag, type: fileType, sort: searchForm.elements.sort.value, offset: page * pageSize
   });
   if (focus) params.set("focus", focus);
-  const result = await api("/api/entries?" + params);
+  const [result] = await Promise.all([api("/api/entries?" + params), folderTree]);
   if (sequence !== listing) return;
   if (focus) page = Math.floor(result.offset / pageSize);
   selectTreeFolder();
@@ -770,7 +772,7 @@ async function refresh(focus = null) {
   }
   crumbs.scrollLeft = crumbs.scrollWidth;
   const entries = $("entries");
-  stopCovers?.();
+  stopCovers?.disconnect();
   visibleEntries = result.entries;
   entries.replaceChildren(...visibleEntries.map(item => renderItem(item, visibleEntries)));
   updateBatchControls();
@@ -815,7 +817,7 @@ async function uploadItems(items, parent = currentFolder()) {
   let completed = 0;
   let created = 0;
   let index = 0;
-  const progress = $("upload-progress");
+  const feedback = createUploadFeedback($("upload-progress"), translate);
   const ensurePath = uploadDirectories(parent, async (name, target) => {
     const { id } = await api("/api/folders", { method: "POST", json: { name, parent: target || null } });
     created += 1;
@@ -837,7 +839,7 @@ async function uploadItems(items, parent = currentFolder()) {
         }
         const target = await ensurePath(path);
         const params = new URLSearchParams({ parent: target, name: file.name });
-        const updateProgress = showUploadProgress(progress, file, position, total, translate);
+        const updateProgress = feedback.progress(file, position, total);
         await uploadFile("/api/upload?" + params, file, { Authorization: "Bearer " + token }, updateProgress, language === "zh" ? null : translate);
         completed += 1;
       } catch (error) {
@@ -849,6 +851,7 @@ async function uploadItems(items, parent = currentFolder()) {
     const summary = [translate("已上传 {done}/{total} 个文件", { done: completed, total })];
     if (created) summary.push(translate("已创建 {count} 个文件夹", { count: created }));
     notice([...summary, ...failures].join("\n"), failures.length > 0);
+    feedback.finish([...summary, ...failures.slice(0, 1)].join("\n"), failures.length > 0);
     try {
       if (created) await loadFolderTree();
       if (completed || created) await refresh();
@@ -856,8 +859,11 @@ async function uploadItems(items, parent = currentFolder()) {
       notice(error.message, true);
     }
     return completed;
+  } catch (error) {
+    feedback.finish(error.message, true);
+    throw error;
   } finally {
-    progress.hidden = true;
+    feedback.close();
     setUploadBusy(false);
   }
 }
@@ -984,6 +990,7 @@ for (const input of searchForm.querySelectorAll('input[type="search"]')) {
   input.addEventListener("compositionend", scheduleSearch);
 }
 $("file-type").addEventListener("change", () => searchForm.requestSubmit());
+searchForm.elements.sort.addEventListener("change", () => searchForm.requestSubmit());
 $("new-folder").addEventListener("click", action(async () => {
   const name = prompt(translate("目录名称"));
   if (name === null) return;
@@ -1045,7 +1052,8 @@ $("manager").addEventListener("drop", action(async (event) => {
 }));
 $("settings").addEventListener("click", () => {
   const form = $("settings-form");
-  for (const [name, value] of Object.entries(config)) form.elements.namedItem(name).value = value;
+  for (const name of ["title", "description", "maxUploadMiB"]) form.elements.namedItem(name).value = config[name];
+  form.elements.externalUploadEnabled.checked = config.externalUploadEnabled === true;
   $("settings-dialog").showModal();
 });
 $("open-help").addEventListener("click", () => $("help-dialog").showModal());
@@ -1054,6 +1062,7 @@ $("settings-form").addEventListener("submit", action(async (event) => {
   const form = new FormData(event.target);
   const settings = Object.fromEntries(form);
   settings.maxUploadMiB = Number(settings.maxUploadMiB);
+  settings.externalUploadEnabled = event.target.elements.externalUploadEnabled.checked;
   applyConfig(await api("/api/config", { method: "PUT", json: settings }));
   $("settings-dialog").close();
   notice(translate("设置已保存。其他地区可能稍后更新。"));

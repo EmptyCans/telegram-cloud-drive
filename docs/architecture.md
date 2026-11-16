@@ -35,7 +35,7 @@ D1 的 `entries` 表保存文件和目录。根级项目的 `parent_id` 为 `NUL
 | `share_code`、`share_expires_at` | 12 位短码及到期时间，永久分享的到期时间为 `NULL` |
 | `created_at`、`deleted_at` | 创建和软删除时间 |
 
-KV 使用 `site:config` 保存 `title`、`description` 和 `maxUploadMiB`。运行时密钥由 Worker 环境提供。
+KV 使用 `site:config` 保存 `title`、`description`、`maxUploadMiB` 和 `externalUploadEnabled`。旧配置缺少开关时按关闭处理，无需新建 KV 绑定或手动迁移。运行时密钥由 Worker 环境提供。
 
 首次访问数据库相关接口时会初始化表。升级旧版 D1 时，Worker 会补齐仍有效分享的短码、保留已有短码和有效期，然后移除旧的 `share_token` 字段。
 
@@ -58,6 +58,7 @@ KV 使用 `site:config` 保存 `title`、`description` 和 `maxUploadMiB`。运�
 | GET | `/api/entries` | 管理端列表、搜索和分页 |
 | GET / POST | `/api/folders` | 读取目录树 / 新建目录 |
 | POST | `/api/upload?parent=<id>&name=<name>` | 上传文件，正文为文件字节 |
+| POST | `/api/external/upload?path=<目录路径>&name=<文件名>` | 使用独立密钥上传文件 |
 | PATCH / DELETE | `/api/entries/<id>` | 修改项目 / 删除项目 |
 | GET | `/api/entries/<id>/download` | 管理员下载 |
 | GET | `/api/links` | 管理端分享列表 |
@@ -69,6 +70,48 @@ KV 使用 `site:config` 保存 `title`、`description` 和 `maxUploadMiB`。运�
 | GET | `/api/share/<code>/download` | 下载单独分享的文件 |
 
 公开目录请求省略 `folder` 时，使用该分享的根目录。
+
+### 对外上传接口
+
+1. 在 Cloudflare Worker 的变量和机密中新增 Secret `EXTERNAL_UPLOAD_KEY`，或运行 `npx wrangler secret put EXTERNAL_UPLOAD_KEY`。使用随机、独立的密钥，例如 64 位十六进制字符。接口接受 32–256 个可见 ASCII 字符，密钥不能与 `ADMIN_TOKEN` 相同。密钥只存于 Worker Secret。 [Cloudflare Worker Secrets](https://developers.cloudflare.com/workers/configuration/secrets/)
+2. 登录网盘，在「设置」勾选「启用对外上传接口」并保存。开关保存在现有 `CONFIG` 的 `site:config.externalUploadEnabled`。各地区读取到新值可能有延迟，开启和关闭都受 KV 传播时间影响。需要撤销旧密钥时，可在 Worker 中更换或移除该 Secret。 [Cloudflare KV 一致性](https://developers.cloudflare.com/kv/concepts/how-kv-works/#consistency)
+3. 从脚本或服务端发起请求，每次上传一个文件。请求正文是文件原始字节。接口沿用后台配置的单文件上限，最高 20 MiB（20,971,520 字节）。
+
+例如，要把本地的 `视频.mp4` 上传到网盘的「根目录 / 公开 / 抖音」，传 `path=/公开/抖音`，并用 `name=视频.mp4` 指定保存后的文件名。路径从网盘根目录开始，使用界面显示的实际目录名。把示例域名换成自己的网盘域名，并在调用环境中设置 `EXTERNAL_UPLOAD_KEY`。
+
+| 参数 | 位置 | 示例 |
+| --- | --- | --- |
+| `path` | URL 查询参数 | `/公开/抖音` |
+| `name` | URL 查询参数 | `视频.mp4` |
+| `Authorization` | 请求头 | `Bearer <EXTERNAL_UPLOAD_KEY 的值>` |
+| 文件内容 | 请求正文 | 本地 `视频.mp4` 的原始字节 |
+
+Windows PowerShell 示例：
+
+```powershell
+$path = [Uri]::EscapeDataString('/公开/抖音')
+$name = [Uri]::EscapeDataString('视频.mp4')
+$url = "https://drive.example.com/api/external/upload?path=$path&name=$name"
+Invoke-RestMethod -Method Post -Uri $url `
+  -Headers @{ Authorization = "Bearer $env:EXTERNAL_UPLOAD_KEY" } `
+  -ContentType 'video/mp4' -InFile 'C:\Videos\视频.mp4'
+```
+
+curl 示例：
+
+```bash
+curl --request POST \
+  --url 'https://drive.example.com/api/external/upload' \
+  --url-query 'path=/公开/抖音' \
+  --url-query 'name=视频.mp4' \
+  --header "Authorization: Bearer ${EXTERNAL_UPLOAD_KEY}" \
+  --header 'Content-Type: video/mp4' \
+  --data-binary '@视频.mp4'
+```
+
+`path` 和 `name` 均为必填查询参数，需要 URL 编码。`path=/` 表示网盘根目录，其他路径按现有文件夹名称逐层匹配，最多 32 层。接口不会创建目录。目标路径中有同名目录时返回冲突，以免上传到错误位置。持有密钥的调用方可向任一现有网盘目录上传，并继承该目录已有的分享可见性。
+
+成功返回 HTTP `201` 和 `{"id":"<文件 ID>"}`。失败返回 `{"error":"<原因>"}`。常见状态包括 `400` 参数有误或文件为空、`401` 密钥无效、`403` 开关关闭、`404` 目标目录不存在、`409` 路径有歧义、`413` 文件超限。该密钥仅可用于此上传接口。
 
 ## 运维与排查
 

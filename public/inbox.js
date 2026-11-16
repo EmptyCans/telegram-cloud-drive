@@ -1,17 +1,19 @@
 import { createMediaPreview } from "./media-preview.js";
+import "./notifications.js";
 import { previewType } from "./media-types.js";
 import { observeCovers } from "./media-covers.js";
 import { fileIcon } from "./file-icons.js";
 import { formatEntryDate, formatEntryKind, formatEntrySize } from "./entry-format.js";
 import { clearLocalizedValue, language, localizeDrive, localizeValue, translate } from "./drive-i18n.js";
 import { bindViewSwitch } from "./view-switch.js";
-import { droppedItems, pastedFiles, selectedDirectoryItems, showUploadProgress, uploadDirectories, uploadFile } from "./uploads.js";
+import { createUploadFeedback, droppedItems, pastedFiles, selectedDirectoryItems, uploadDirectories, uploadFile } from "./uploads.js";
 
 const $ = (id) => document.getElementById(id);
 localizeDrive();
 const code = location.pathname.match(/^\/s\/([a-zA-Z0-9_-]{12})$/)?.[1];
 let folder = new URLSearchParams(location.search).get("folder");
 const form = $("inbox-form");
+const sortSelect = $("inbox-search").elements.sort;
 const note = $("inbox-note");
 const sendNote = $("inbox-send-note");
 const panel = $("inbox-panel");
@@ -24,15 +26,29 @@ const status = $("inbox-status");
 const endpoint = "/api/inbox/" + code;
 const pageSize = 50;
 let page = 0;
+let visibleEntries = [];
+let hasMore = false;
 let maxUploadMiB;
 let listing = 0;
 let query = "";
 let fileType = "";
+let sort = sortSelect.value;
 let navigating = false;
 let searchTimer;
 let treeSnapshot;
 
-let stopCovers;
+let covers;
+const more = $("inbox-more");
+const moreRetry = $("inbox-more-retry");
+const moreObserver = new IntersectionObserver(entries => {
+  if (!more.hidden && entries.some(entry => entry.isIntersecting)) void loadMore();
+}, { rootMargin: "80px" });
+
+function showMore(available) {
+  moreObserver.unobserve(more);
+  more.hidden = !available;
+  if (available) moreObserver.observe(more);
+}
 
 const viewSwitch = $("inbox-view-switch");
 bindViewSwitch(viewSwitch, "cloud-drive-inbox-view", "grid", (view) => {
@@ -92,7 +108,7 @@ const preview = createMediaPreview($("inbox-preview"), {
   translate
 });
 
-function renderEntry(item, entries) {
+function renderEntry(item) {
   const row = document.createElement("li");
   const isFolder = item.kind === "folder";
   const type = previewType(item);
@@ -163,7 +179,7 @@ function renderEntry(item, entries) {
     open.dataset.folderLink = "";
   } else {
     open.type = "button";
-    open.addEventListener("click", () => preview(item, entries));
+    open.addEventListener("click", () => preview(item, visibleEntries));
     const download = document.createElement("a");
     download.className = "inbox-download";
     download.href = fileAddress(item);
@@ -289,27 +305,51 @@ function renderFolderTree(data) {
   $("inbox-sidebar").hidden = false;
 }
 
-async function loadFolder(target = folder, offsetPage = page, historyMode, filters = { query, fileType }) {
+async function loadFolder(target = folder, offsetPage = 0, historyMode, filters = { query, fileType, sort }) {
   const sequence = ++listing;
+  showMore(false);
+  moreRetry.hidden = true;
+  const timeout = AbortSignal.timeout(15000);
   let data;
   try {
     const response = await request(folderQuery({
-      offset: offsetPage * pageSize, q: filters.query, sort: "created-desc", type: filters.fileType
-    }, target));
+      offset: offsetPage * pageSize, q: filters.query, sort: filters.sort, type: filters.fileType,
+      ...(offsetPage > 0 ? { tree: "0" } : {})
+    }, target), { signal: timeout });
     data = await response.json();
   } catch (error) {
     if (sequence !== listing) return;
+    if (hasMore && error.status !== 404) {
+      if (offsetPage > 0) moreRetry.hidden = false;
+      else showMore(true);
+    }
+    if (timeout.aborted) throw new Error(translate("文件夹加载超时，请重试。"));
     throw error;
   }
   if (sequence !== listing) return;
+  const grid = $("inbox-entries");
+  if (offsetPage > 0) {
+    const rows = document.createDocumentFragment();
+    const existing = new Set(visibleEntries.map(item => item.id));
+    const added = data.entries.filter(item => !existing.has(item.id));
+    visibleEntries.push(...added);
+    for (const item of added) rows.append(renderEntry(item));
+    covers.observe(rows);
+    grid.append(rows);
+    page = offsetPage;
+    hasMore = data.hasMore;
+    showMore(hasMore);
+    return;
+  }
   if (historyMode === "push") history.pushState(null, "", folderAddress(target));
-  if (folder !== target || page !== offsetPage || query !== filters.query || fileType !== filters.fileType) {
+  if (folder !== target || page !== offsetPage || query !== filters.query || fileType !== filters.fileType || sort !== filters.sort) {
     panel.querySelector(".file-scroll").scrollTop = 0;
   }
-  ({ query, fileType } = filters);
+  ({ query, fileType, sort } = filters);
   if (historyMode) {
     $("inbox-query").value = query;
     $("inbox-type").value = fileType;
+    sortSelect.value = sort;
   }
   folder = target;
   page = offsetPage;
@@ -319,16 +359,14 @@ async function loadFolder(target = folder, offsetPage = page, historyMode, filte
   $("inbox-title").title = data.name;
   renderBreadcrumbs(data);
   if (data.folders) renderFolderTree(data);
-  const grid = $("inbox-entries");
-  stopCovers?.();
-  grid.replaceChildren(...data.entries.map(item => renderEntry(item, data.entries)));
-  stopCovers = observeCovers(grid);
+  visibleEntries = data.entries;
+  covers?.disconnect();
+  grid.replaceChildren(...visibleEntries.map(renderEntry));
+  covers = observeCovers(grid);
   $("inbox-empty").hidden = data.entries.length > 0;
   localizeValue($("inbox-empty"), () => translate(query || fileType ? "没有找到匹配的文件或文件夹。" : "这个文件夹还没有文件。"));
-  $("inbox-pagination").hidden = !page && !data.hasMore;
-  $("inbox-previous").disabled = page === 0;
-  $("inbox-next").disabled = !data.hasMore;
-  localizeValue($("inbox-page"), () => translate("第 {page} 页", { page: page + 1 }));
+  hasMore = data.hasMore;
+  showMore(hasMore);
   form.hidden = false;
   $("inbox-search").hidden = false;
 }
@@ -340,7 +378,7 @@ async function navigateFolder(target, historyMode) {
   loading.hidden = false;
   const expected = listing + 1;
   try {
-    await loadFolder(target, 0, historyMode, { query: "", fileType: "" });
+    await loadFolder(target, 0, historyMode, { query: "", fileType: "", sort });
   } catch (error) {
     if (historyMode === "pop") history.replaceState(null, "", folderAddress(folder));
     clearLocalizedValue(status);
@@ -372,9 +410,12 @@ function folderError(error) {
     $("inbox-sidebar").hidden = true;
     form.hidden = true;
     $("inbox-search").hidden = true;
-    stopCovers?.();
+    covers?.disconnect();
+    hasMore = false;
+    showMore(false);
+    moreRetry.hidden = true;
     $("inbox-entries").replaceChildren();
-    $("inbox-empty").hidden = $("inbox-pagination").hidden = true;
+    $("inbox-empty").hidden = true;
   }
 }
 
@@ -401,7 +442,7 @@ async function uploadItems(items) {
   if (form.hidden || submit.disabled || navigating) return;
   const uploadFolder = folder;
   setUploadBusy(true);
-  const progress = $("inbox-progress");
+  const feedback = createUploadFeedback($("inbox-progress"), translate);
   clearLocalizedValue(status);
   status.textContent = "";
   let completed = 0;
@@ -427,7 +468,7 @@ async function uploadItems(items) {
           throw new Error(translate("文件必须大于 0 字节且不超过 {limit} MiB", { limit: maxUploadMiB }));
         }
         const target = await ensurePath(path);
-        const update = showUploadProgress(progress, file, position, total, translate);
+        const update = feedback.progress(file, position, total);
         await uploadFile(folderQuery({ name: file.name }, target), file, {}, update, translate);
         completed += 1;
       } catch (error) {
@@ -442,12 +483,14 @@ async function uploadItems(items) {
     if (created) summary.push(translate("已创建 {count} 个文件夹", { count: created }));
     clearLocalizedValue(status);
     status.textContent = [...summary, ...failures].join("\n");
+    feedback.finish([...summary, ...failures.slice(0, 1)].join("\n"), failures.length > 0);
     if ((completed || created) && !form.hidden && !navigating) await loadFolder().catch(folderError);
   } catch (error) {
+    feedback.finish(error.message, true);
     folderError(error);
   } finally {
     input.value = directoryInput.value = "";
-    progress.hidden = true;
+    feedback.close();
     setUploadBusy(false);
   }
   return completed;
@@ -550,7 +593,7 @@ function applyFilters() {
   clearTimeout(searchTimer);
   if (navigating || submit.disabled || form.hidden) return;
   loadFolder(folder, 0, undefined, {
-    query: $("inbox-query").value.trim(), fileType: $("inbox-type").value
+    query: $("inbox-query").value.trim(), fileType: $("inbox-type").value, sort: sortSelect.value
   }).catch(folderError);
 }
 
@@ -568,17 +611,35 @@ $("inbox-query").addEventListener("input", event => {
 $("inbox-query").addEventListener("compositionstart", () => clearTimeout(searchTimer));
 $("inbox-query").addEventListener("compositionend", scheduleSearch);
 $("inbox-type").addEventListener("change", applyFilters);
+sortSelect.addEventListener("change", applyFilters);
 
-$("inbox-previous").addEventListener("click", () => {
-  if (!navigating && !submit.disabled) loadFolder(folder, page - 1).catch(folderError);
-});
-$("inbox-next").addEventListener("click", () => {
-  if (!navigating && !submit.disabled) loadFolder(folder, page + 1).catch(folderError);
-});
+async function loadMore() {
+  if (!hasMore) return;
+  await loadFolder(folder, page + 1).catch(folderError);
+}
+moreRetry.addEventListener("click", loadMore);
 
+const startError = $("inbox-start-error");
+const startMessage = $("inbox-start-message");
+const retry = $("inbox-retry");
+
+async function openSharedFolder() {
+  startError.hidden = true;
+  try {
+    await loadFolder();
+    panel.hidden = false;
+  } catch (error) {
+    startMessage.textContent = error.message;
+    retry.hidden = error.status === 404;
+    startError.hidden = false;
+  }
+}
+
+retry.addEventListener("click", openSharedFolder);
 if (code) {
-  loadFolder().catch(folderError).finally(() => { panel.hidden = false; });
+  void openSharedFolder();
 } else {
-  localizeValue(status, () => translate("公开文件夹链接已失效，请索取新的短链接。"));
-  panel.hidden = false;
+  localizeValue(startMessage, () => translate("公开文件夹链接已失效，请索取新的短链接。"));
+  retry.hidden = true;
+  startError.hidden = false;
 }
