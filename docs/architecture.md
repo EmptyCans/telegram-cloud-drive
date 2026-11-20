@@ -16,7 +16,8 @@ flowchart LR
 | 路径 | 职责 |
 | --- | --- |
 | `src/worker.js` | 鉴权、数据库初始化和迁移、文件管理、分享路由、Telegram 代理 |
-| `public/index.html`、`public/app.js` | 管理端 |
+| `public/index.html`、`public/home.js` | 公开分享首页 |
+| `public/admin.html`、`public/app.js` | 管理端 |
 | `public/inbox.html`、`public/inbox.js` | 公开目录、目录树、访客上传 |
 | `public/html-preview.js`、`public/media-types.js` | 浏览器预览及文件类型判断 |
 | `src/document-renderers.js`、`src/workbook-*.js` | 文档及工作簿渲染 |
@@ -35,6 +36,8 @@ D1 的 `entries` 表保存文件和目录。根级项目的 `parent_id` 为 `NUL
 | `share_code`、`share_expires_at` | 12 位短码及到期时间，永久分享的到期时间为 `NULL` |
 | `created_at`、`deleted_at` | 创建和软删除时间 |
 
+D1 的 `folder_file_links` 表为公开目录中的文件和子目录保存独立的 18 字符短码。短码按原目录分享和项目分配，同一分享下重新打开同一项目会沿用该短码。
+
 KV 使用 `site:config` 保存 `title`、`description`、`maxUploadMiB` 和 `externalUploadEnabled`。旧配置缺少开关时按关闭处理，无需新建 KV 绑定或手动迁移。运行时密钥由 Worker 环境提供。
 
 首次访问数据库相关接口时会初始化表。升级旧版 D1 时，Worker 会补齐仍有效分享的短码、保留已有短码和有效期，然后移除旧的 `share_token` 字段。
@@ -43,7 +46,7 @@ KV 使用 `site:config` 保存 `title`、`description`、`maxUploadMiB` 和 `ext
 
 - **上传**。浏览器按文件提交请求。Worker 校验目标目录和单文件大小，通过 Telegram `sendDocument` 存入频道，再写入 D1。文件夹上传先建目录，再逐个上传文件。
 - **下载**。Worker 从 D1 查到 `file_id`，调用 Telegram `getFile`，然后将文件响应转发给浏览器。Telegram Bot Token 保留在服务端。
-- **分享**。`/s/<code>` 校验短码和有效期。访问公开目录内的子项目时，Worker 校验目标是否属于该公开目录。撤销分享会清除短码。
+- **分享**。公开目录及其中的文件和子目录均可通过 `/s/<code>` 打开。随目录公开的项目沿用原分享的有效期和访问范围，撤销原分享或把项目移出其范围后，对应短链会失效。打开子目录后仍可访问原分享范围内的目录树。带旧式 `?file=…` 或 `?folder=…` 的分享地址返回 404。
 - **删除**。先在 D1 软删除项目及子项目并撤销分享，再尝试同步删除 Telegram 原消息。Telegram 对消息删除有时间及权限限制，管理端会提示未确认删除的数量。[Telegram Bot API](https://core.telegram.org/bots/api#deletemessage)
 
 ## HTTP 接口
@@ -53,6 +56,7 @@ KV 使用 `site:config` 保存 `title`、`description`、`maxUploadMiB` 和 `ext
 | 方式 | 路径 | 用途 |
 | --- | --- | --- |
 | GET | `/api/health` | 检查 Worker 是否响应 |
+| GET | `/api/public-shares?offset=<n>` | 列出首页可见的有效分享入口 |
 | GET / PUT | `/api/config` | 读取公开设置 / 管理员修改设置 |
 | GET | `/api/session` | 校验管理员密钥 |
 | GET | `/api/entries` | 管理端列表、搜索和分页 |
@@ -63,13 +67,10 @@ KV 使用 `site:config` 保存 `title`、`description`、`maxUploadMiB` 和 `ext
 | GET | `/api/entries/<id>/download` | 管理员下载 |
 | GET | `/api/links` | 管理端分享列表 |
 | GET | `/s/<code>` | 打开公开文件夹或单文件分享 |
-| GET | `/api/inbox/<code>?folder=<id>&offset=<n>` | 浏览公开目录 |
-| POST | `/api/inbox/<code>?folder=<id>&name=<name>` | 访客上传文件 |
-| POST | `/api/inbox/<code>?folder=<id>&action=mkdir` | 访客新建目录，JSON 正文包含 `name` |
-| GET | `/api/inbox/<code>/<id>/download` | 下载公开目录内的文件 |
-| GET | `/api/share/<code>/download` | 下载单独分享的文件 |
-
-公开目录请求省略 `folder` 时，使用该分享的根目录。
+| GET | `/api/inbox/<code>?offset=<n>` | 浏览短码对应的公开目录 |
+| POST | `/api/inbox/<code>?name=<name>` | 访客上传文件 |
+| POST | `/api/inbox/<code>?action=mkdir` | 访客新建目录，JSON 正文包含 `name`，响应包含新目录短码 `folder_code` |
+| GET | `/api/share/<code>/download` | 通过文件短码下载公开文件 |
 
 ### 对外上传接口
 
