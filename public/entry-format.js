@@ -1,4 +1,4 @@
-import { language } from "./drive-i18n.js";
+import { language, localizeValue, translate } from "./drive-i18n.js";
 
 const MiB = 1024 * 1024;
 const dateFormats = new Map();
@@ -93,7 +93,8 @@ function fitMiddleTruncatedText(ctx, fullName, rawStart, endText, maxWidth) {
 function syncListDisplayNames(container, heading, list, isList) {
   const wraps = list.querySelectorAll(".entry-title-text");
   if (!wraps.length) return;
-  if (!isList) {
+  const isAdminGrid = !isList && list.id === "entries";
+  if (!isList && !isAdminGrid) {
     for (const wrap of wraps) {
       const startNode = wrap.firstElementChild;
       if (startNode?.dataset.rawStart !== undefined && startNode.textContent !== startNode.dataset.rawStart) {
@@ -102,14 +103,16 @@ function syncListDisplayNames(container, heading, list, isList) {
     }
     return;
   }
-  let maxNameWidth = 240;
-  const headName = heading.firstElementChild;
-  if (headName && getComputedStyle(heading).display === "grid") {
-    const col2 = headName.getBoundingClientRect().width - 60;
-    if (col2 > 40) maxNameWidth = Math.min(240, Math.floor(col2));
-  } else {
-    const firstParent = wraps[0].closest(".entry-title-wrap, .inbox-tile > .inbox-info");
-    if (firstParent?.clientWidth > 40) maxNameWidth = Math.min(240, firstParent.clientWidth);
+  let listMaxWidth = 240;
+  if (isList) {
+    const headName = heading.firstElementChild;
+    if (headName && getComputedStyle(heading).display === "grid") {
+      const col2 = headName.getBoundingClientRect().width - 60;
+      if (col2 > 40) listMaxWidth = Math.min(240, Math.floor(col2));
+    } else {
+      const firstParent = wraps[0].closest(".entry-title-wrap, .inbox-tile > .inbox-info");
+      if (firstParent?.clientWidth > 40) listMaxWidth = Math.min(240, firstParent.clientWidth);
+    }
   }
   const sampleButton = wraps[0].closest(".entry-title, .inbox-name") ?? wraps[0];
   const ctx = getMeasureContext(sampleButton);
@@ -119,6 +122,12 @@ function syncListDisplayNames(container, heading, list, isList) {
     const endNode = startNode?.nextElementSibling;
     const rawStart = startNode?.dataset?.rawStart;
     if (!startNode || rawStart === undefined) continue;
+    let maxNameWidth = listMaxWidth;
+    if (isAdminGrid) {
+      const slot = wrap.closest(".entry-title-wrap");
+      const slotWidth = slot ? Math.floor(slot.getBoundingClientRect().width) : 0;
+      maxNameWidth = slotWidth > 20 ? slotWidth : 150;
+    }
     const nextStart = fitMiddleTruncatedText(ctx, wrap.dataset.fullName ?? "", rawStart, endNode?.textContent ?? "", maxNameWidth);
     if (startNode.textContent !== nextStart) startNode.textContent = nextStart;
   }
@@ -226,6 +235,54 @@ function syncGridExtensions(list, isList) {
   for (const badge of hiddenBadges) badge.hidden = true;
 }
 
+export function createScrollLineBox(line, boxClass) {
+  const box = document.createElement("div");
+  box.className = "scroll-line-box " + boxClass;
+  const makeArrow = (dir, labelKey, path) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `scroll-line-arrow ${dir < 0 ? "is-prev" : "is-next"}`;
+    btn.dataset.dir = String(dir);
+    localizeValue(btn, () => translate(labelKey), "@aria-label");
+    localizeValue(btn, () => translate(labelKey), "@title");
+    btn.innerHTML = `<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${path}"/></svg>`;
+    return btn;
+  };
+  box.append(
+    makeArrow(-1, "向左滚动", "m15 18-6-6 6-6"),
+    line,
+    makeArrow(1, "向右滚动", "m9 18 6-6-6-6")
+  );
+  return box;
+}
+
+export function updateScrollFade(el) {
+  if (!el) return;
+  const overflow = el.scrollWidth - el.clientWidth;
+  if (overflow <= 1 || el.clientWidth === 0) {
+    if (el.hasAttribute("data-fade")) el.removeAttribute("data-fade");
+    if (el.hasAttribute("data-scrollable")) el.removeAttribute("data-scrollable");
+    return;
+  }
+  const wasScrollable = el.getAttribute("data-scrollable") === "1";
+  if (!wasScrollable) el.setAttribute("data-scrollable", "1");
+  const left = el.scrollLeft > 1;
+  const right = el.scrollLeft < overflow - 1;
+  const fade = left && right ? "both" : left ? "left" : right ? "right" : "";
+  if (fade) {
+    if (el.getAttribute("data-fade") !== fade) el.setAttribute("data-fade", fade);
+  } else if (el.hasAttribute("data-fade")) {
+    el.removeAttribute("data-fade");
+  }
+  if (!wasScrollable) requestAnimationFrame(() => updateScrollFade(el));
+}
+
+function syncScrollFades(list) {
+  for (const line of list.querySelectorAll(".scroll-fade-line")) {
+    updateScrollFade(line);
+  }
+}
+
 export function bindListActionsSync(container, heading, list, isListMode, rowActionsSelector) {
   if (!container || !heading || !list) return () => {};
   let scheduled = 0;
@@ -247,6 +304,7 @@ export function bindListActionsSync(container, heading, list, isListMode, rowAct
     }
     syncListDisplayNames(container, heading, list, isList);
     syncGridExtensions(list, isList);
+    syncScrollFades(list);
   }
 
   function schedule() {
@@ -254,6 +312,179 @@ export function bindListActionsSync(container, heading, list, isListMode, rowAct
     scheduled = requestAnimationFrame(measure);
   }
 
+  let suppressClickUntil = 0;
+
+  function findScrollableLine(target) {
+    for (let el = target?.closest?.(".scroll-fade-line"); el; el = el.parentElement?.closest?.(".scroll-fade-line")) {
+      if (el.clientWidth > 0 && el.scrollWidth > el.clientWidth + 1) return el;
+    }
+    return null;
+  }
+
+  list.addEventListener("scroll", (event) => {
+    const line = event.target?.closest?.(".scroll-fade-line");
+    if (line) updateScrollFade(line);
+  }, { capture: true, passive: true });
+
+  list.addEventListener("click", (event) => {
+    const arrow = event.target?.closest?.(".scroll-line-arrow");
+    if (arrow && list.contains(arrow)) {
+      event.stopImmediatePropagation();
+      event.preventDefault();
+      if (event.detail === 0) {
+        const line = arrow.closest(".scroll-line-box")?.querySelector(":scope > .scroll-fade-line");
+        if (line && line.scrollWidth > line.clientWidth + 1) {
+          const dir = Number(arrow.dataset.dir) || 1;
+          const step = Math.max(72, Math.round(line.clientWidth * 0.65));
+          const maxScroll = Math.max(0, line.scrollWidth - line.clientWidth);
+          line.scrollTo({ left: Math.max(0, Math.min(maxScroll, line.scrollLeft + dir * step)), behavior: "smooth" });
+        }
+      }
+      return;
+    }
+    if (performance.now() < suppressClickUntil) {
+      event.stopImmediatePropagation();
+      event.preventDefault();
+    }
+  }, { capture: true });
+
+  list.addEventListener("dragstart", (event) => {
+    if (event.target?.closest?.(".scroll-line-arrow") || findScrollableLine(event.target)) event.preventDefault();
+  }, { capture: true });
+
+  list.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0) return;
+    const arrow = event.target?.closest?.(".scroll-line-arrow");
+    if (arrow && list.contains(arrow)) {
+      const line = arrow.closest(".scroll-line-box")?.querySelector(":scope > .scroll-fade-line");
+      if (!line || line.clientWidth === 0 || line.scrollWidth <= line.clientWidth + 1) return;
+      event.stopPropagation();
+      const row = arrow.closest("li");
+      const wasDraggable = row ? row.draggable : false;
+      if (row && wasDraggable) row.draggable = false;
+      window.getSelection?.()?.removeAllRanges?.();
+      const dir = Number(arrow.dataset.dir) || 1;
+      const step = Math.max(72, Math.round(line.clientWidth * 0.65));
+      let holding = false;
+      let rafId = 0;
+      let lastTs = 0;
+
+      const stopHold = () => {
+        clearTimeout(timer);
+        timer = 0;
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      };
+
+      const tick = (ts) => {
+        if (!holding) return;
+        const dt = lastTs ? Math.min(48, ts - lastTs) : 16;
+        lastTs = ts;
+        const maxScroll = Math.max(0, line.scrollWidth - line.clientWidth);
+        const next = Math.max(0, Math.min(maxScroll, line.scrollLeft + dir * dt * 0.28));
+        line.scrollLeft = next;
+        updateScrollFade(line);
+        if ((dir > 0 && next >= maxScroll - 0.5) || (dir < 0 && next <= 0.5)) {
+          stopHold();
+          return;
+        }
+        rafId = requestAnimationFrame(tick);
+      };
+
+      let timer = setTimeout(() => {
+        holding = true;
+        lastTs = 0;
+        rafId = requestAnimationFrame(tick);
+      }, 180);
+
+      const onUp = (upEvent) => {
+        window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointercancel", onUp);
+        const wasHolding = holding;
+        holding = false;
+        stopHold();
+        if (row && wasDraggable) row.draggable = true;
+        suppressClickUntil = performance.now() + 120;
+        if (!wasHolding && upEvent.type === "pointerup") {
+          const maxScroll = Math.max(0, line.scrollWidth - line.clientWidth);
+          line.scrollTo({ left: Math.max(0, Math.min(maxScroll, line.scrollLeft + dir * step)), behavior: "smooth" });
+          updateScrollFade(line);
+        }
+      };
+
+      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onUp);
+      return;
+    }
+    const line = findScrollableLine(event.target);
+    if (!line) return;
+    const row = line.closest("li");
+    const wasDraggable = row ? row.draggable : false;
+    if (row && wasDraggable) row.draggable = false;
+    if (event.pointerType === "touch") {
+      if (row && wasDraggable) {
+        const restoreTouch = () => {
+          row.draggable = true;
+          window.removeEventListener("pointerup", restoreTouch);
+          window.removeEventListener("pointercancel", restoreTouch);
+        };
+        window.addEventListener("pointerup", restoreTouch, { once: true });
+        window.addEventListener("pointercancel", restoreTouch, { once: true });
+      }
+      return;
+    }
+    window.getSelection?.()?.removeAllRanges?.();
+    const pointerId = event.pointerId;
+    const startX = event.clientX;
+    const startScroll = line.scrollLeft;
+    let moved = false;
+    let captured = false;
+
+    const onMove = (moveEvent) => {
+      const dx = moveEvent.clientX - startX;
+      if (!moved && Math.abs(dx) <= 4) return;
+      if (!moved) {
+        moved = true;
+        line.classList.add("is-scrolling");
+        try {
+          line.setPointerCapture(pointerId);
+          captured = true;
+        } catch {}
+      }
+      const currentMax = Math.max(0, line.scrollWidth - line.clientWidth);
+      line.scrollLeft = Math.max(0, Math.min(currentMax, startScroll - dx));
+      updateScrollFade(line);
+    };
+
+    const onEnd = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onEnd);
+      window.removeEventListener("pointercancel", onEnd);
+      line.classList.remove("is-scrolling");
+      if (captured) {
+        try { line.releasePointerCapture(pointerId); } catch {}
+      }
+      if (row && wasDraggable) row.draggable = true;
+      if (moved) suppressClickUntil = performance.now() + 120;
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onEnd);
+    window.addEventListener("pointercancel", onEnd);
+  });
+
+  list.addEventListener("wheel", (event) => {
+    const line = findScrollableLine(event.target);
+    if (!line) return;
+    const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
+    if (!delta) return;
+    const maxScroll = line.scrollWidth - line.clientWidth;
+    if ((delta > 0 && line.scrollLeft < maxScroll - 1) || (delta < 0 && line.scrollLeft > 1)) {
+      line.scrollLeft += delta;
+      updateScrollFade(line);
+      event.preventDefault();
+    }
+  }, { passive: false });
   if (typeof ResizeObserver !== "undefined") {
     const observer = new ResizeObserver(schedule);
     observer.observe(container);

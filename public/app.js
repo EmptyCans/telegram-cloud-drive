@@ -4,7 +4,7 @@ import { previewType } from "./media-types.js";
 import { clearCoverCache, observeCovers } from "./media-covers.js";
 import { fileIcon } from "./file-icons.js";
 import { language, localizeDrive, localizeValue, translate } from "./drive-i18n.js";
-import { formatEntryDate, entryExtension, formatEntryKind, formatEntrySize, populateDisplayName, bindNameTooltip, bindListActionsSync } from "./entry-format.js";
+import { formatEntryDate, entryExtension, formatEntryKind, formatEntrySize, populateDisplayName, bindNameTooltip, bindListActionsSync, createScrollLineBox } from "./entry-format.js";
 import { bindViewSwitch } from "./view-switch.js";
 import { createUploadFeedback, droppedItems, pastedFiles, selectedDirectoryItems, uploadDirectories, uploadFile } from "./uploads.js";
 import { bindImageApiBar, bindWebpToggle, compressImageForUpload, copyLinkText, directImageAddress, formatImageLinks, isHostableImageFile } from "./image-bed.js";
@@ -956,7 +956,7 @@ function renderItem(item, entries) {
   check.addEventListener("change", updateBatchControls);
   li.append(check);
   li.addEventListener("click", event => {
-    if ($("batch-toolbar").hidden || event.target === check || event.target.closest(".actions, .rename-editor")) return;
+    if ($("batch-toolbar").hidden || event.target === check || event.target.closest(".actions, .rename-editor, .scroll-line-arrow")) return;
     event.stopImmediatePropagation();
     event.preventDefault();
     if (!batchBusy) check.click();
@@ -1010,40 +1010,49 @@ function renderItem(item, entries) {
   const meta = document.createElement("div");
   meta.className = "entry-meta";
   const badges = document.createElement("div");
-  badges.className = "entry-badges";
-  badges.append(sharingBadge(item));
+  badges.className = "entry-badges scroll-fade-line";
+  const statusRow = document.createElement("div");
+  statusRow.className = "entry-info-line entry-status-row scroll-fade-line";
+  statusRow.append(sharingBadge(item));
   const imgBadge = imageHostBadge(item);
-  if (imgBadge) badges.append(imgBadge);
-  meta.append(badges);
+  if (imgBadge) statusRow.append(imgBadge);
+  const tagsRow = document.createElement("div");
+  tagsRow.className = "entry-info-line entry-tags-row scroll-fade-line";
+  badges.append(createScrollLineBox(statusRow, "entry-status-box"), createScrollLineBox(tagsRow, "entry-tags-box"));
+  meta.append(createScrollLineBox(badges, "entry-badges-box"));
   const kind = document.createElement("span");
   kind.className = "entry-kind";
   localizeValue(kind, () => translate(formatEntryKind(item)));
   meta.append(kind);
+  const statsRow = document.createElement("div");
+  statsRow.className = "entry-info-line entry-stats-row scroll-fade-line";
   if (!folder) {
     const size = document.createElement("small");
     size.className = "entry-size";
     size.textContent = formatEntrySize(item.size);
-    meta.append(size);
+    statsRow.append(size);
   }
+  const dateRow = document.createElement("div");
+  dateRow.className = "entry-info-line entry-date-row scroll-fade-line";
   if (item.created_at) {
     const date = document.createElement("time");
     date.dateTime = item.created_at;
     localizeValue(date, () => formatEntryDate(item.created_at));
-    meta.append(date);
+    dateRow.append(date);
   }
   const directUrl = !folder && isImageHostFolder(item.parent_id) ? directImageAddress(item) : null;
   if (folder && item.referer_allowlist !== null && item.referer_allowlist !== undefined) {
     const refBadge = document.createElement("small");
     refBadge.className = "sharing-badge is-inherited";
     localizeValue(refBadge, () => translate("白名单"));
-    badges.append(refBadge);
+    statusRow.append(refBadge);
   }
   if (directUrl) {
     if (item.image_blocked) {
       const blockedBadge = document.createElement("small");
       blockedBadge.className = "sharing-badge is-expired";
       localizeValue(blockedBadge, () => translate("已阻断"));
-      badges.append(blockedBadge);
+      statusRow.append(blockedBadge);
     }
     const views = document.createElement("small");
     views.className = "entry-views";
@@ -1052,15 +1061,16 @@ function renderItem(item, entries) {
     localizeValue(viewsLabel, () => translate("访问") + " ");
     const viewsCount = document.createTextNode(String(item.image_views ?? 0));
     views.append(viewsLabel, viewsCount);
-    meta.append(views);
+    statsRow.append(views);
   }
   for (const label of item.tags) {
     const chip = document.createElement("small");
     chip.textContent = label;
     chip.className = "tag";
-    badges.append(chip);
+    tagsRow.append(chip);
   }
-  if (meta.childElementCount) name.append(meta);
+  meta.append(createScrollLineBox(statsRow, "entry-stats-box"), createScrollLineBox(dateRow, "entry-date-box"));
+  name.append(meta);
   const actions = document.createElement("div");
   actions.className = "row actions";
   const details = document.createElement("details");
@@ -1156,8 +1166,8 @@ function renderItem(item, entries) {
   li.append(zone, tile, name, actions);
   li.classList.add("entry-openable");
   li.addEventListener("click", (event) => {
-    if (event.target === check || open.hidden || open.contains(event.target) || actions.contains(event.target) || event.target.closest(".rename-editor")) return;
-    if (!$("entries").classList.contains("entries-grid") && !event.target.closest(".entry-name-zone, .file-tile, .entry-title-wrap, .entry-badges")) return;
+    if (event.target === check || open.hidden || open.contains(event.target) || actions.contains(event.target) || event.target.closest(".rename-editor, .scroll-line-arrow")) return;
+    if (!$("entries").classList.contains("entries-grid") && !event.target.closest(".entry-name-zone, .file-tile, .entry-title-wrap, .entry-badges-box, .entry-badges")) return;
     open.click();
   });
   return li;
