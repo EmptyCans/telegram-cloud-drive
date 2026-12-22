@@ -332,7 +332,6 @@ async function openFolder(folder) {
   if (location.hash === "#links" || location.hash === "#tokens") location.hash = "";
   const path = folderPath(folder.id);
   folders = path.length ? path : [folder];
-  adminImageResults.clear();
   setBranchExpanded($("root-toggle"), $("folder-tree"), "", true);
   resetFilters();
   await refresh();
