@@ -34,6 +34,7 @@ D1 的 `entries` 表保存文件和目录。根级项目的 `parent_id` 为 `NUL
 | `name`、`mime`、`size`、`tags` | 名称、媒体类型、字节数及 JSON 标签 |
 | `telegram_file_id`、`telegram_message_id`、`telegram_chat_id` | 下载文件和定位 Telegram 原消息 |
 | `share_code`、`share_expires_at` | 12 位短码及到期时间，永久分享的到期时间为 `NULL` |
+| `image_host`、`image_code` | 目录图床权限标记（`0`/`1`）及图片直链 12 位短码 |
 | `created_at`、`deleted_at` | 创建和软删除时间 |
 
 D1 的 `folder_file_links` 表为公开目录中的文件和子目录保存独立的 18 字符短码。短码按原目录分享和项目分配，同一分享下重新打开同一项目会沿用该短码。
@@ -61,8 +62,10 @@ KV 使用 `site:config` 保存 `title`、`description`、`maxUploadMiB` 和 `ext
 | GET | `/api/session` | 校验管理员密钥 |
 | GET | `/api/entries` | 管理端列表、搜索和分页 |
 | GET / POST | `/api/folders` | 读取目录树 / 新建目录 |
-| POST | `/api/upload?parent=<id>&name=<name>` | 上传文件，正文为文件字节 |
-| POST | `/api/external/upload?path=<目录路径>&name=<文件名>` | 使用独立密钥上传文件 |
+| POST | `/api/upload?parent=<id>&name=<name>` | 上传文件，正文为文件字节（图床目录内图片额外返回 `url`、`markdown` 等外链） |
+| POST | `/api/external/upload?path=<目录路径>&name=<文件名>` | 使用独立密钥上传任意文件 |
+| POST | `/api/external/image?path=<图床目录路径>` | 图床外部上传接口（兼容 PicGo / ShareX `multipart/form-data` 与 Typora / curl 二进制流），直接返回图片直链 `url` |
+| GET | `/i/<code>.<ext>` | 图床及公开分享图片直链（带边缘缓存与跨域支持，可直接用于 `<img>` / Markdown） |
 | PATCH / DELETE | `/api/entries/<id>` | 修改项目 / 删除项目 |
 | GET | `/api/entries/<id>/download` | 管理员下载 |
 | GET | `/api/links` | 管理端分享列表 |
@@ -112,7 +115,35 @@ curl --request POST \
 
 `path` 和 `name` 均为必填查询参数，需要 URL 编码。`path=/` 表示网盘根目录，其他路径按现有文件夹名称逐层匹配，最多 32 层。接口不会创建目录。目标路径中有同名目录时返回冲突，以免上传到错误位置。持有密钥的调用方可向任一现有网盘目录上传，并继承该目录已有的分享可见性。
 
-成功返回 HTTP `201` 和 `{"id":"<文件 ID>"}`。失败返回 `{"error":"<原因>"}`。常见状态包括 `400` 参数有误或文件为空、`401` 密钥无效、`403` 开关关闭、`404` 目标目录不存在、`409` 路径有歧义、`413` 文件超限。该密钥仅可用于此上传接口。
+成功返回 HTTP `201` 和 `{"id":"<文件 ID>"}`（若目标目录已开启图床权限且上传的是图片，还会同时返回 `url`、`markdown`、`html`、`bbcode`）。失败返回 `{"error":"<原因>"}`。常见状态包括 `400` 参数有误或文件为空、`401` 密钥无效、`403` 开关关闭、`404` 目标目录不存在、`409` 路径有歧义、`413` 文件超限。
+
+#### 图床外部上传（PicGo / ShareX / Typora）
+
+对已开启「图床权限」的目录（无论公开图床还是私有图床），可使用 `POST /api/external/image` 上传图片（支持 JPG、PNG、GIF、WebP、AVIF，服务端自动校验图片文件头）：
+
+- **PicGo（`picgo-plugin-web-uploader` 自定义 Web 图床） / ShareX 配置**：
+  - **API 地址**：`https://drive.example.com/api/external/image?path=/图床`（若全站仅有一个图床目录，`?path=...` 可省略）
+  - **POST 参数名**：`file`
+  - **JSON 路径**：`url`
+  - **自定义请求头**：`{"Authorization": "Bearer <EXTERNAL_UPLOAD_KEY>"}`
+- **curl / Typora 自定义命令示例**：
+  ```bash
+  curl --request POST \
+    --url 'https://drive.example.com/api/external/image?path=/图床&name=demo.png' \
+    --header "Authorization: Bearer ${EXTERNAL_UPLOAD_KEY}" \
+    --data-binary '@demo.png'
+  ```
+- **响应示例（HTTP `201`）**：
+  ```json
+  {
+    "id": "22222222-2222-2222-2222-222222222222",
+    "image_code": "AbCdEf123456",
+    "url": "https://drive.example.com/i/AbCdEf123456.png",
+    "markdown": "![demo.png](https://drive.example.com/i/AbCdEf123456.png)",
+    "html": "<img src=\"https://drive.example.com/i/AbCdEf123456.png\" alt=\"demo.png\">",
+    "bbcode": "[img]https://drive.example.com/i/AbCdEf123456.png[/img]"
+  }
+  ```
 
 ## 运维与排查
 

@@ -5,6 +5,7 @@
 - 管理端支持目录树、列表和网格、搜索、排序、标签、批量移动和删除。
 - 支持选择、拖放和粘贴上传。文件夹上传保留目录结构，单文件默认上限为 20 MiB，可在站点设置中调低。
 - 文件和目录可以生成同域短链接，支持有效期和撤销。公开目录访客可以浏览、下载、上传和新建文件夹。
+- 支持给任意目录开启**图床权限**：公开图床目录允许访客免登录无限传图，私有图床目录仅允许管理员自己（或外部密钥）传图；两种模式均自动生成带后缀的高速外链 `/i/<code>.<ext>`（支持一键复制直链、Markdown、HTML、BBCode 及前端自动转 WebP 压缩）。
 - 首页列出有效的公开分享入口。公开目录中的内容从该目录进入，独立公开的文件或子目录无需公开上级目录即可出现在首页。管理员在地址栏访问 `/admin` 登录。
 - 浏览器可以预览常见图片、音频、视频，以及 PDF、HTML、Markdown、TXT、DOCX 和 XLSX。媒体能否播放取决于浏览器支持的编码。
 
@@ -24,7 +25,7 @@
 
 Fork 部署使用部署者自己的 D1、KV、Bot 和频道。目录记录和密钥需在自己的部署中配置。
 
-如需让脚本或第三方服务上传文件，可以配置独立的 `EXTERNAL_UPLOAD_KEY`，然后在管理员「设置」中开启对外上传接口。默认关闭，复用现有 `CONFIG` KV。调用示例、路径规则和限制见 [对外上传接口](docs/architecture.md#对外上传接口)。
+如需让脚本、Typora、PicGo 或 ShareX 上传文件与图床图片，可以配置独立的 `EXTERNAL_UPLOAD_KEY`，然后在管理员「设置」中开启对外上传接口。默认关闭，复用现有 `CONFIG` KV。调用示例、PicGo 配置和路径规则见 [对外上传与图床接口](docs/architecture.md#对外上传接口)。
 
 [Cloudflare Git 部署](https://developers.cloudflare.com/workers/ci-cd/builds/) · [自动创建 KV 和 D1](https://developers.cloudflare.com/workers/wrangler/configuration/#automatic-provisioning) · [Worker Secrets](https://developers.cloudflare.com/workers/configuration/secrets/)
 

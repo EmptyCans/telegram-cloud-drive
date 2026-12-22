@@ -8,6 +8,7 @@ import { formatEntryDate, formatEntryKind, formatEntrySize } from "./entry-forma
 import { clearLocalizedValue, language, localizeDrive, localizeValue, translate } from "./drive-i18n.js";
 import { bindViewSwitch } from "./view-switch.js";
 import { createUploadFeedback, droppedItems, pastedFiles, selectedDirectoryItems, uploadDirectories, uploadFile } from "./uploads.js";
+import { bindWebpToggle, compressImageForUpload, copyLinkText, createImageResultsPanel, directImageAddress, formatImageLinks, isHostableImageFile } from "./image-bed.js";
 
 const $ = (id) => document.getElementById(id);
 localizeDrive();
@@ -23,11 +24,21 @@ const directoryInput = $("inbox-directory");
 const chooseDirectory = $("inbox-choose-directory");
 const mkdir = $("inbox-mkdir");
 const status = $("inbox-status");
+const imageUploader = $("inbox-image-uploader");
+const imageFilesInput = $("inbox-image-files");
+const pickImagesButton = $("inbox-pick-images");
+const modeBadge = $("inbox-mode-badge");
+const shouldCompressWebp = bindWebpToggle($("inbox-webp"));
+const imageResults = createImageResultsPanel($("inbox-image-results"), (msg) => {
+  clearLocalizedValue(status);
+  status.textContent = msg;
+});
 const pageSize = 50;
 let page = 0;
 let visibleEntries = [];
 let hasMore = false;
 let maxUploadMiB;
+let isImageHost = false;
 let listing = 0;
 let query = "";
 let fileType = "";
@@ -109,16 +120,17 @@ function renderEntry(item) {
   const row = document.createElement("li");
   const isFolder = item.kind === "folder";
   const type = previewType(item);
+  const directUrl = isFolder ? null : directImageAddress(item);
   const open = document.createElement("a");
   open.className = "inbox-tile";
   open.title = item.name;
-  open.href = isFolder ? folderAddress(item.folder_code) : previewAddress(item);
+  open.href = isFolder ? folderAddress(item.folder_code) : (directUrl ?? previewAddress(item));
   const icon = document.createElement("span");
   icon.className = "inbox-icon " + (isFolder ? "icon-folder" : "inbox-file-art");
   if (!isFolder) icon.append(fileIcon(item.name, type));
   if (!isFolder && (type?.startsWith("image/") || type?.startsWith("video/"))) {
     icon.dataset.coverType = type;
-    icon.dataset.coverSource = fileAddress(item);
+    icon.dataset.coverSource = directUrl ?? fileAddress(item);
   }
   const art = document.createElement("span");
   art.className = "inbox-art";
@@ -130,6 +142,12 @@ function renderEntry(item) {
   const info = document.createElement("span");
   info.className = "inbox-info";
   info.append(name);
+  if (isFolder && item.image_host) {
+    const badge = document.createElement("small");
+    badge.className = "sharing-badge is-image-host";
+    localizeValue(badge, () => translate("图床"));
+    info.append(badge);
+  }
   const meta = document.createElement("span");
   meta.className = "inbox-meta";
   const kind = document.createElement("span");
@@ -180,13 +198,41 @@ function renderEntry(item) {
       event.preventDefault();
       preview(item, visibleEntries);
     });
+    const entryActions = document.createElement("div");
+    entryActions.className = "row inbox-entry-actions";
+    if (directUrl) {
+      const copyDirect = document.createElement("button");
+      copyDirect.type = "button";
+      copyDirect.className = "inbox-copy-direct";
+      localizeValue(copyDirect, () => translate("复制直链"));
+      copyDirect.addEventListener("click", () => copyLinkText(directUrl, (msg) => {
+        clearLocalizedValue(feedback);
+        feedback.textContent = msg;
+        setTimeout(() => { if (feedback.textContent === msg) feedback.textContent = ""; }, 2500);
+      }));
+      entryActions.append(copyDirect);
+      if (isImageHost) {
+        const copyMd = document.createElement("button");
+        copyMd.type = "button";
+        copyMd.className = "inbox-copy-direct";
+        copyMd.textContent = "MD";
+        localizeValue(copyMd, () => translate("复制 Markdown"), "@title");
+        copyMd.addEventListener("click", () => copyLinkText(formatImageLinks(directUrl, item.name).markdown, (msg) => {
+          clearLocalizedValue(feedback);
+          feedback.textContent = msg;
+          setTimeout(() => { if (feedback.textContent === msg) feedback.textContent = ""; }, 2500);
+        }, "已复制 Markdown 外链"));
+        entryActions.append(copyMd);
+      }
+    }
     const download = document.createElement("a");
     download.className = "inbox-download";
     download.href = fileAddress(item);
     download.download = item.name;
     localizeValue(download, () => translate("下载"));
     bindDownload(download);
-    row.append(download);
+    entryActions.append(download);
+    row.append(entryActions);
     row.append(feedback);
   }
   return row;
@@ -295,6 +341,12 @@ function renderFolderTree(data) {
       name.className = "tree-folder-name";
       name.textContent = item.name;
       link.append(icon, name);
+      if (item.image_host) {
+        const badge = document.createElement("small");
+        badge.className = "sharing-badge is-image-host";
+        localizeValue(badge, () => translate("图床"), "title");
+        link.append(badge);
+      }
       row.append(link);
       list.append(node);
     }
@@ -351,9 +403,12 @@ async function loadFolder(target = folderCode, offsetPage = 0, historyMode, filt
     $("inbox-type").value = fileType;
     sortSelect.value = sort;
   }
+  const switchingFolder = folderCode !== target;
   folderCode = target;
   page = offsetPage;
+  if (switchingFolder) imageResults.clear();
   if (data.maxUploadMiB !== undefined) maxUploadMiB = data.maxUploadMiB;
+  if (data.imageHost !== undefined) isImageHost = Boolean(data.imageHost);
   if (data.siteTitle) {
     const brandHeading = document.querySelector(".brand h1");
     if (brandHeading) localizeValue(brandHeading, () => data.siteTitle === "云盘" ? translate("云盘") : data.siteTitle);
@@ -361,6 +416,13 @@ async function loadFolder(target = folderCode, offsetPage = 0, historyMode, filt
   document.title = data.name;
   $("inbox-title").textContent = data.name;
   $("inbox-title").title = data.name;
+  modeBadge.hidden = !isImageHost;
+  mkdir.hidden = isImageHost;
+  if (isImageHost && maxUploadMiB) {
+    localizeValue($("inbox-image-hint"), () =>
+      translate("单张不超过 {limit} MiB · 自动生成带后缀的高速图床直链", { limit: maxUploadMiB })
+    );
+  }
   if (data.folders) {
     renderBreadcrumbs(data);
     renderFolderTree(data);
@@ -370,10 +432,15 @@ async function loadFolder(target = folderCode, offsetPage = 0, historyMode, filt
   grid.replaceChildren(...visibleEntries.map(renderEntry));
   covers = observeCovers(grid);
   $("inbox-empty").hidden = data.entries.length > 0;
-  localizeValue($("inbox-empty"), () => translate(query || fileType ? "没有找到匹配的文件或文件夹。" : "这个文件夹还没有文件。"));
+  localizeValue($("inbox-empty"), () => translate(
+    query || fileType
+      ? "没有找到匹配的文件或文件夹。"
+      : (isImageHost ? "这个图床还没有图片，欢迎上传第一张图片。" : "这个文件夹还没有文件。")
+  ));
   hasMore = data.hasMore;
   showMore(hasMore);
-  form.hidden = false;
+  imageUploader.hidden = !isImageHost;
+  form.hidden = isImageHost;
   $("inbox-search").hidden = false;
 }
 
@@ -419,6 +486,8 @@ function folderError(error) {
   if (error.status === 404) {
     $("inbox-sidebar").hidden = true;
     form.hidden = true;
+    imageUploader.hidden = true;
+    imageResults.clear();
     $("inbox-search").hidden = true;
     covers?.disconnect();
     hasMore = false;
@@ -440,8 +509,14 @@ async function createFolder(name, target = folderCode) {
 
 function setUploadBusy(busy) {
   input.disabled = directoryInput.disabled = submit.disabled = chooseDirectory.disabled = mkdir.disabled = busy;
+  imageFilesInput.disabled = pickImagesButton.disabled = busy;
+  $("inbox-webp").disabled = busy;
   note.readOnly = busy;
   updateSendNote();
+}
+
+function canAcceptUploads() {
+  return (!form.hidden || !imageUploader.hidden) && !submit.disabled && !navigating;
 }
 
 function updateSendNote() {
@@ -449,8 +524,9 @@ function updateSendNote() {
 }
 
 async function uploadItems(items) {
-  if (form.hidden || submit.disabled || navigating) return;
+  if (!canAcceptUploads()) return;
   const uploadFolder = folderCode;
+  const imageBedUpload = isImageHost;
   setUploadBusy(true);
   const feedback = createUploadFeedback($("inbox-progress"), translate);
   clearLocalizedValue(status);
@@ -467,8 +543,18 @@ async function uploadItems(items) {
   try {
     items = await items;
     const total = items.filter(item => item.file).length;
-    for (const { file, path } of items) {
+    for (let { file, path } of items) {
       try {
+        if (imageBedUpload) {
+          if (!file) continue;
+          if (!isHostableImageFile(file)) {
+            throw new Error(translate("图床仅支持上传 JPG、PNG、GIF、WebP 或 AVIF 图片"));
+          }
+          if (file.size <= 80 * 1024 * 1024) {
+            file = await compressImageForUpload(file, shouldCompressWebp());
+          }
+          path = [];
+        }
         if (!file) {
           await ensurePath(path);
           continue;
@@ -479,7 +565,8 @@ async function uploadItems(items) {
         }
         const target = await ensurePath(path);
         const update = feedback.progress(file, position, total);
-        await uploadFile(folderQuery({ name: file.name }, target), file, {}, update, translate);
+        const payload = await uploadFile(folderQuery({ name: file.name }, target), file, {}, update, translate);
+        if (payload?.url) imageResults.add(file, payload);
         completed += 1;
       } catch (error) {
         failures.push([...path, ...(file ? [file.name] : [])].join("/") + " · " + error.message);
@@ -494,12 +581,12 @@ async function uploadItems(items) {
     clearLocalizedValue(status);
     status.textContent = [...summary, ...failures].join("\n");
     feedback.finish([...summary, ...failures.slice(0, 1)].join("\n"), failures.length > 0);
-    if ((completed || created) && !form.hidden && !navigating) await loadFolder().catch(folderError);
+    if ((completed || created) && (!form.hidden || !imageUploader.hidden) && !navigating) await loadFolder().catch(folderError);
   } catch (error) {
     feedback.finish(error.message, true);
     folderError(error);
   } finally {
-    input.value = directoryInput.value = "";
+    input.value = directoryInput.value = imageFilesInput.value = "";
     feedback.close();
     setUploadBusy(false);
   }
@@ -547,6 +634,12 @@ uploadOptions.addEventListener("keydown", event => {
 });
 submit.addEventListener("click", () => openUploadPicker(input));
 input.addEventListener("change", () => uploadFiles(Array.from(input.files)));
+pickImagesButton.addEventListener("click", () => imageFilesInput.click());
+imageUploader.addEventListener("click", (event) => {
+  if (event.target.closest("button, label, input")) return;
+  if (!pickImagesButton.disabled) imageFilesInput.click();
+});
+imageFilesInput.addEventListener("change", () => uploadFiles(Array.from(imageFilesInput.files)));
 chooseDirectory.hidden = !("webkitdirectory" in directoryInput);
 chooseDirectory.addEventListener("click", () => openUploadPicker(directoryInput));
 directoryInput.addEventListener("change", () => {
@@ -569,7 +662,7 @@ mkdir.addEventListener("click", async () => {
   }
 });
 document.addEventListener("paste", (event) => {
-  if (form.hidden || $("inbox-preview").open) return;
+  if (!canAcceptUploads() || $("inbox-preview").open) return;
   const files = pastedFiles(event);
   if (!files.length) return;
   event.preventDefault();
@@ -583,25 +676,30 @@ function isFileDrag(event) {
 window.addEventListener("dragover", (event) => {
   if (!isFileDrag(event)) return;
   event.preventDefault();
-  const ready = !form.hidden && !submit.disabled && !$("inbox-preview").open;
+  const ready = canAcceptUploads() && !$("inbox-preview").open;
   event.dataTransfer.dropEffect = ready ? "copy" : "none";
-  form.classList.toggle("inbox-dragging", ready);
+  form.classList.toggle("inbox-dragging", ready && !form.hidden);
+  imageUploader.classList.toggle("inbox-dragging", ready && !imageUploader.hidden);
 });
 window.addEventListener("dragleave", (event) => {
-  if (!event.relatedTarget) form.classList.remove("inbox-dragging");
+  if (!event.relatedTarget) {
+    form.classList.remove("inbox-dragging");
+    imageUploader.classList.remove("inbox-dragging");
+  }
 });
 window.addEventListener("drop", (event) => {
   if (!isFileDrag(event)) return;
   event.preventDefault();
   form.classList.remove("inbox-dragging");
-  if (!form.hidden && !submit.disabled && !$("inbox-preview").open) {
+  imageUploader.classList.remove("inbox-dragging");
+  if (canAcceptUploads() && !$("inbox-preview").open) {
     void uploadItems(droppedItems(event.dataTransfer));
   }
 });
 
 function applyFilters() {
   clearTimeout(searchTimer);
-  if (navigating || submit.disabled || form.hidden) return;
+  if (!canAcceptUploads()) return;
   loadFolder(folderCode, 0, undefined, {
     query: $("inbox-query").value.trim(), fileType: $("inbox-type").value, sort: sortSelect.value
   }, !treeSnapshot).catch(folderError);

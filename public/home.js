@@ -30,6 +30,12 @@ function renderShare(item) {
   name.className = "inbox-name";
   name.textContent = item.name;
   link.append(art, name);
+  if (folder && item.image_host) {
+    const badge = document.createElement("small");
+    badge.className = "sharing-badge is-image-host";
+    localizeValue(badge, () => translate("图床"));
+    link.append(badge);
+  }
   row.append(link);
   return row;
 }

@@ -12,7 +12,8 @@
     "run_worker_first": [
       "/api/*",
       "/f/*",
-      "/s/*"
+      "/s/*",
+      "/i/*"
     ]
   },
   "kv_namespaces": [
