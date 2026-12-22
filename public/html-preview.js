@@ -64,6 +64,26 @@ async function loadPreview() {
     status.textContent = "此格式无法在线预览，请返回网盘下载。";
     return;
   }
+  const kind = type.split("/")[0];
+  const byteLength = Number(response.headers.get("Content-Length")) || 0;
+  if (publicAccess && (kind === "video" || kind === "audio") && byteLength > 512 * 1024) {
+    await response.body?.cancel();
+    const player = document.createElement(kind);
+    player.className = "shared-media-player";
+    player.controls = true;
+    player.preload = "metadata";
+    player.playsInline = true;
+    if (kind === "video") player.classList.add("shared-video-full");
+    player.setAttribute("aria-label", name);
+    player.addEventListener("error", () => {
+      player.hidden = true;
+      downloadFallback("浏览器无法播放此文件。", path, name);
+    });
+    player.src = path + "?preview=1";
+    status.hidden = true;
+    document.body.append(player);
+    return;
+  }
   const blob = await response.blob();
   if (type === "text/plain") {
     const text = document.createElement("pre");
@@ -100,7 +120,6 @@ async function loadPreview() {
   const pdf = type === "application/pdf";
   if (pdf && await blob.slice(0, 5).text() !== "%PDF-") throw new Error("文件内容不是有效的 PDF，请下载后检查。");
   const previewUrl = URL.createObjectURL(blob.slice(0, blob.size, type));
-  const kind = type.split("/")[0];
   if (kind === "video" || kind === "audio") {
     const player = document.createElement(kind);
     player.className = "shared-media-player";

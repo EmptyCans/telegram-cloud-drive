@@ -8,6 +8,16 @@
   <title>云盘</title>
   <link rel="icon" type="image/png" sizes="64x64" href="/favicon.png">
   <link rel="stylesheet" href="/style.css">
+  <link rel="modulepreload" href="/drive-i18n.js">
+  <link rel="modulepreload" href="/media-preview.js">
+  <link rel="modulepreload" href="/media-types.js">
+  <link rel="modulepreload" href="/media-covers.js">
+  <link rel="modulepreload" href="/file-icons.js">
+  <link rel="modulepreload" href="/entry-format.js">
+  <link rel="modulepreload" href="/view-switch.js">
+  <link rel="modulepreload" href="/uploads.js">
+  <link rel="modulepreload" href="/notifications.js">
+  <link rel="modulepreload" href="/image-bed.js">
   <script type="module" src="/app.js"></script>
 </head>
 <body>
@@ -99,6 +109,7 @@
             <option value="code">代码和网页</option>
             <option value="app">安装包</option>
           </select>
+          <button id="toggle-image-host" type="button" aria-pressed="false" hidden>设为图床</button>
           <button id="batch-toggle" type="button" aria-pressed="false">批量操作</button>
           <input name="tag" type="search" placeholder="筛选标签" aria-label="筛选标签">
           <label class="search-field"><span class="icon icon-search" aria-hidden="true"></span><input name="q" type="search" placeholder="搜索文件或目录" aria-label="搜索名称"></label>
@@ -119,6 +130,22 @@
             <button id="batch-delete" type="button">批量删除</button>
           </div>
         </div>
+        <section id="admin-image-bar" class="image-bed-dropzone admin-image-bar" aria-label="图床模式" hidden>
+          <input id="admin-image-input" type="file" accept="image/jpeg,image/png,image/gif,image/webp,image/avif" multiple hidden>
+          <div class="image-bed-prompt">
+            <span class="image-bed-mark" aria-hidden="true"><span class="icon icon-image"></span></span>
+            <div class="image-bed-copy">
+              <strong id="admin-image-title">图床模式</strong>
+              <p id="admin-image-hint">上传图片自动生成带后缀的高速直链</p>
+            </div>
+          </div>
+          <div class="row image-bed-controls">
+            <label class="row webp-switch"><input id="admin-webp" type="checkbox" checked> <span>自动压缩为 WebP</span></label>
+            <button id="admin-pick-images" class="primary" type="button">上传图片</button>
+          </div>
+          <div id="admin-api-bar" class="row image-api-bar"></div>
+        </section>
+        <section id="admin-image-results" class="image-results-panel" aria-live="polite" hidden></section>
         <div id="drop-zone">
           <div id="entries-heading" class="list-heading" aria-hidden="true">
             <span>名称</span><span class="list-column">创建时间</span><span class="list-column">类型</span>
@@ -216,6 +243,10 @@
           <option value="2592000">30 天</option>
           <option value="permanent">永久</option>
         </select>
+      </label>
+      <label id="share-image-host-row" class="row settings-checkbox" hidden>
+        <input id="share-image-host" type="checkbox">
+        <span>开启图床权限（允许访客无限传图并生成图片直链）</span>
       </label>
       <div class="row dialog-actions"><button type="button" data-close>取消</button><button id="save-share" class="primary">保存并复制</button></div>
     </form>

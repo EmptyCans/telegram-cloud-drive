@@ -63,12 +63,13 @@ export function uploadFile(path, file, headers, update, translate = null) {
     request.upload.addEventListener("load", () => update(100));
     request.addEventListener("load", () => {
       if (request.status >= 200 && request.status < 300) {
-        resolve();
+        resolve(request.response);
         return;
       }
-      const message = translate
-        ? translate("上传失败（{status}）", { status: request.status })
-        : request.response?.error ?? "上传失败（" + request.status + "）";
+      const serverError = request.response?.error;
+      const message = serverError
+        ? (translate ? translate(serverError) : serverError)
+        : (translate ? translate("上传失败（{status}）", { status: request.status }) : "上传失败（" + request.status + "）");
       reject(Object.assign(new Error(message), { status: request.status }));
     });
     request.addEventListener("error", () => reject(new Error(translate?.("网络连接失败，请重试。") ?? "网络连接失败，请重试。")));

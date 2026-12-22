@@ -1,7 +1,7 @@
-import DOMPurify from "dompurify";
-import { marked } from "marked";
-import { renderAsync } from "docx-preview";
-export { renderWorkbook } from "./workbook-preview.js";
+export async function renderWorkbook(blob) {
+  const { renderWorkbook: render } = await import("./workbook-preview.js");
+  return render(blob);
+}
 
 function wordOutline(content, styles) {
   const levels = new Map();
@@ -40,14 +40,19 @@ function wordOutline(content, styles) {
 
 export async function renderDocument(blob, type) {
   const word = type !== "text/markdown";
+  const { default: DOMPurify } = await import("dompurify");
   let html;
   let wordStyles = "";
   let headingStyles = [];
   if (word) {
+    const [{ renderAsync }, buffer] = await Promise.all([
+      import("docx-preview"),
+      blob.arrayBuffer()
+    ]);
     const detached = document.implementation.createHTMLDocument();
     const pages = detached.createElement("div");
     const styles = detached.createElement("div");
-    const parsed = await renderAsync(await blob.arrayBuffer(), pages, styles, {
+    const parsed = await renderAsync(buffer, pages, styles, {
       useBase64URL: true,
       renderAltChunks: false,
       ignoreLastRenderedPageBreak: false
@@ -56,7 +61,11 @@ export async function renderDocument(blob, type) {
     html = pages.innerHTML;
     wordStyles = styles.textContent.replaceAll("<", "\\3c ");
   } else {
-    html = await marked.parse(await blob.text());
+    const [{ marked }, text] = await Promise.all([
+      import("marked"),
+      blob.text()
+    ]);
+    html = await marked.parse(text);
   }
   const content = DOMPurify.sanitize(html, {
     USE_PROFILES: word ? { html: true, svg: true } : { html: true },

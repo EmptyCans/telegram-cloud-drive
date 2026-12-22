@@ -30,18 +30,45 @@ function renderShare(item) {
   name.className = "inbox-name";
   name.textContent = item.name;
   link.append(art, name);
+  if (folder && item.image_host) {
+    const badge = document.createElement("small");
+    badge.className = "sharing-badge is-image-host";
+    localizeValue(badge, () => translate("图床"));
+    link.append(badge);
+  }
   row.append(link);
   return row;
 }
 
+function renderSkeletons(count = 6) {
+  return Array.from({ length: count }, () => {
+    const row = document.createElement("li");
+    row.className = "skeleton-tile";
+    row.setAttribute("aria-hidden", "true");
+    const art = document.createElement("span");
+    art.className = "skeleton-art";
+    const line = document.createElement("span");
+    line.className = "skeleton-line";
+    row.append(art, line);
+    return row;
+  });
+}
+
+function clearSkeletons() {
+  for (const item of list.querySelectorAll(".skeleton-tile")) item.remove();
+}
+
 async function loadShares() {
   more.disabled = true;
-  status.hidden = offset > 0;
-  if (!status.hidden) localizeValue(status, () => translate("正在加载公开分享…"));
+  status.hidden = true;
+  if (offset === 0 && !list.childElementCount) {
+    list.append(...renderSkeletons());
+  }
   try {
     const response = await fetch("/api/public-shares?offset=" + offset, { credentials: "omit" });
     if (!response.ok) throw new Error();
     const { entries, hasMore } = await response.json();
+    clearSkeletons();
     list.append(...entries.map(renderShare));
     offset += entries.length;
     status.hidden = offset > 0;
@@ -51,6 +78,7 @@ async function loadShares() {
     localizeValue(more, () => translate("加载更多"));
     more.hidden = !hasMore;
   } catch {
+    clearSkeletons();
     localizeValue(status, () => translate("请求失败，请稍后重试。"));
     localizeValue(more, () => translate("重试"));
     status.hidden = more.hidden = false;

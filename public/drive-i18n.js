@@ -190,6 +190,72 @@ const messages = new Map([
   ["，{count} 条原始消息未确认删除，请到原位置检查",["; check the original location for {count} messages whose deletion could not be confirmed"," · 원본 메시지 {count}개의 삭제를 확인할 수 없습니다. 원래 위치를 확인하세요","。元のメッセージ {count} 件の削除を確認できませんでした。元の場所を確認してください"]],
   ["已删除 {done}/{total} 项",["Deleted {done}/{total} items","{done}/{total}개 삭제 완료","{done}/{total} 件を削除しました"]],
   ["已移动 {done}/{total} 项",["Moved {done}/{total} items","{done}/{total}개 이동 완료","{done}/{total} 件を移動しました"]],
+  ["图床",["Image host","이미지 호스팅","画像ホスト"]],
+  ["公开图床",["Public image host","공개 이미지 호스팅","公開画像ホスト"]],
+  ["公开图床目录",["Public image host folder","공개 이미지 호스팅 폴더","公開画像ホストフォルダー"]],
+  ["私有图床目录",["Private image host folder","비공개 이미지 호스팅 폴더","非公開画像ホストフォルダー"]],
+  ["随目录图床",["Inherited image host","상위 이미지 호스팅","フォルダー経由の画像ホスト"]],
+  ["随上级图床",["Inherited image host","상위 이미지 호스팅","上位から継承中"]],
+  ["设为图床",["Enable image host","이미지 호스팅 켜기","画像ホストに設定"]],
+  ["开启图床",["Enable image host","이미지 호스팅 켜기","画像ホストを有効化"]],
+  ["关闭图床",["Disable image host","이미지 호스팅 끄기","画像ホストを無効化"]],
+  ["开启图床权限（允许访客无限传图并生成图片直链）",["Enable image hosting (visitors can upload images freely and get direct links)","이미지 호스팅 권한 사용 (방문자 무제한 이미지 업로드 및 직접 링크 생성)","画像ホスト権限を有効化（訪問者が画像を無制限にアップロードして直リンクを取得可能）"]],
+  ["已开启「{name}」的图床权限",["Enabled image hosting for “{name}”","‘{name}’의 이미지 호스팅을 활성화했습니다","「{name}」の画像ホスト権限を有効にしました"]],
+  ["已关闭「{name}」的图床权限",["Disabled image hosting for “{name}”","‘{name}’의 이미지 호스팅을 비활성화했습니다","「{name}」の画像ホスト権限を無効にしました"]],
+  ["图床上传",["Image host upload","이미지 호스팅 업로드","画像ホストアップロード"]],
+  ["图床模式",["Image host mode","이미지 호스팅 모드","画像ホストモード"]],
+  ["拖放、粘贴或选择图片上传",["Drop, paste, or choose images to upload","이미지를 끌어 놓거나 붙여넣거나 선택해 업로드","画像をドロップ、貼り付け、または選択してアップロード"]],
+  ["自动生成带后缀的高速图床外链（支持 JPG、PNG、GIF、WebP、AVIF）",["Generates fast direct image links with file extensions (JPG, PNG, GIF, WebP, AVIF)","확장자가 포함된 빠른 이미지 직접 링크 자동 생성 (JPG, PNG, GIF, WebP, AVIF)","拡張子付きの高速画像直リンクを自動生成（JPG、PNG、GIF、WebP、AVIF 対応）"]],
+  ["单张不超过 {limit} MiB · 自动生成带后缀的高速图床直链",["Up to {limit} MiB per image · Generates fast direct links with extensions","장당 최대 {limit} MiB · 확장자가 포함된 이미지 직접 링크 생성","1枚あたり最大 {limit} MiB · 拡張子付きの高速画像直リンクを生成"]],
+  ["访客与管理员均可无限上传图片，自动生成高速图床直链",["Visitors and administrators can upload images freely and get direct image links","방문자와 관리자 모두 이미지를 업로드하고 직접 링크를 받을 수 있습니다","訪問者と管理者の両方が画像をアップロードして直リンクを取得できます"]],
+  ["仅管理员自己可上传图片，生成的图片直链支持外部网页引用",["Only the administrator can upload; generated direct links can be embedded externally","관리자만 업로드할 수 있으며 생성된 직접 링크는 외부 웹페이지에서 사용할 수 있습니다","管理者のみアップロード可能。生成された画像直リンクは外部サイトに埋め込めます"]],
+  ["上传图片自动生成带后缀的高速直链",["Uploaded images automatically get fast direct links","업로드한 이미지에 빠른 직접 링크가 자동 생성됩니다","アップロードした画像に拡張子付きの直リンクを自動生成します"]],
+  ["自动压缩为 WebP",["Auto-compress to WebP","WebP로 자동 압축","WebP に自動圧縮"]],
+  ["选择图片",["Choose images","이미지 선택","画像を選択"]],
+  ["上传图片",["Upload images","이미지 업로드","画像をアップロード"]],
+  ["这个图床还没有图片，欢迎上传第一张图片。",["No images yet. Upload the first image!","아직 이미지가 없습니다. 첫 번째 이미지를 업로드해 보세요.","まだ画像がありません。最初の画像をアップロードしましょう。"]],
+  ["图床仅支持上传 JPG、PNG、GIF、WebP 或 AVIF 图片",["Image host only accepts JPG, PNG, GIF, WebP, or AVIF images.","이미지 호스팅은 JPG, PNG, GIF, WebP, AVIF 이미지만 지원합니다.","画像ホストは JPG、PNG、GIF、WebP、AVIF 画像のみ対応しています。"]],
+  ["公开图床目录不支持访客新建文件夹",["Creating subfolders is disabled in public image host folders.","공개 이미지 호스팅 폴더에서는 새 폴더를 만들 수 없습니다.","公開画像ホストフォルダーでは新規フォルダーを作成できません。"]],
+  ["复制直链",["Copy direct URL","직접 링크 복사","直リンクをコピー"]],
+  ["直链",["Direct URL","직접 링크","直リンク"]],
+  ["复制 Markdown",["Copy Markdown","Markdown 복사","Markdown をコピー"]],
+  ["复制 HTML",["Copy HTML","HTML 복사","HTML をコピー"]],
+  ["复制图片外链",["Copy image URL","이미지 링크 복사","画像リンクをコピー"]],
+  ["已复制图片直链",["Direct image URL copied","이미지 직접 링크를 복사했습니다","画像の直リンクをコピーしました"]],
+  ["已复制 Markdown 外链",["Markdown image link copied","Markdown 이미지 링크를 복사했습니다","Markdown 画像リンクをコピーしました"]],
+  ["已复制 HTML 外链",["HTML image tag copied","HTML 이미지 태그를 복사했습니다","HTML 画像タグをコピーしました"]],
+  ["已复制 BBCode 外链",["BBCode image tag copied","BBCode 이미지 태그를 복사했습니다","BBCode 画像タグをコピーしました"]],
+  ["已复制全部图片直链",["Copied all direct image URLs","모든 이미지 직접 링크를 복사했습니다","すべての画像直リンクをコピーしました"]],
+  ["已复制全部 Markdown",["Copied all Markdown links","모든 Markdown 링크를 복사했습니다","すべての Markdown リンクをコピーしました"]],
+  ["复制全部直链",["Copy all URLs","전체 링크 복사","すべての直リンクをコピー"]],
+  ["复制全部 Markdown",["Copy all Markdown","전체 Markdown 복사","すべての Markdown をコピー"]],
+  ["图床外链（{count}）",["Image links ({count})","이미지 링크 ({count})","画像リンク（{count}）"]],
+  ["图片直链",["Direct image URL","이미지 직접 링크","画像直リンク"]],
+  ["清空",["Clear","비우기","クリア"]],
+  ["访客与管理员均可无限上传图片，公开 API 免密钥直接调用",["Visitors and administrators can upload freely; the public API requires no key","방문자와 관리자 모두 업로드 가능하며 공개 API는 키 없이 호출할 수 있습니다","訪問者・管理者ともにアップロード可能。公開 API はキー不要で直接呼び出せます"]],
+  ["免密钥 API",["Keyless API","무인증 API","キー不要 API"]],
+  ["私有 API · 需密钥",["Private API · Key required","비공개 API · 키 필요","非公開 API · キー必要"]],
+  ["图床 API 地址",["Image host API URL","이미지 호스팅 API 주소","画像ホスト API URL"]],
+  ["复制 API",["Copy API","API 복사","API をコピー"]],
+  ["API 说明",["API Docs","API 안내","API ガイド"]],
+  ["已复制图床 API 地址",["Copied image host API URL","이미지 호스팅 API 주소를 복사했습니다","画像ホスト API URL をコピーしました"]],
+  ["图床 API",["Image Host API","이미지 호스팅 API","画像ホスト API"]],
+  ["API 接口地址",["API Endpoint URL","API 엔드포인트 주소","API エンドポイント URL"]],
+  ["PicGo / ShareX 配置",["PicGo / ShareX Settings","PicGo / ShareX 설정","PicGo / ShareX 設定"]],
+  ["API 地址",["API URL","API 주소","API URL"]],
+  ["POST 参数名",["POST field name","POST 필드 이름","POST フィールド名"]],
+  ["JSON 路径",["JSON path","JSON 경로","JSON パス"]],
+  ["自定义请求头",["Custom headers","사용자 지정 헤더","カスタムヘッダー"]],
+  ["无需填写（公开免密钥）",["None (public keyless API)","불필요 (공개 무인증)","不要（公開・キー不要）"]],
+  ["curl 调用示例",["curl Example","curl 호출 예시","curl 呼び出し例"]],
+  ["复制命令",["Copy command","명령어 복사","コマンドをコピー"]],
+  ["已复制 curl 命令",["Copied curl command","curl 명령어를 복사했습니다","curl コマンドをコピーしました"]],
+  ["此目录为公开图床，调用无需任何密钥，支持表单（file）或二进制流直接上传并返回图片外链。",["This is a public image host folder. No API key is required. Upload via multipart form (file) or raw binary body to get image links.","이 폴더는 공개 이미지 호스팅입니다. 키 없이 멀티파트 폼(file) 또는 바이너리로 업로드해 이미지 링크를 받을 수 있습니다.","このフォルダーは公開画像ホストです。キー不要でマルチパートフォーム（file）またはバイナリを送信し、画像リンクを取得できます。"]],
+  ["此目录为私有图床，仅限本人上传，请在请求头携带 Authorization: Bearer <管理员密钥>。",["This is a private image host folder. Pass Authorization: Bearer <admin key> in the request header.","비공개 이미지 호스팅 폴더입니다. 요청 헤더에 Authorization: Bearer <관리자 키>를 포함하세요.","非公開画像ホストです。リクエストヘッダーに Authorization: Bearer <管理者キー> を指定してください。"]],
+  ["私有图床接口需要携带 Bearer 密钥",["Private image host API requires a Bearer key.","비공개 이미지 호스팅 API는 Bearer 키가 필요합니다.","非公開画像ホスト API には Bearer キーが必要です。"]],
+  ["图床密钥无效",["Invalid image host key.","유효하지 않은 이미지 호스팅 키입니다.","画像ホストのキーが無効です。"]],
+  ["图床接口地址已失效",["This image host API URL has expired.","이미지 호스팅 API 주소가 만료되었습니다.","この画像ホスト API URL は無効です。"]],
+  ["该公开目录未开启图床权限",["Image hosting is not enabled for this shared folder.","이 공유 폴더에는 이미지 호스팅 권한이 켜져 있지 않습니다.","この共有フォルダーでは画像ホスト権限が有効になっていません。"]],
 ]);
 
 function preferredLanguage() {
@@ -208,16 +274,44 @@ export const translate = (source, values = {}) =>
     .replace(/\{(\w+)\}/g, (placeholder, key) => values[key] ?? placeholder);
 
 const bindings = new WeakMap();
+const nodeRefs = new WeakMap();
+const trackedRefs = new Set();
+
+function trackNode(node) {
+  if (!nodeRefs.has(node)) {
+    const ref = new WeakRef(node);
+    nodeRefs.set(node, ref);
+    trackedRefs.add(ref);
+  }
+}
 
 export function localizeValue(node, render, property = "textContent") {
   let properties = bindings.get(node);
-  if (!properties) bindings.set(node, properties = new Map());
+  if (!properties) {
+    bindings.set(node, properties = new Map());
+    trackNode(node);
+  }
   properties.set(property, render);
   renderProperty(node, property, render);
 }
 
+function bindStaticValue(node, render, property) {
+  let properties = bindings.get(node);
+  if (!properties) {
+    bindings.set(node, properties = new Map());
+    trackNode(node);
+  }
+  properties.set(property, render);
+  if (language !== "zh") renderProperty(node, property, render);
+}
+
 export function clearLocalizedValue(node) {
   bindings.delete(node);
+  const ref = nodeRefs.get(node);
+  if (ref) {
+    trackedRefs.delete(ref);
+    nodeRefs.delete(node);
+  }
 }
 
 function renderProperty(node, property, render) {
@@ -227,33 +321,42 @@ function renderProperty(node, property, render) {
 }
 
 export function localizeDrive() {
+  const picker = document.querySelector("[data-drive-language]");
+  if (picker) picker.value = language;
+  document.documentElement.lang = language === "zh" ? "zh-CN" : language;
   const walker = document.createTreeWalker(document.documentElement, NodeFilter.SHOW_TEXT);
   while (walker.nextNode()) {
     const node = walker.currentNode;
     const source = node.data.trim();
     if (messages.has(source)) {
       const original = node.data;
-      localizeValue(node, () => original.replace(source, () => translate(source)), "data");
+      bindStaticValue(node, () => original.replace(source, () => translate(source)), "data");
     }
   }
   for (const element of document.querySelectorAll("[aria-label], [placeholder], [title]")) {
     for (const attribute of ["aria-label", "placeholder", "title"]) {
       const source = element.getAttribute(attribute);
-      if (messages.has(source)) localizeValue(element, () => translate(source), "@" + attribute);
+      if (messages.has(source)) bindStaticValue(element, () => translate(source), "@" + attribute);
     }
   }
-  const picker = document.querySelector("[data-drive-language]");
   function apply(next) {
+    if (next === language && document.documentElement.lang === (next === "zh" ? "zh-CN" : next)) {
+      if (picker) picker.value = language;
+      return;
+    }
     language = next;
     if (picker) picker.value = language;
     document.documentElement.lang = language === "zh" ? "zh-CN" : language;
-    const nodes = document.createTreeWalker(document.documentElement, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
-    while (nodes.nextNode()) {
-      const node = nodes.currentNode;
-      for (const [property, render] of bindings.get(node) ?? []) renderProperty(node, property, render);
+    for (const ref of trackedRefs) {
+      const node = ref.deref();
+      const properties = node ? bindings.get(node) : null;
+      if (!properties) {
+        trackedRefs.delete(ref);
+        continue;
+      }
+      for (const [property, render] of properties) renderProperty(node, property, render);
     }
   }
-  apply(language);
   picker?.addEventListener("change", () => {
     apply(picker.value);
     try {
