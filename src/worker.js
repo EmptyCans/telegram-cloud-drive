@@ -1303,10 +1303,10 @@ async function publicShares(db, url) {
 }
 
 async function activeShortShare(db, code) {
-  const item = await db.prepare(`SELECT id, kind, name, mime, image_host,
-      CASE WHEN kind = 'folder' THEN ${hasImageHostAncestor("id")} ELSE 0 END AS in_image_host
-    FROM entries
-    WHERE share_code = ? AND deleted_at IS NULL AND ${activeShare}`).bind(code).first();
+  const item = await db.prepare(`SELECT item.id, item.kind, item.name, item.mime, item.image_host,
+      CASE WHEN item.kind = 'folder' THEN ${hasImageHostAncestor("item.id")} ELSE 0 END AS in_image_host
+    FROM entries AS item
+    WHERE item.share_code = ? AND item.deleted_at IS NULL AND ${activeShare}`).bind(code).first();
   if (!item) throw new HttpError(404, "分享链接已失效");
   return item;
 }
