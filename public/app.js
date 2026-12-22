@@ -160,8 +160,18 @@ function loggedOut() {
   $("login").hidden = false;
 }
 
-async function loggedIn() {
+async function loggedIn(optimistic = false) {
   const view = location.hash === "#links" ? "links" : location.hash === "#tokens" ? "tokens" : "files";
+  function revealManager() {
+    $("token").value = "";
+    $("login").hidden = true;
+    $("notice").textContent = "";
+    $("file-view").hidden = view !== "files";
+    $("links-view").hidden = view !== "links";
+    $("tokens-view").hidden = view !== "tokens";
+    $("manager").hidden = $("account-actions").hidden = false;
+  }
+  if (optimistic) revealManager();
   if (view === "links") {
     linksPage = 0;
     await Promise.all([loadFolderTree(), refreshLinks()]);
@@ -171,13 +181,7 @@ async function loggedIn() {
     await refresh(null, loadFolderTree());
   }
   sessionStorage.setItem("cloud-drive-token", token);
-  $("token").value = "";
-  $("login").hidden = true;
-  $("notice").textContent = "";
-  $("file-view").hidden = view !== "files";
-  $("links-view").hidden = view !== "links";
-  $("tokens-view").hidden = view !== "tokens";
-  $("manager").hidden = $("account-actions").hidden = false;
+  if (!optimistic) revealManager();
 }
 
 function resetFilters() {
@@ -1516,4 +1520,5 @@ for (const close of document.querySelectorAll("[data-close]")) {
   close.addEventListener("click", () => close.closest("dialog").close());
 }
 api("/api/config").then(applyConfig).catch((error) => notice(error.message, true));
-if (token) action(loggedIn)();
+if (token) action(() => loggedIn(true))();
+else $("login").hidden = false;

@@ -159,10 +159,10 @@ small, p { color: var(--muted); }
   box-shadow: 0 4px 12px #2c58e238, inset 0 1px 0 #ffffff45;
 }
 main { padding-block: clamp(18px, 3vw, 34px); }
-body:has(#manager[hidden]) {
+body:has(#login:not([hidden])) {
   background: radial-gradient(ellipse 80% 440px at 50% 6%, var(--login-glow) 0%, transparent 66%), var(--page);
 }
-body:has(#manager[hidden]) main { padding-top: clamp(44px, 11vh, 118px); }
+body:has(#login:not([hidden])) main { padding-top: clamp(44px, 11vh, 118px); }
 #login {
   width: min(100%, 420px);
   margin-inline: auto;
