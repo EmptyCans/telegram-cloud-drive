@@ -1,30 +1,73 @@
+const coverBlobCache = new Map();
+const maxCachedCovers = 240;
+
+function rememberCover(key, blob) {
+  if (!blob) return;
+  if (coverBlobCache.has(key)) coverBlobCache.delete(key);
+  else if (coverBlobCache.size >= maxCachedCovers) {
+    coverBlobCache.delete(coverBlobCache.keys().next().value);
+  }
+  coverBlobCache.set(key, blob);
+}
+
+export function clearCoverCache() {
+  coverBlobCache.clear();
+}
+
 function frameReady(video, signal) {
   return new Promise((resolve, reject) => {
     const ready = () => finish();
     const fail = () => finish(new Error("无法生成视频封面"));
     const timer = setTimeout(fail, 8000);
+    function onMetadata() {
+      if (video.readyState < 2 && Number.isFinite(video.duration) && video.duration > 0) {
+        video.currentTime = Math.min(0.08, video.duration / 2);
+      }
+    }
     function finish(error) {
       clearTimeout(timer);
+      video.removeEventListener("loadedmetadata", onMetadata);
       video.removeEventListener("loadeddata", ready);
+      video.removeEventListener("seeked", ready);
       video.removeEventListener("error", fail);
       signal.removeEventListener("abort", fail);
       if (error) reject(error);
       else resolve();
     }
-    video.addEventListener("loadeddata", ready);
-    video.addEventListener("error", fail);
-    signal.addEventListener("abort", fail);
+    video.addEventListener("loadedmetadata", onMetadata, { once: true });
+    video.addEventListener("loadeddata", ready, { once: true });
+    video.addEventListener("seeked", ready, { once: true });
+    video.addEventListener("error", fail, { once: true });
+    signal.addEventListener("abort", fail, { once: true });
     if (signal.aborted) fail();
   });
 }
 
 async function resize(source, width, height) {
+  if (!width || !height) return null;
   const scale = Math.min(1, 240 / width, 160 / height);
   const canvas = document.createElement("canvas");
   canvas.width = Math.max(1, Math.round(width * scale));
   canvas.height = Math.max(1, Math.round(height * scale));
   canvas.getContext("2d").drawImage(source, 0, 0, canvas.width, canvas.height);
-  return new Promise((resolve) => canvas.toBlob(resolve, "image/webp", 0.8));
+  return new Promise((resolve) => canvas.toBlob(resolve, "image/webp", 0.82));
+}
+
+async function makeVideoCoverFromUrl(url, signal, revokeAfter = false) {
+  const video = document.createElement("video");
+  video.preload = "metadata";
+  video.muted = true;
+  video.playsInline = true;
+  try {
+    const ready = frameReady(video, signal);
+    video.src = url;
+    await ready;
+    return await resize(video, video.videoWidth, video.videoHeight);
+  } finally {
+    video.removeAttribute("src");
+    video.load();
+    if (revokeAfter) URL.revokeObjectURL(url);
+  }
 }
 
 async function makeCover(blob, type, signal) {
@@ -37,51 +80,60 @@ async function makeCover(blob, type, signal) {
       image.close();
     }
   }
-
-  const video = document.createElement("video");
-  video.preload = "auto";
-  video.muted = true;
-  video.playsInline = true;
-  const url = URL.createObjectURL(source);
-  try {
-    const ready = frameReady(video, signal);
-    video.src = url;
-    await ready;
-    return await resize(video, video.videoWidth, video.videoHeight);
-  } finally {
-    video.removeAttribute("src");
-    video.load();
-    URL.revokeObjectURL(url);
-  }
+  return makeVideoCoverFromUrl(URL.createObjectURL(source), signal, true);
 }
 
 export function observeCovers(grid, headers) {
   const controller = new AbortController();
   const { signal } = controller;
   const urls = new Set();
-  const pending = [];
+  const pendingImages = [];
+  const pendingVideos = [];
+  const keyPrefix = headers?.Authorization ? "auth:" : "pub:";
   let active = 0;
 
-  async function fill(tile) {
-    const type = tile.dataset.coverType;
-    const response = await fetch(tile.dataset.coverSource, { credentials: "omit", headers, signal, priority: "low" });
-    if (!response.ok) return;
-    const cover = await makeCover(await response.blob(), type, signal);
-    if (!cover || signal.aborted) return;
+  function mountCover(tile, cover, type, immediate = false) {
     const url = URL.createObjectURL(cover);
     urls.add(url);
     const image = document.createElement("img");
     image.alt = "";
+    image.decoding = "async";
     image.src = url;
     tile.classList.add("media-cover");
+    if (immediate) tile.classList.add("media-cover-instant");
     tile.classList.toggle("video-cover", type.startsWith("video/"));
     tile.replaceChildren(image);
   }
 
+  async function fill(tile) {
+    const type = tile.dataset.coverType;
+    const sourceUrl = tile.dataset.coverSource;
+    const cacheKey = keyPrefix + sourceUrl;
+    const cached = coverBlobCache.get(cacheKey);
+    if (cached) {
+      rememberCover(cacheKey, cached);
+      if (!signal.aborted) mountCover(tile, cached, type, true);
+      return;
+    }
+    let cover;
+    if (!headers?.Authorization && type.startsWith("video/")) {
+      const separator = sourceUrl.includes("?") ? "&" : "?";
+      cover = await makeVideoCoverFromUrl(sourceUrl + separator + "preview=1", signal, false);
+    } else {
+      const response = await fetch(sourceUrl, { credentials: "omit", headers, signal, priority: "low" });
+      if (!response.ok) return;
+      cover = await makeCover(await response.blob(), type, signal);
+    }
+    if (!cover || signal.aborted) return;
+    rememberCover(cacheKey, cover);
+    mountCover(tile, cover, type);
+  }
+
   function processQueue() {
-    while (!signal.aborted && active < 2 && pending.length) {
+    while (!signal.aborted && active < 4 && (pendingImages.length || pendingVideos.length)) {
       active += 1;
-      fill(pending.shift()).catch(() => {
+      const next = pendingImages.shift() ?? pendingVideos.shift();
+      fill(next).catch(() => {
         // Keep the file icon if the browser cannot render a cover.
       }).finally(() => {
         active -= 1;
@@ -94,18 +146,30 @@ export function observeCovers(grid, headers) {
     for (const entry of entries) {
       if (!entry.isIntersecting) continue;
       observer.unobserve(entry.target);
-      pending.push(entry.target);
+      const bucket = entry.target.dataset.coverType?.startsWith("video/") ? pendingVideos : pendingImages;
+      bucket.push(entry.target);
     }
     processQueue();
-  }, { rootMargin: "120px" });
+  }, { rootMargin: "160px" });
+
   function observe(container) {
-    for (const tile of container.querySelectorAll("[data-cover-type]")) observer.observe(tile);
+    for (const tile of container.querySelectorAll("[data-cover-type]")) {
+      const cacheKey = keyPrefix + tile.dataset.coverSource;
+      const cached = coverBlobCache.get(cacheKey);
+      if (cached) {
+        rememberCover(cacheKey, cached);
+        mountCover(tile, cached, tile.dataset.coverType, true);
+      } else {
+        observer.observe(tile);
+      }
+    }
   }
   observe(grid);
   function disconnect() {
     observer.disconnect();
     controller.abort();
-    pending.length = 0;
+    pendingImages.length = 0;
+    pendingVideos.length = 0;
     for (const url of urls) URL.revokeObjectURL(url);
   }
   return { observe, disconnect };

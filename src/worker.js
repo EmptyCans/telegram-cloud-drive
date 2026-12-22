@@ -6,12 +6,21 @@ const downloadLimit = 20 * MiB;
 const defaults = { title: "云盘", description: "", maxUploadMiB: 20, externalUploadEnabled: false };
 const configKey = "site:config";
 const imageTypes = new Set(["image/jpeg", "image/png", "image/gif", "image/webp", "image/avif"]);
+const inlineMediaPrefix = /^(?:video|audio)\//;
 const columns = "id, parent_id, kind, name, mime, size, tags, share_code, share_expires_at, created_at";
 const activeShare = "(share_expires_at IS NULL OR share_expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))";
 const shareDurations = new Set([3600, 86400, 604800, 2592000]);
 const shortSharePath = /^\/s\/([a-zA-Z0-9_-]{12}|[a-f0-9]{18})$/;
 const shareDownloadPath = /^\/api\/share\/([a-zA-Z0-9_-]{12}|[a-f0-9]{18})\/download$/;
 const inboxPath = /^\/api\/inbox\/([a-zA-Z0-9_-]{12}|[a-f0-9]{18})$/;
+
+let schemaReady = false;
+let cachedConfig = null;
+let cachedConfigUntil = 0;
+const configCacheMs = 20_000;
+const filePathCache = new Map();
+const filePathTtlMs = 45 * 60 * 1000;
+const filePathMaxEntries = 512;
 
 function hasSharedAncestor(folder, code) {
   return `EXISTS (
@@ -80,9 +89,14 @@ function validateConfig(value) {
   return { title, description, maxUploadMiB, externalUploadEnabled: value.externalUploadEnabled === true };
 }
 
-async function getConfig(env) {
-  const stored = await env.CONFIG.get(configKey, "json");
-  return stored === null ? defaults : validateConfig(stored);
+async function getConfig(env, fresh = false) {
+  const now = Date.now();
+  if (!fresh && cachedConfig && now < cachedConfigUntil) return cachedConfig;
+  const stored = await env.CONFIG.get(configKey, fresh ? "json" : { type: "json", cacheTtl: 60 });
+  const value = stored === null ? defaults : validateConfig(stored);
+  cachedConfig = value;
+  cachedConfigUntil = now + configCacheMs;
+  return value;
 }
 
 async function bodyJson(request) {
@@ -118,7 +132,18 @@ function validName(value) {
 
 async function database(env) {
   const db = env.DB;
-  const { results: fields } = await db.prepare("PRAGMA table_info(entries)").all();
+  if (schemaReady) return db;
+  // Keep the existing table and file short codes when adding links for subfolders.
+  const folderLinksTable = `CREATE TABLE IF NOT EXISTS folder_file_links (
+    folder_code TEXT NOT NULL,
+    file_id TEXT NOT NULL,
+    code TEXT NOT NULL UNIQUE DEFAULT (lower(hex(randomblob(9)))),
+    PRIMARY KEY (folder_code, file_id)
+  )`;
+  const [{ results: fields }] = await db.batch([
+    db.prepare("PRAGMA table_info(entries)"),
+    db.prepare(folderLinksTable)
+  ]);
   if (!fields.length) {
     await db.batch([
       db.prepare(entriesTable("entries")),
@@ -133,15 +158,13 @@ async function database(env) {
         if (!error.message.includes("duplicate column name: " + column)) throw error;
       }
     }
-    if (fields.some(({ name }) => name === "share_token")) await migrateShareCodes(db);
+    if (fields.some(({ name }) => name === "share_token")) {
+      await migrateShareCodes(db);
+    } else {
+      await db.batch(entryIndexes(db));
+    }
   }
-  // Keep the existing table and file short codes when adding links for subfolders.
-  await db.prepare(`CREATE TABLE IF NOT EXISTS folder_file_links (
-    folder_code TEXT NOT NULL,
-    file_id TEXT NOT NULL,
-    code TEXT NOT NULL UNIQUE DEFAULT (lower(hex(randomblob(9)))),
-    PRIMARY KEY (folder_code, file_id)
-  )`).run();
+  schemaReady = true;
   return db;
 }
 
@@ -167,6 +190,7 @@ function entriesTable(table) {
 function entryIndexes(db) {
   return [
     db.prepare("CREATE INDEX IF NOT EXISTS entries_parent_active ON entries(parent_id, kind, created_at DESC, id) WHERE deleted_at IS NULL"),
+    db.prepare("CREATE INDEX IF NOT EXISTS entries_folders_active ON entries(name COLLATE NOCASE, id) WHERE kind = 'folder' AND deleted_at IS NULL"),
     db.prepare("CREATE UNIQUE INDEX IF NOT EXISTS entries_share_code ON entries(share_code) WHERE share_code IS NOT NULL")
   ];
 }
@@ -403,37 +427,95 @@ async function upload(request, db, env, { name, parent, inboxCode, maxUploadMiB 
   }
 }
 
-async function content(db, env, column, id, preview, inboxCode = null) {
+function validTelegramFilePath(filePath) {
+  return typeof filePath === "string" && /^[\w./-]+$/.test(filePath) && !filePath.split("/").includes("..");
+}
+
+async function resolveTelegramFilePath(env, fileId, forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh) {
+    const cached = filePathCache.get(fileId);
+    if (cached) {
+      if (cached.expiresAt > now) {
+        filePathCache.delete(fileId);
+        filePathCache.set(fileId, cached);
+        return cached.path;
+      }
+      filePathCache.delete(fileId);
+    }
+  }
+  const file = await telegram(env, "getFile", new URLSearchParams({ file_id: fileId }));
+  if (!validTelegramFilePath(file.file_path)) {
+    throw new HttpError(502, "无法读取文件，请稍后重试");
+  }
+  if (filePathCache.size >= filePathMaxEntries) {
+    filePathCache.delete(filePathCache.keys().next().value);
+  }
+  filePathCache.set(fileId, { path: file.file_path, expiresAt: now + filePathTtlMs });
+  return file.file_path;
+}
+
+async function content(request, db, env, column, id, preview, inboxCode = null, allowMediaInline = false) {
   const expiry = column === "share_code" ? `AND ${activeShare}` : "";
   const scope = inboxCode ? `AND ${hasSharedAncestor("item.parent_id", "?2")}` : "";
   const item = await db.prepare(
-    `SELECT name, mime, size, telegram_file_id FROM entries AS item
+    `SELECT id, name, mime, size, telegram_file_id FROM entries AS item
      WHERE ${column} = ?1 AND kind = 'file' AND deleted_at IS NULL ${expiry} ${scope}`
   ).bind(...(inboxCode ? [id, inboxCode] : [id])).first();
   if (!item) throw new HttpError(404, "文件不存在或链接已失效");
   if (item.size > downloadLimit) throw new HttpError(413, "文件超过下载大小限制");
-  const type = preview ? previewType(item) : undefined;
-  const token = telegramToken(env);
-  const file = await telegram(env, "getFile", new URLSearchParams({ file_id: item.telegram_file_id }));
-  if (typeof file.file_path !== "string" || !/^[\w./-]+$/.test(file.file_path) || file.file_path.split("/").includes("..")) {
-    throw new HttpError(502, "无法读取文件，请稍后重试");
-  }
-  const upstream = await fetch(`https://api.telegram.org/file/bot${token}/${file.file_path}`, { redirect: "manual" })
-    .catch(() => null);
-  if (!upstream?.ok || !upstream.body) throw new HttpError(502, "下载失败，请稍后重试");
-  const inlineType = imageTypes.has(type) ? type : null;
+  const type = (preview || allowMediaInline) ? previewType(item) : undefined;
+  const inlineType = (preview && imageTypes.has(type)) || (allowMediaInline && inlineMediaPrefix.test(type ?? "")) ? type : null;
   const encodedName = encodeURIComponent(item.name.toWellFormed()).replace(/['()*]/g, (character) =>
     "%" + character.charCodeAt(0).toString(16).toUpperCase());
-  return new Response(upstream.body, {
-    headers: {
-      "Content-Type": inlineType || "application/octet-stream",
-      "X-File-Mime": imageTypes.has(item.mime) ? item.mime : "application/octet-stream",
-      "Content-Disposition": `${inlineType ? "inline" : "attachment"}; filename*=UTF-8''${encodedName}`,
-      "Cache-Control": "no-store",
-      "X-Content-Type-Options": "nosniff",
-      "Content-Security-Policy": "default-src 'none'; sandbox"
+  const etag = `"${item.id}-${inlineType ? "i" : "a"}-${encodedName}"`;
+  const baseHeaders = {
+    "Content-Type": inlineType || "application/octet-stream",
+    "X-File-Mime": imageTypes.has(item.mime) ? item.mime : "application/octet-stream",
+    "Content-Disposition": `${inlineType ? "inline" : "attachment"}; filename*=UTF-8''${encodedName}`,
+    "Cache-Control": "private, no-cache",
+    "ETag": etag,
+    "Vary": "Authorization",
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "default-src 'none'; sandbox"
+  };
+  const range = request.headers.get("Range");
+  const upstreamHeaders = range && /^bytes=\d*-\d*$/.test(range) ? { Range: range } : undefined;
+  const ifNoneMatch = request.headers.get("If-None-Match");
+  if (!upstreamHeaders && ifNoneMatch && ifNoneMatch.split(",").map((part) => part.trim()).includes(etag)) {
+    return new Response(null, { status: 304, headers: baseHeaders });
+  }
+  const token = telegramToken(env);
+  const hadCachedPath = filePathCache.has(item.telegram_file_id);
+  let filePath = await resolveTelegramFilePath(env, item.telegram_file_id);
+  let upstream = await fetch(`https://api.telegram.org/file/bot${token}/${filePath}`, {
+    headers: upstreamHeaders,
+    redirect: "manual"
+  }).catch(() => null);
+  if (hadCachedPath && (!upstream || (!upstream.ok && upstream.status !== 206))) {
+    filePathCache.delete(item.telegram_file_id);
+    filePath = await resolveTelegramFilePath(env, item.telegram_file_id, true);
+    upstream = await fetch(`https://api.telegram.org/file/bot${token}/${filePath}`, {
+      headers: upstreamHeaders,
+      redirect: "manual"
+    }).catch(() => null);
+  }
+  const validStatus = upstream?.status === 200 || (Boolean(upstreamHeaders) && upstream?.status === 206);
+  if (!validStatus || !upstream.body) throw new HttpError(502, "下载失败，请稍后重试");
+  const headers = new Headers(baseHeaders);
+  headers.set("Accept-Ranges", "bytes");
+  if (!upstream.headers.has("Content-Encoding")) {
+    const contentLength = upstream.headers.get("Content-Length");
+    if (contentLength) headers.set("Content-Length", contentLength);
+    else if (upstream.status === 200 && Number.isSafeInteger(item.size) && item.size >= 0) {
+      headers.set("Content-Length", String(item.size));
     }
-  });
+  }
+  if (upstream.status === 206) {
+    const contentRange = upstream.headers.get("Content-Range");
+    if (contentRange) headers.set("Content-Range", contentRange);
+  }
+  return new Response(upstream.body, { status: upstream.status, headers });
 }
 
 async function moveEntry(db, id, parent) {
@@ -563,10 +645,11 @@ async function publicFolder(request, db, env, url, code, folder) {
     AND (?4 = '' OR instr(lower(name), lower(?4)) > 0)
     AND ${filter.sql}
     ORDER BY kind DESC, ${order}, id LIMIT 51 OFFSET ?3`).bind(id, code, offset, query, ...filter.values);
-  if (offset > 0 && url.searchParams.get("tree") === "0") {
+  if (url.searchParams.get("tree") === "0") {
     const { results } = await entriesQuery.all();
     const entries = await addFolderEntryCodes(db, results.slice(0, 50), code);
-    return json({ entries, hasMore: results.length > 50 });
+    return json({ id, name: folder.name, parent: folder.parent_id ?? null, root: id === rootId,
+      entries, hasMore: results.length > 50 });
   }
   const tree = `WITH RECURSIVE tree(id, parent_id, name) AS (
     SELECT id, NULL, name FROM entries WHERE id = ?1 AND share_code = ?2 AND deleted_at IS NULL AND ${activeShare}
@@ -584,13 +667,13 @@ async function publicFolder(request, db, env, url, code, folder) {
     SELECT tree.id, tree.parent_id, tree.name, coalesce(link.code, ?2) AS folder_code
     FROM tree LEFT JOIN folder_file_links link ON link.folder_code = ?2 AND link.file_id = tree.id
     ORDER BY tree.name COLLATE NOCASE, tree.id`).bind(rootId, code);
-  const [[, { results }, { results: folders }], { maxUploadMiB }] = await Promise.all([
+  const [[, { results }, { results: folders }], { title: siteTitle, maxUploadMiB }] = await Promise.all([
     db.batch([createFolderLinks, entriesQuery, treeQuery]),
     getConfig(env)
   ]);
   const entries = await addFolderEntryCodes(db, results.slice(0, 50), code);
   return json({ id, name: folder.name, parent: folder.parent_id ?? null, root: id === rootId,
-    entries, folders, rootId, hasMore: results.length > 50, maxUploadMiB });
+    entries, folders, rootId, hasMore: results.length > 50, maxUploadMiB, siteTitle });
 }
 
 async function publicShares(db, url) {
@@ -674,24 +757,25 @@ async function handle(request, env) {
       const item = await activeFolderEntry(db, code);
       if (item.kind === "folder") return sharePage(env, url, "/inbox");
       if (previewType(item)) return sharePage(env, url, "/html-preview");
-      return content(db, env, "id", item.id, false, item.folder_code);
+      return content(request, db, env, "id", item.id, false, item.folder_code);
     }
     const item = await activeShortShare(db, code);
     if (item.kind === "folder") return sharePage(env, url, "/inbox");
     const type = previewType(item);
     if (type && !imageTypes.has(type)) return sharePage(env, url, "/html-preview");
-    return content(db, env, "share_code", code, true);
+    return content(request, db, env, "share_code", code, true);
   }
   const sharedFile = pathname.match(shareDownloadPath);
   if (sharedFile && method === "GET") {
     const code = sharedFile[1];
+    const mediaInline = url.searchParams.get("preview") === "1";
     const db = await database(env);
     if (code.length === 18) {
       const item = await activeFolderEntry(db, code);
       if (item.kind !== "file") throw new HttpError(404, "文件不存在或链接已失效");
-      return content(db, env, "id", item.id, false, item.folder_code);
+      return content(request, db, env, "id", item.id, false, item.folder_code, mediaInline);
     }
-    return content(db, env, "share_code", code, false);
+    return content(request, db, env, "share_code", code, false, null, mediaInline);
   }
   const inbox = pathname.match(inboxPath);
   if (inbox && (method === "GET" || method === "POST")) {
@@ -712,13 +796,15 @@ async function handle(request, env) {
     const input = await bodyJson(request);
     const settings = validateConfig(input);
     if (input.externalUploadEnabled === undefined) {
-      settings.externalUploadEnabled = (await getConfig(env)).externalUploadEnabled;
+      settings.externalUploadEnabled = (await getConfig(env, true)).externalUploadEnabled;
     }
     if (input.externalUploadEnabled === true && !externalUploadKey(env)) {
       throw new HttpError(400, "请先在 Cloudflare 配置独立的 EXTERNAL_UPLOAD_KEY");
     }
     try {
       await env.CONFIG.put(configKey, JSON.stringify(settings));
+      cachedConfig = settings;
+      cachedConfigUntil = Date.now() + configCacheMs;
     } catch (error) {
       if (/429|rate.limit/i.test(error?.message ?? "")) throw new HttpError(429, "配置保存过于频繁，请稍后重试");
       throw error;
@@ -751,7 +837,10 @@ async function handle(request, env) {
   }
   const entry = pathname.match(/^\/api\/entries\/([a-f0-9-]{36})(\/(?:preview|download))?$/);
   if (entry) {
-    if (entry[2] && method === "GET") return content(db, env, "id", entry[1], entry[2] === "/preview");
+    if (entry[2] && method === "GET") {
+      const isPreview = entry[2] === "/preview";
+      return content(request, db, env, "id", entry[1], isPreview, null, isPreview || url.searchParams.get("preview") === "1");
+    }
     if (!entry[2] && method === "PATCH") return updateEntry(db, entry[1], await bodyJson(request));
     if (!entry[2] && method === "DELETE") return removeEntry(db, entry[1], env, url.searchParams.get("legacy"));
   }
@@ -763,7 +852,21 @@ export default {
     try {
       return await handle(request, env);
     } catch (error) {
+      if (!(error instanceof HttpError) && schemaReady && !request.bodyUsed && /no such table/i.test(error?.message ?? "")) {
+        schemaReady = false;
+        try {
+          return await handle(request, env);
+        } catch (retryError) {
+          error = retryError;
+        }
+      }
       if (error instanceof HttpError) return json({ error: error.message }, error.status);
+      console.error(JSON.stringify({
+        message: "unhandled_worker_error",
+        method: request.method,
+        path: new URL(request.url).pathname,
+        error: error instanceof Error ? error.message : String(error)
+      }));
       return json({ error: "服务暂不可用，请稍后重试" }, 500);
     }
   }

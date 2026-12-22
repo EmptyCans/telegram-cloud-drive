@@ -1,7 +1,7 @@
 import { createMediaPreview } from "./media-preview.js";
 import "./notifications.js";
 import { previewType } from "./media-types.js";
-import { observeCovers } from "./media-covers.js";
+import { clearCoverCache, observeCovers } from "./media-covers.js";
 import { fileIcon } from "./file-icons.js";
 import { language, localizeDrive, localizeValue, translate } from "./drive-i18n.js";
 import { formatEntryDate, entryExtension, formatEntryKind, formatEntrySize } from "./entry-format.js";
@@ -37,6 +37,7 @@ let uploadTarget;
 let shareItem;
 let linksPage = 0;
 let linksListing = 0;
+let filesLoaded = false;
 const entryDragType = "application/x-cloud-drive-entry";
 bindViewSwitch($("entry-view-switch"), "cloud-drive-entry-view", "list", (view) => {
   const grid = view === "grid";
@@ -115,7 +116,9 @@ function applyConfig(value) {
 function loggedOut() {
   listing += 1;
   token = "";
+  filesLoaded = false;
   sessionStorage.removeItem("cloud-drive-token");
+  clearCoverCache();
   folders = [];
   folderIndex.clear();
   expandedFolders.clear();
@@ -136,14 +139,20 @@ function loggedOut() {
 }
 
 async function loggedIn() {
-  await api("/api/session");
+  const onLinks = location.hash === "#links";
+  if (onLinks) {
+    linksPage = 0;
+    await Promise.all([loadFolderTree(), refreshLinks()]);
+  } else {
+    await refresh(null, loadFolderTree());
+  }
   sessionStorage.setItem("cloud-drive-token", token);
   $("token").value = "";
   $("login").hidden = true;
   $("notice").textContent = "";
+  $("file-view").hidden = onLinks;
+  $("links-view").hidden = !onLinks;
   $("manager").hidden = $("account-actions").hidden = false;
-  await refresh(null, loadFolderTree());
-  await showLinksView();
 }
 
 function resetFilters() {
@@ -192,7 +201,7 @@ function setBranchExpanded(toggle, branch, id, expanded) {
 
 async function loadFolderTree() {
   const { folders: items } = await api("/api/folders");
-  if ($("manager").hidden) return;
+  if (!token) return;
   folderIndex = new Map(items.map((folder) => [folder.id, folder]));
   folders = folderPath(currentFolder());
   const children = new Map();
@@ -511,8 +520,9 @@ async function showLinksView() {
   $("links-view").hidden = !visible;
   if (visible) {
     linksPage = 0;
-    await loadFolderTree();
-    await refreshLinks();
+    await Promise.all([loadFolderTree(), refreshLinks()]);
+  } else if (!filesLoaded) {
+    await refresh();
   }
 }
 
@@ -633,7 +643,7 @@ function renderItem(item, entries) {
   tile.setAttribute("aria-hidden", "true");
   if (!folder && (type?.startsWith("image/") || type?.startsWith("video/"))) {
     tile.dataset.coverType = type;
-    tile.dataset.coverSource = itemPath(item) + "/download";
+    tile.dataset.coverSource = itemPath(item) + (type.startsWith("image/") ? "/preview" : "/download");
   }
   if (folder) {
     const icon = document.createElement("span");
@@ -743,6 +753,7 @@ async function refresh(focus = null, folderTree = null) {
   if (focus) params.set("focus", focus);
   const [result] = await Promise.all([api("/api/entries?" + params), folderTree]);
   if (sequence !== listing) return;
+  filesLoaded = true;
   if (focus) page = Math.floor(result.offset / pageSize);
   selectTreeFolder();
   if (!result.entries.length && page > 0) {
@@ -921,9 +932,16 @@ document.addEventListener("paste", action(async (event) => {
 
 $("login").addEventListener("submit", action(async (event) => {
   event.preventDefault();
+  const loginButton = event.submitter ?? $("login").querySelector("button");
+  if (loginButton.disabled) return;
   token = $("token").value.trim();
   notice();
-  await loggedIn();
+  loginButton.disabled = true;
+  try {
+    await loggedIn();
+  } finally {
+    loginButton.disabled = false;
+  }
 }));
 $("logout").addEventListener("click", () => { loggedOut(); notice(); });
 $("manage-links").addEventListener("click", () => { location.hash = "links"; });

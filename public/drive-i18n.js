@@ -208,16 +208,44 @@ export const translate = (source, values = {}) =>
     .replace(/\{(\w+)\}/g, (placeholder, key) => values[key] ?? placeholder);
 
 const bindings = new WeakMap();
+const nodeRefs = new WeakMap();
+const trackedRefs = new Set();
+
+function trackNode(node) {
+  if (!nodeRefs.has(node)) {
+    const ref = new WeakRef(node);
+    nodeRefs.set(node, ref);
+    trackedRefs.add(ref);
+  }
+}
 
 export function localizeValue(node, render, property = "textContent") {
   let properties = bindings.get(node);
-  if (!properties) bindings.set(node, properties = new Map());
+  if (!properties) {
+    bindings.set(node, properties = new Map());
+    trackNode(node);
+  }
   properties.set(property, render);
   renderProperty(node, property, render);
 }
 
+function bindStaticValue(node, render, property) {
+  let properties = bindings.get(node);
+  if (!properties) {
+    bindings.set(node, properties = new Map());
+    trackNode(node);
+  }
+  properties.set(property, render);
+  if (language !== "zh") renderProperty(node, property, render);
+}
+
 export function clearLocalizedValue(node) {
   bindings.delete(node);
+  const ref = nodeRefs.get(node);
+  if (ref) {
+    trackedRefs.delete(ref);
+    nodeRefs.delete(node);
+  }
 }
 
 function renderProperty(node, property, render) {
@@ -227,33 +255,42 @@ function renderProperty(node, property, render) {
 }
 
 export function localizeDrive() {
+  const picker = document.querySelector("[data-drive-language]");
+  if (picker) picker.value = language;
+  document.documentElement.lang = language === "zh" ? "zh-CN" : language;
   const walker = document.createTreeWalker(document.documentElement, NodeFilter.SHOW_TEXT);
   while (walker.nextNode()) {
     const node = walker.currentNode;
     const source = node.data.trim();
     if (messages.has(source)) {
       const original = node.data;
-      localizeValue(node, () => original.replace(source, () => translate(source)), "data");
+      bindStaticValue(node, () => original.replace(source, () => translate(source)), "data");
     }
   }
   for (const element of document.querySelectorAll("[aria-label], [placeholder], [title]")) {
     for (const attribute of ["aria-label", "placeholder", "title"]) {
       const source = element.getAttribute(attribute);
-      if (messages.has(source)) localizeValue(element, () => translate(source), "@" + attribute);
+      if (messages.has(source)) bindStaticValue(element, () => translate(source), "@" + attribute);
     }
   }
-  const picker = document.querySelector("[data-drive-language]");
   function apply(next) {
+    if (next === language && document.documentElement.lang === (next === "zh" ? "zh-CN" : next)) {
+      if (picker) picker.value = language;
+      return;
+    }
     language = next;
     if (picker) picker.value = language;
     document.documentElement.lang = language === "zh" ? "zh-CN" : language;
-    const nodes = document.createTreeWalker(document.documentElement, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
-    while (nodes.nextNode()) {
-      const node = nodes.currentNode;
-      for (const [property, render] of bindings.get(node) ?? []) renderProperty(node, property, render);
+    for (const ref of trackedRefs) {
+      const node = ref.deref();
+      const properties = node ? bindings.get(node) : null;
+      if (!properties) {
+        trackedRefs.delete(ref);
+        continue;
+      }
+      for (const [property, render] of properties) renderProperty(node, property, render);
     }
   }
-  apply(language);
   picker?.addEventListener("change", () => {
     apply(picker.value);
     try {

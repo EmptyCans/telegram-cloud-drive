@@ -305,7 +305,7 @@ function renderFolderTree(data) {
   $("inbox-sidebar").hidden = false;
 }
 
-async function loadFolder(target = folderCode, offsetPage = 0, historyMode, filters = { query, fileType, sort }) {
+async function loadFolder(target = folderCode, offsetPage = 0, historyMode, filters = { query, fileType, sort }, includeTree = offsetPage === 0) {
   const sequence = ++listing;
   showMore(false);
   moreRetry.hidden = true;
@@ -314,7 +314,7 @@ async function loadFolder(target = folderCode, offsetPage = 0, historyMode, filt
   try {
     const response = await request(folderQuery({
       offset: offsetPage * pageSize, q: filters.query, sort: filters.sort, type: filters.fileType,
-      ...(offsetPage > 0 ? { tree: "0" } : {})
+      ...(includeTree ? {} : { tree: "0" })
     }, target), { signal: timeout });
     data = await response.json();
   } catch (error) {
@@ -353,12 +353,18 @@ async function loadFolder(target = folderCode, offsetPage = 0, historyMode, filt
   }
   folderCode = target;
   page = offsetPage;
-  maxUploadMiB = data.maxUploadMiB;
+  if (data.maxUploadMiB !== undefined) maxUploadMiB = data.maxUploadMiB;
+  if (data.siteTitle) {
+    const brandHeading = document.querySelector(".brand h1");
+    if (brandHeading) localizeValue(brandHeading, () => data.siteTitle === "云盘" ? translate("云盘") : data.siteTitle);
+  }
   document.title = data.name;
   $("inbox-title").textContent = data.name;
   $("inbox-title").title = data.name;
-  renderBreadcrumbs(data);
-  if (data.folders) renderFolderTree(data);
+  if (data.folders) {
+    renderBreadcrumbs(data);
+    renderFolderTree(data);
+  }
   visibleEntries = data.entries;
   covers?.disconnect();
   grid.replaceChildren(...visibleEntries.map(renderEntry));
@@ -598,7 +604,7 @@ function applyFilters() {
   if (navigating || submit.disabled || form.hidden) return;
   loadFolder(folderCode, 0, undefined, {
     query: $("inbox-query").value.trim(), fileType: $("inbox-type").value, sort: sortSelect.value
-  }).catch(folderError);
+  }, !treeSnapshot).catch(folderError);
 }
 
 $("inbox-search").addEventListener("submit", event => {

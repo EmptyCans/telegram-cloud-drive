@@ -4,3 +4,4 @@ node_modules/
 !.dev.vars.example
 .env*
 /public/document-renderers.js
+/public/renderers/
