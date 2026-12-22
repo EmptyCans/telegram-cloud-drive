@@ -21,6 +21,14 @@ const shortSharePath = /^\/s\/([a-zA-Z0-9_-]{12}|[a-f0-9]{18})$/;
 const directImagePath = /^\/i\/([a-zA-Z0-9_-]{12}|[a-f0-9]{18})(?:\.[a-zA-Z0-9]{2,5})?$/;
 const shareDownloadPath = /^\/api\/share\/([a-zA-Z0-9_-]{12}|[a-f0-9]{18})\/download$/;
 const inboxPath = /^\/api\/inbox\/([a-zA-Z0-9_-]{12}|[a-f0-9]{18})$/;
+const imageApiPath = /^\/api\/image\/([a-zA-Z0-9_-]{12}|[a-f0-9]{18}|[a-f0-9-]{36})$/;
+
+const imageApiCorsHeaders = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Authorization, Content-Type",
+  "Access-Control-Max-Age": "86400"
+};
 
 let schemaReady = false;
 let cachedConfig = null;
@@ -103,8 +111,11 @@ class HttpError extends Error {
   }
 }
 
-function json(data, status = 200) {
-  return Response.json(data, { status, headers: { "Cache-Control": "no-store" } });
+function json(data, status = 200, extraHeaders = undefined) {
+  return Response.json(data, {
+    status,
+    headers: { "Cache-Control": "no-store", ...extraHeaders }
+  });
 }
 
 function newShareCode() {
@@ -310,7 +321,9 @@ function entryTypeFilter(type, firstParameter) {
 }
 
 async function addFolderEntryCodes(db, entries, folderCode = null) {
-  const eligible = folderCode === null ? entries.filter(entry => entry.kind === "file") : entries;
+  const eligible = folderCode === null
+    ? entries.filter((entry) => entry.kind === "file" || !(entry.share_code && (!entry.share_expires_at || Date.parse(entry.share_expires_at) > Date.now())))
+    : entries;
   if (!eligible.length) return entries;
   const ids = JSON.stringify(eligible.map(entry => entry.id));
   const scopes = folderCode === null ? `
@@ -960,19 +973,14 @@ async function resolveExternalImageFolder(db, rawPath) {
   return results[0].id;
 }
 
-async function externalImageUpload(request, env, url) {
-  const key = externalUploadKey(env);
-  const provided = bearerToken(request);
-  if (!key || !provided || !await sameSecret(provided, key)) throw new HttpError(401, "上传接口密钥无效");
-  const config = await getConfig(env);
-  if (!config.externalUploadEnabled) throw new HttpError(403, "对外上传接口未开启");
-  const db = await database(env);
-  const parent = await resolveExternalImageFolder(db, url.searchParams.get("path"));
+async function uploadImageBody(request, db, env, url, { parent, inboxCode = null, maxUploadMiB, cors = false }) {
+  maxUploadMiB ??= (await getConfig(env)).maxUploadMiB;
   const contentType = request.headers.get("Content-Type") ?? "";
+  let response;
   if (contentType.toLowerCase().startsWith("multipart/form-data")) {
-    const limit = config.maxUploadMiB * MiB;
+    const limit = maxUploadMiB * MiB;
     if (Number(request.headers.get("Content-Length")) > limit + 65536) {
-      throw new HttpError(413, `文件不能超过 ${config.maxUploadMiB} MiB`);
+      throw new HttpError(413, `文件不能超过 ${maxUploadMiB} MiB`);
     }
     if (!/^-?\d+$/.test(env.TELEGRAM_STORAGE_CHAT_ID ?? "")) {
       throw new HttpError(503, "文件服务暂不可用，请联系管理员");
@@ -988,28 +996,81 @@ async function externalImageUpload(request, env, url) {
     }
     const part = formData.get("file") ?? formData.get("image") ?? [...formData.values()].find((item) => item instanceof Blob);
     if (!(part instanceof Blob) || !part.size) throw new HttpError(400, "请选择非空图片文件");
-    if (part.size > limit) throw new HttpError(413, `文件不能超过 ${config.maxUploadMiB} MiB`);
+    if (part.size > limit) throw new HttpError(413, `文件不能超过 ${maxUploadMiB} MiB`);
     const bytes = new Uint8Array(await part.arrayBuffer());
     const explicitName = url.searchParams.get("name") || (typeof part.name === "string" && part.name !== "blob" ? part.name : "");
-    return saveTelegramFile(db, env, {
+    response = await saveTelegramFile(db, env, {
       chunks: [bytes],
       size: bytes.byteLength,
       contentType: part.type,
       name: explicitName,
       parent,
+      inboxCode,
       inImageHost: true,
       requireImage: true,
       origin: url.origin
     });
+  } else {
+    response = await upload(request, db, env, {
+      name: url.searchParams.get("name") || "",
+      parent,
+      inboxCode,
+      maxUploadMiB,
+      requireImage: true,
+      allowAutoName: true,
+      origin: url.origin
+    });
   }
-  return upload(request, db, env, {
-    name: url.searchParams.get("name") || "",
-    parent,
+  if (!cors) return response;
+  const headers = new Headers(response.headers);
+  for (const [k, v] of Object.entries(imageApiCorsHeaders)) headers.set(k, v);
+  return new Response(response.body, { status: response.status, headers });
+}
+
+async function requirePrivateImageAuth(request, env, config) {
+  const provided = bearerToken(request);
+  if (!provided) throw new HttpError(401, "私有图床接口需要携带 Bearer 密钥");
+  const adminOk = env.ADMIN_TOKEN && env.ADMIN_TOKEN.length >= 8 && await sameSecret(provided, env.ADMIN_TOKEN);
+  if (adminOk) return;
+  const extKey = config.externalUploadEnabled ? externalUploadKey(env) : null;
+  const extOk = extKey && await sameSecret(provided, extKey);
+  if (extOk) return;
+  throw new HttpError(401, "图床密钥无效");
+}
+
+async function imageHostApiUpload(request, env, url, target) {
+  const config = await getConfig(env);
+  const db = await database(env);
+  if (target.length === 36) {
+    await requirePrivateImageAuth(request, env, config);
+    return uploadImageBody(request, db, env, url, {
+      parent: target,
+      maxUploadMiB: config.maxUploadMiB,
+      cors: true
+    });
+  }
+  const folder = target.length === 18 ? await activeFolderEntry(db, target) : await activeShortShare(db, target);
+  if (folder.kind !== "folder") throw new HttpError(404, "图床接口地址已失效");
+  if (!folder.image_host && !folder.in_image_host) {
+    throw new HttpError(403, "该公开目录未开启图床权限");
+  }
+  return uploadImageBody(request, db, env, url, {
+    parent: folder.id,
+    inboxCode: folder.folder_code ?? target,
     maxUploadMiB: config.maxUploadMiB,
-    requireImage: true,
-    allowAutoName: true,
-    origin: url.origin
+    cors: true
   });
+}
+
+async function externalImageUpload(request, env, url) {
+  const key = externalUploadKey(env);
+  const provided = bearerToken(request);
+  if (!key || !provided || !await sameSecret(provided, key)) throw new HttpError(401, "上传接口密钥无效");
+  const config = await getConfig(env);
+  if (!config.externalUploadEnabled) throw new HttpError(403, "对外上传接口未开启");
+  const db = await database(env);
+  const parent = await resolveExternalImageFolder(db, url.searchParams.get("path"));
+  return uploadImageBody(request, db, env, url, { parent, maxUploadMiB: config.maxUploadMiB });
 }
 
 async function handle(request, env) {
@@ -1021,6 +1082,11 @@ async function handle(request, env) {
   if (pathname === "/api/health" && method === "GET") return json({ status: "ok" });
   if (pathname === "/api/external/upload" && method === "POST") return externalUpload(request, env, url);
   if (pathname === "/api/external/image" && method === "POST") return externalImageUpload(request, env, url);
+  const imageApi = pathname.match(imageApiPath);
+  if (imageApi) {
+    if (method === "OPTIONS") return new Response(null, { status: 204, headers: imageApiCorsHeaders });
+    if (method === "POST") return imageHostApiUpload(request, env, url, imageApi[1]);
+  }
   const directImg = pathname.match(directImagePath);
   if (directImg && (method === "GET" || method === "HEAD")) {
     return directImage(request, await database(env), env, directImg[1]);
@@ -1103,10 +1169,11 @@ async function handle(request, env) {
   }
   if (pathname === "/api/entries" && method === "GET") return list(db, url);
   if (pathname === "/api/folders" && method === "GET") {
-    const { results } = await db.prepare(`SELECT id, parent_id, name,
+    const { results } = await db.prepare(`SELECT id, parent_id, kind, name,
       share_code, share_expires_at, image_host FROM entries
       WHERE kind = 'folder' AND deleted_at IS NULL ORDER BY name COLLATE NOCASE, id`).all();
-    return json({ folders: results.map((item) => ({ ...item, image_host: Boolean(item.image_host) })) });
+    const withCodes = await addFolderEntryCodes(db, results);
+    return json({ folders: withCodes.map(({ kind: _kind, ...item }) => ({ ...item, image_host: Boolean(item.image_host) })) });
   }
   if (pathname === "/api/folders" && method === "POST") {
     const body = await bodyJson(request);
@@ -1146,14 +1213,15 @@ export default {
           error = retryError;
         }
       }
-      if (error instanceof HttpError) return json({ error: error.message }, error.status);
+      const corsHeaders = new URL(request.url).pathname.startsWith("/api/image/") ? imageApiCorsHeaders : undefined;
+      if (error instanceof HttpError) return json({ error: error.message }, error.status, corsHeaders);
       console.error(JSON.stringify({
         message: "unhandled_worker_error",
         method: request.method,
         path: new URL(request.url).pathname,
         error: error instanceof Error ? error.message : String(error)
       }));
-      return json({ error: "服务暂不可用，请稍后重试" }, 500);
+      return json({ error: "服务暂不可用，请稍后重试" }, 500, corsHeaders);
     }
   }
 };

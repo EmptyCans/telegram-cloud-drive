@@ -8,7 +8,7 @@ import { formatEntryDate, formatEntryKind, formatEntrySize } from "./entry-forma
 import { clearLocalizedValue, language, localizeDrive, localizeValue, translate } from "./drive-i18n.js";
 import { bindViewSwitch } from "./view-switch.js";
 import { createUploadFeedback, droppedItems, pastedFiles, selectedDirectoryItems, uploadDirectories, uploadFile } from "./uploads.js";
-import { bindWebpToggle, compressImageForUpload, copyLinkText, createImageResultsPanel, directImageAddress, formatImageLinks, isHostableImageFile } from "./image-bed.js";
+import { bindImageApiBar, bindWebpToggle, compressImageForUpload, copyLinkText, createImageResultsPanel, directImageAddress, formatImageLinks, isHostableImageFile } from "./image-bed.js";
 
 const $ = (id) => document.getElementById(id);
 localizeDrive();
@@ -29,10 +29,12 @@ const imageFilesInput = $("inbox-image-files");
 const pickImagesButton = $("inbox-pick-images");
 const modeBadge = $("inbox-mode-badge");
 const shouldCompressWebp = bindWebpToggle($("inbox-webp"));
-const imageResults = createImageResultsPanel($("inbox-image-results"), (msg) => {
+const notifyInbox = (msg) => {
   clearLocalizedValue(status);
   status.textContent = msg;
-});
+};
+const imageResults = createImageResultsPanel($("inbox-image-results"), notifyInbox);
+const updateInboxApiBar = bindImageApiBar($("inbox-api-bar"), notifyInbox);
 const pageSize = 50;
 let page = 0;
 let visibleEntries = [];
@@ -418,10 +420,17 @@ async function loadFolder(target = folderCode, offsetPage = 0, historyMode, filt
   $("inbox-title").title = data.name;
   modeBadge.hidden = !isImageHost;
   mkdir.hidden = isImageHost;
-  if (isImageHost && maxUploadMiB) {
-    localizeValue($("inbox-image-hint"), () =>
-      translate("单张不超过 {limit} MiB · 自动生成带后缀的高速图床直链", { limit: maxUploadMiB })
-    );
+  if (isImageHost) {
+    updateInboxApiBar({
+      apiUrl: `${location.origin}/api/image/${folderCode}`,
+      isPublic: true,
+      folderName: data.name
+    });
+    if (maxUploadMiB) {
+      localizeValue($("inbox-image-hint"), () =>
+        translate("单张不超过 {limit} MiB · 自动生成带后缀的高速图床直链", { limit: maxUploadMiB })
+      );
+    }
   }
   if (data.folders) {
     renderBreadcrumbs(data);
@@ -636,7 +645,7 @@ submit.addEventListener("click", () => openUploadPicker(input));
 input.addEventListener("change", () => uploadFiles(Array.from(input.files)));
 pickImagesButton.addEventListener("click", () => imageFilesInput.click());
 imageUploader.addEventListener("click", (event) => {
-  if (event.target.closest("button, label, input")) return;
+  if (event.target.closest("button, label, input, .image-api-bar")) return;
   if (!pickImagesButton.disabled) imageFilesInput.click();
 });
 imageFilesInput.addEventListener("change", () => uploadFiles(Array.from(imageFilesInput.files)));

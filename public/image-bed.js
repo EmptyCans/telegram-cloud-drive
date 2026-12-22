@@ -235,3 +235,148 @@ export function createImageResultsPanel(container, notify) {
     clear
   };
 }
+
+let apiDialog;
+let apiDialogState = { apiUrl: "", isPublic: true, folderName: "" };
+
+function ensureApiDialog() {
+  if (apiDialog) return apiDialog;
+  apiDialog = document.createElement("dialog");
+  apiDialog.className = "image-api-dialog";
+  apiDialog.setAttribute("aria-labelledby", "image-api-dialog-title");
+
+  const header = document.createElement("div");
+  header.className = "toolbar";
+  const title = document.createElement("h2");
+  title.id = "image-api-dialog-title";
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  localizeValue(closeBtn, () => translate("关闭"));
+  closeBtn.addEventListener("click", () => apiDialog.close());
+  header.append(title, closeBtn);
+
+  const note = document.createElement("p");
+  note.className = "image-api-dialog-note";
+
+  const urlBlock = document.createElement("div");
+  urlBlock.className = "image-api-section";
+  const urlLabel = document.createElement("strong");
+  localizeValue(urlLabel, () => translate("API 接口地址"));
+  const urlRow = document.createElement("div");
+  urlRow.className = "row image-api-copy-row";
+  const urlInput = document.createElement("input");
+  urlInput.type = "text";
+  urlInput.readOnly = true;
+  urlInput.className = "image-api-url";
+  urlInput.addEventListener("click", () => urlInput.select());
+  const copyUrlBtn = document.createElement("button");
+  copyUrlBtn.type = "button";
+  copyUrlBtn.className = "primary";
+  localizeValue(copyUrlBtn, () => translate("复制 API"));
+  urlRow.append(urlInput, copyUrlBtn);
+  urlBlock.append(urlLabel, urlRow);
+
+  const picgoBlock = document.createElement("div");
+  picgoBlock.className = "image-api-section";
+  const picgoLabel = document.createElement("strong");
+  localizeValue(picgoLabel, () => translate("PicGo / ShareX 配置"));
+  const picgoGrid = document.createElement("dl");
+  picgoGrid.className = "image-api-specs";
+  picgoBlock.append(picgoLabel, picgoGrid);
+
+  const curlBlock = document.createElement("div");
+  curlBlock.className = "image-api-section";
+  const curlHead = document.createElement("div");
+  curlHead.className = "row image-results-header";
+  const curlLabel = document.createElement("strong");
+  localizeValue(curlLabel, () => translate("curl 调用示例"));
+  const copyCurlBtn = document.createElement("button");
+  copyCurlBtn.type = "button";
+  localizeValue(copyCurlBtn, () => translate("复制命令"));
+  curlHead.append(curlLabel, copyCurlBtn);
+  const curlPre = document.createElement("pre");
+  curlPre.className = "image-api-code";
+  curlBlock.append(curlHead, curlPre);
+
+  apiDialog.append(header, note, urlBlock, picgoBlock, curlBlock);
+  document.body.append(apiDialog);
+
+  apiDialog._update = (notify) => {
+    const { apiUrl, isPublic, folderName } = apiDialogState;
+    localizeValue(title, () => translate("图床 API") + (folderName ? " · " + folderName : ""));
+    localizeValue(note, () => translate(
+      isPublic
+        ? "此目录为公开图床，调用无需任何密钥，支持表单（file）或二进制流直接上传并返回图片外链。"
+        : "此目录为私有图床，仅限本人上传，请在请求头携带 Authorization: Bearer <管理员密钥>。"
+    ));
+    urlInput.value = apiUrl;
+    copyUrlBtn.onclick = () => copyLinkText(apiUrl, notify, "已复制图床 API 地址");
+
+    picgoGrid.replaceChildren();
+    const specs = [
+      ["API 地址", () => apiUrl],
+      ["POST 参数名", () => "file"],
+      ["JSON 路径", () => "url"],
+      ["自定义请求头", () => isPublic ? translate("无需填写（公开免密钥）") : '{"Authorization": "Bearer <密钥>"}']
+    ];
+    for (const [dtKey, ddRender] of specs) {
+      const dt = document.createElement("dt");
+      localizeValue(dt, () => translate(dtKey));
+      const dd = document.createElement("dd");
+      localizeValue(dd, ddRender);
+      picgoGrid.append(dt, dd);
+    }
+
+    const curlCmd = isPublic
+      ? `curl -X POST "${apiUrl}" \\\n  -F "file=@image.png"`
+      : `curl -X POST "${apiUrl}" \\\n  -H "Authorization: Bearer <密钥>" \\\n  -F "file=@image.png"`;
+    curlPre.textContent = curlCmd;
+    copyCurlBtn.onclick = () => copyLinkText(curlCmd, notify, "已复制 curl 命令");
+  };
+
+  return apiDialog;
+}
+
+export function showImageApiDialog({ apiUrl, isPublic, folderName = "", notify }) {
+  apiDialogState = { apiUrl, isPublic, folderName };
+  const dialog = ensureApiDialog();
+  dialog._update(notify);
+  if (!dialog.open) dialog.showModal();
+}
+
+export function bindImageApiBar(container, notify) {
+  let state = { apiUrl: "", isPublic: true, folderName: "" };
+
+  const badge = document.createElement("small");
+  badge.className = "sharing-badge";
+
+  const input = document.createElement("input");
+  input.type = "text";
+  input.readOnly = true;
+  input.className = "image-api-url";
+  localizeValue(input, () => translate("图床 API 地址"), "@aria-label");
+  input.addEventListener("click", () => input.select());
+
+  const copyBtn = document.createElement("button");
+  copyBtn.type = "button";
+  localizeValue(copyBtn, () => translate("复制 API"));
+  copyBtn.addEventListener("click", () => {
+    if (state.apiUrl) void copyLinkText(state.apiUrl, notify, "已复制图床 API 地址");
+  });
+
+  const guideBtn = document.createElement("button");
+  guideBtn.type = "button";
+  localizeValue(guideBtn, () => translate("API 说明"));
+  guideBtn.addEventListener("click", () => {
+    if (state.apiUrl) showImageApiDialog({ ...state, notify });
+  });
+
+  container.append(badge, input, copyBtn, guideBtn);
+
+  return function update({ apiUrl, isPublic, folderName = "" }) {
+    state = { apiUrl, isPublic, folderName };
+    input.value = apiUrl;
+    badge.className = "sharing-badge " + (isPublic ? "is-shared" : "is-image-host");
+    localizeValue(badge, () => translate(isPublic ? "免密钥 API" : "私有 API · 需密钥"));
+  };
+}

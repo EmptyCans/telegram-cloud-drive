@@ -7,7 +7,7 @@ import { language, localizeDrive, localizeValue, translate } from "./drive-i18n.
 import { formatEntryDate, entryExtension, formatEntryKind, formatEntrySize } from "./entry-format.js";
 import { bindViewSwitch } from "./view-switch.js";
 import { createUploadFeedback, droppedItems, pastedFiles, selectedDirectoryItems, uploadDirectories, uploadFile } from "./uploads.js";
-import { bindWebpToggle, compressImageForUpload, copyLinkText, createImageResultsPanel, directImageAddress, formatImageLinks, isHostableImageFile } from "./image-bed.js";
+import { bindImageApiBar, bindWebpToggle, compressImageForUpload, copyLinkText, createImageResultsPanel, directImageAddress, formatImageLinks, isHostableImageFile } from "./image-bed.js";
 
 const $ = (id) => document.getElementById(id);
 const uploadForm = $("upload-form");
@@ -41,6 +41,7 @@ let linksListing = 0;
 let filesLoaded = false;
 const shouldCompressWebp = bindWebpToggle($("admin-webp"));
 const adminImageResults = createImageResultsPanel($("admin-image-results"), (msg) => notice(msg));
+const updateAdminApiBar = bindImageApiBar($("admin-api-bar"), (msg) => notice(msg));
 const entryDragType = "application/x-cloud-drive-entry";
 bindViewSwitch($("entry-view-switch"), "cloud-drive-entry-view", "list", (view) => {
   const grid = view === "grid";
@@ -200,6 +201,19 @@ function isFolderPublic(id) {
   return folderPath(id).some((folder) => Boolean(folder.share_code && !shareExpired(folder)));
 }
 
+function folderImageApiInfo(folder) {
+  if (!folder) return null;
+  const directPublic = Boolean(folder.share_code && !shareExpired(folder));
+  const inheritedPublic = !directPublic && Boolean(folder.folder_code) && isFolderPublic(folder.id);
+  if (directPublic) {
+    return { apiUrl: `${location.origin}/api/image/${folder.share_code}`, isPublic: true, folderName: folder.name };
+  }
+  if (inheritedPublic) {
+    return { apiUrl: `${location.origin}/api/image/${folder.folder_code}`, isPublic: true, folderName: folder.name };
+  }
+  return { apiUrl: `${location.origin}/api/image/${folder.id}`, isPublic: false, folderName: folder.name };
+}
+
 function imageHostBadge(item) {
   if (item.kind !== "folder") return null;
   const direct = Boolean(item.image_host);
@@ -229,12 +243,13 @@ function updateImageHostToolbar() {
   toggle.setAttribute("aria-pressed", String(enabled));
   localizeValue(toggle, () => translate(inherited ? "随上级图床" : direct ? "关闭图床" : "设为图床"));
   bar.hidden = !enabled;
-  if (enabled) {
-    const publicBed = isFolderPublic(activeId);
-    localizeValue($("admin-image-title"), () => translate(publicBed ? "公开图床目录" : "私有图床目录"));
+  if (enabled && folder) {
+    const apiInfo = folderImageApiInfo(folder);
+    updateAdminApiBar(apiInfo);
+    localizeValue($("admin-image-title"), () => translate(apiInfo.isPublic ? "公开图床目录" : "私有图床目录"));
     localizeValue($("admin-image-hint"), () => translate(
-      publicBed
-        ? "访客与管理员均可无限上传图片，自动生成高速图床直链"
+      apiInfo.isPublic
+        ? "访客与管理员均可无限上传图片，公开 API 免密钥直接调用"
         : "仅管理员自己可上传图片，生成的图片直链支持外部网页引用"
     ));
   }
@@ -572,6 +587,11 @@ async function refreshLinks() {
       open.rel = "noopener noreferrer";
       localizeValue(open, () => translate("打开分享"));
       actions.append(open, localizedButton("复制链接", () => copyShare(item)));
+      if (item.kind === "folder" && item.image_host) {
+        actions.append(localizedButton("复制 API", () =>
+          copyLinkText(`${location.origin}/api/image/${item.share_code}`, (msg) => notice(msg), "已复制图床 API 地址")
+        ));
+      }
     }
     actions.append(localizedButton("修改有效期", () => editShare(item)), localizedButton("撤销", () => revokeShare(item)));
     row.append(text, actions);
@@ -799,6 +819,14 @@ function renderItem(item, entries) {
       );
     }
   } else {
+    if (item.image_host || isImageHostFolder(item.parent_id)) {
+      const info = folderImageApiInfo(folderIndex.get(item.id) ?? item);
+      if (info) {
+        menu.append(localizedButton("复制 API", () =>
+          copyLinkText(info.apiUrl, (msg) => notice(msg), "已复制图床 API 地址")
+        ));
+      }
+    }
     menu.append(localizedButton(item.image_host ? "关闭图床" : "开启图床", async () => {
       const next = !item.image_host;
       await update(item, { image_host: next });
@@ -1074,7 +1102,7 @@ $("toggle-image-host").addEventListener("click", action(async () => {
 }));
 $("admin-pick-images").addEventListener("click", () => $("admin-image-input").click());
 $("admin-image-bar").addEventListener("click", (event) => {
-  if (event.target.closest("button, label, input")) return;
+  if (event.target.closest("button, label, input, .image-api-bar")) return;
   if (!$("admin-pick-images").disabled) $("admin-image-input").click();
 });
 $("admin-image-input").addEventListener("change", action(async (event) => {

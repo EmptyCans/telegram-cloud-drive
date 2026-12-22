@@ -63,8 +63,10 @@ KV 使用 `site:config` 保存 `title`、`description`、`maxUploadMiB` 和 `ext
 | GET | `/api/entries` | 管理端列表、搜索和分页 |
 | GET / POST | `/api/folders` | 读取目录树 / 新建目录 |
 | POST | `/api/upload?parent=<id>&name=<name>` | 上传文件，正文为文件字节（图床目录内图片额外返回 `url`、`markdown` 等外链） |
+| POST | `/api/image/<公开短码>` | **公开图床免密钥上传 API**（兼容 `multipart/form-data` 与二进制流，支持跨域，直接返回 `url`） |
+| POST | `/api/image/<目录ID>` | **私有图床鉴权上传 API**（需 `Authorization: Bearer <ADMIN_TOKEN 或 EXTERNAL_UPLOAD_KEY>`） |
 | POST | `/api/external/upload?path=<目录路径>&name=<文件名>` | 使用独立密钥上传任意文件 |
-| POST | `/api/external/image?path=<图床目录路径>` | 图床外部上传接口（兼容 PicGo / ShareX `multipart/form-data` 与 Typora / curl 二进制流），直接返回图片直链 `url` |
+| POST | `/api/external/image?path=<图床目录路径>` | 按路径指定图床目录的外部密钥上传接口 |
 | GET | `/i/<code>.<ext>` | 图床及公开分享图片直链（带边缘缓存与跨域支持，可直接用于 `<img>` / Markdown） |
 | PATCH / DELETE | `/api/entries/<id>` | 修改项目 / 删除项目 |
 | GET | `/api/entries/<id>/download` | 管理员下载 |
@@ -117,22 +119,26 @@ curl --request POST \
 
 成功返回 HTTP `201` 和 `{"id":"<文件 ID>"}`（若目标目录已开启图床权限且上传的是图片，还会同时返回 `url`、`markdown`、`html`、`bbcode`）。失败返回 `{"error":"<原因>"}`。常见状态包括 `400` 参数有误或文件为空、`401` 密钥无效、`403` 开关关闭、`404` 目标目录不存在、`409` 路径有歧义、`413` 文件超限。
 
-#### 图床外部上传（PicGo / ShareX / Typora）
+#### 图床专属 API（公开免密钥 / 私有鉴权）
 
-对已开启「图床权限」的目录（无论公开图床还是私有图床），可使用 `POST /api/external/image` 上传图片（支持 JPG、PNG、GIF、WebP、AVIF，服务端自动校验图片文件头）：
+在后台为任意目录开启「图床权限」后，目录顶部会自动给出对应的上传 API 地址（公开图床访客页面也会直接展示该免密钥 API）：
 
-- **PicGo（`picgo-plugin-web-uploader` 自定义 Web 图床） / ShareX 配置**：
-  - **API 地址**：`https://drive.example.com/api/external/image?path=/图床`（若全站仅有一个图床目录，`?path=...` 可省略）
-  - **POST 参数名**：`file`
-  - **JSON 路径**：`url`
-  - **自定义请求头**：`{"Authorization": "Bearer <EXTERNAL_UPLOAD_KEY>"}`
-- **curl / Typora 自定义命令示例**：
-  ```bash
-  curl --request POST \
-    --url 'https://drive.example.com/api/external/image?path=/图床&name=demo.png' \
-    --header "Authorization: Bearer ${EXTERNAL_UPLOAD_KEY}" \
-    --data-binary '@demo.png'
-  ```
+1. **公开图床（免密钥，开箱即用）**：
+   - **API 地址**：`https://drive.example.com/api/image/<分享短码>`（无需任何密钥，也无需开启对外上传开关；撤销目录分享或关闭图床权限后自动失效）
+   - **PicGo / ShareX 配置**：POST 参数名 `file`，JSON 路径 `url`，自定义请求头**留空**。
+   - **curl 示例**：
+     ```bash
+     curl -X POST "https://drive.example.com/api/image/<分享短码>" -F "file=@demo.png"
+     ```
+2. **私有图床（需密钥，仅限本人上传）**：
+   - **API 地址**：`https://drive.example.com/api/image/<目录ID>`
+   - **鉴权请求头**：`Authorization: Bearer <ADMIN_TOKEN>`（若已配置并开启对外上传开关，也可使用 `EXTERNAL_UPLOAD_KEY`；也可按路径调用 `POST /api/external/image?path=/图床`）。
+   - **curl 示例**：
+     ```bash
+     curl -X POST "https://drive.example.com/api/image/<目录ID>" \
+       -H "Authorization: Bearer ${ADMIN_TOKEN}" \
+       -F "file=@demo.png"
+     ```
 - **响应示例（HTTP `201`）**：
   ```json
   {
