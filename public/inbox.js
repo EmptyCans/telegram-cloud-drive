@@ -4,7 +4,7 @@ import "./notifications.js";
 import { previewType } from "./media-types.js";
 import { observeCovers } from "./media-covers.js";
 import { fileIcon } from "./file-icons.js";
-import { formatEntryDate, formatEntryKind, formatEntrySize } from "./entry-format.js";
+import { formatEntryDate, formatEntryKind, formatEntrySize, populateDisplayName, bindNameTooltip, bindListActionsSync } from "./entry-format.js";
 import { clearLocalizedValue, language, localizeDrive, localizeValue, translate } from "./drive-i18n.js";
 import { bindViewSwitch } from "./view-switch.js";
 import { createUploadFeedback, droppedItems, pastedFiles, selectedDirectoryItems, uploadDirectories, uploadFile } from "./uploads.js";
@@ -52,8 +52,19 @@ function showMore(available) {
 }
 
 const viewSwitch = $("inbox-view-switch");
+const hideInboxTooltip = bindNameTooltip($("inbox-entries"));
+const syncInboxListColumns = bindListActionsSync(
+  document.querySelector(".inbox-file-list"),
+  document.querySelector(".inbox-list-heading"),
+  $("inbox-entries"),
+  () => $("inbox-entries").classList.contains("inbox-list"),
+  ":scope > li > .inbox-entry-actions, :scope > li .inbox-info > .sharing-badge"
+);
 bindViewSwitch(viewSwitch, "cloud-drive-inbox-view", "grid", (view) => {
-  $("inbox-entries").classList.toggle("inbox-list", view === "list");
+  const isList = view === "list";
+  $("inbox-entries").classList.toggle("inbox-list", isList);
+  hideInboxTooltip();
+  syncInboxListColumns();
 });
 
 function folderCodeFromPath(pathname) {
@@ -113,7 +124,7 @@ function renderEntry(item) {
   const type = previewType(item);
   const open = document.createElement("a");
   open.className = "inbox-tile";
-  open.title = item.name;
+  open.setAttribute("aria-label", item.name);
   open.href = isFolder ? folderAddress(item.folder_code) : previewAddress(item);
   if (isImageHost) open.dataset.noShareMenu = "1";
   const icon = document.createElement("span");
@@ -129,7 +140,8 @@ function renderEntry(item) {
   art.append(icon);
   const name = document.createElement("span");
   name.className = "inbox-name";
-  name.textContent = item.name;
+  name.dataset.tooltip = item.name;
+  populateDisplayName(name, item.name, isFolder);
   const info = document.createElement("span");
   info.className = "inbox-info";
   info.append(name);
@@ -354,6 +366,7 @@ async function loadFolder(target = folderCode, offsetPage = 0, historyMode, filt
     for (const item of added) rows.append(renderEntry(item));
     covers.observe(rows);
     grid.append(rows);
+    syncInboxListColumns();
     page = offsetPage;
     hasMore = data.hasMore;
     showMore(hasMore);
@@ -388,7 +401,9 @@ async function loadFolder(target = folderCode, offsetPage = 0, historyMode, filt
   }
   visibleEntries = data.entries;
   covers?.disconnect();
+  hideInboxTooltip();
   grid.replaceChildren(...visibleEntries.map(renderEntry));
+  syncInboxListColumns();
   covers = observeCovers(grid);
   $("inbox-empty").hidden = data.entries.length > 0;
   localizeValue($("inbox-empty"), () => translate(
@@ -669,6 +684,7 @@ async function openSharedFolder() {
   try {
     await loadFolder();
     panel.hidden = false;
+    syncInboxListColumns();
   } catch (error) {
     startMessage.textContent = error.message;
     retry.hidden = error.status === 404;

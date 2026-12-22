@@ -214,6 +214,7 @@ const messages = new Map([
   ["直链",["Direct URL","직접 링크","直リンク"]],
   ["复制 Markdown",["Copy Markdown","Markdown 복사","Markdown をコピー"]],
   ["复制 HTML",["Copy HTML","HTML 복사","HTML をコピー"]],
+  ["复制 BBCode",["Copy BBCode","BBCode 복사","BBCode をコピー"]],
   ["复制图片外链",["Copy image URL","이미지 링크 복사","画像リンクをコピー"]],
   ["已复制图片直链",["Direct image URL copied","이미지 직접 링크를 복사했습니다","画像の直リンクをコピーしました"]],
   ["已复制 Markdown 外链",["Markdown image link copied","Markdown 이미지 링크를 복사했습니다","Markdown 画像リンクをコピーしました"]],

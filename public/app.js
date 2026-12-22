@@ -4,10 +4,10 @@ import { previewType } from "./media-types.js";
 import { clearCoverCache, observeCovers } from "./media-covers.js";
 import { fileIcon } from "./file-icons.js";
 import { language, localizeDrive, localizeValue, translate } from "./drive-i18n.js";
-import { formatEntryDate, entryExtension, formatEntryKind, formatEntrySize } from "./entry-format.js";
+import { formatEntryDate, entryExtension, formatEntryKind, formatEntrySize, populateDisplayName, bindNameTooltip, bindListActionsSync } from "./entry-format.js";
 import { bindViewSwitch } from "./view-switch.js";
 import { createUploadFeedback, droppedItems, pastedFiles, selectedDirectoryItems, uploadDirectories, uploadFile } from "./uploads.js";
-import { bindImageApiBar, bindWebpToggle, compressImageForUpload, copyLinkText, createImageResultsPanel, directImageAddress, formatImageLinks, isHostableImageFile } from "./image-bed.js";
+import { bindImageApiBar, bindWebpToggle, compressImageForUpload, copyLinkText, directImageAddress, formatImageLinks, isHostableImageFile } from "./image-bed.js";
 
 const $ = (id) => document.getElementById(id);
 const uploadForm = $("upload-form");
@@ -44,13 +44,22 @@ let editingTokenId = null;
 let refererFolder = null;
 let filesLoaded = false;
 const shouldCompressWebp = bindWebpToggle($("admin-webp"));
-const adminImageResults = createImageResultsPanel($("admin-image-results"), (msg) => notice(msg));
 const updateAdminApiBar = bindImageApiBar($("admin-api-bar"), (msg) => notice(msg));
+const hideAdminTooltip = bindNameTooltip($("entries"));
+const syncAdminListColumns = bindListActionsSync(
+  $("drop-zone"),
+  $("entries-heading"),
+  $("entries"),
+  () => !$("entries").classList.contains("entries-grid"),
+  ":scope > li > .actions"
+);
 const entryDragType = "application/x-cloud-drive-entry";
 bindViewSwitch($("entry-view-switch"), "cloud-drive-entry-view", "list", (view) => {
   const grid = view === "grid";
   $("entries").classList.toggle("entries-grid", grid);
   $("entries-heading").hidden = grid;
+  hideAdminTooltip();
+  syncAdminListColumns();
 });
 
 function notice(message = "", error = false, item = null) {
@@ -134,7 +143,7 @@ function loggedOut() {
   resetFilters();
   stopCovers?.disconnect();
   stopCovers = undefined;
-  adminImageResults.clear();
+  hideAdminTooltip();
   $("admin-image-bar").hidden = true;
   $("toggle-image-host").hidden = true;
   $("entries").replaceChildren();
@@ -196,7 +205,6 @@ function resetFilters() {
 async function goRoot() {
   if (location.hash === "#links" || location.hash === "#tokens") location.hash = "";
   folders = [];
-  adminImageResults.clear();
   resetFilters();
   await refresh();
 }
@@ -930,12 +938,11 @@ function renderItem(item, entries) {
   }
   const name = document.createElement("div");
   name.className = "entry-name";
-  const open = button(item.name, folder ? () => openFolder(item) : openPreview);
+  const open = button("", folder ? () => openFolder(item) : openPreview);
   open.className = "entry-title";
-  open.title = item.name;
-  const titleText = document.createElement("span");
-  titleText.textContent = item.name;
-  open.replaceChildren(titleText);
+  open.setAttribute("aria-label", item.name);
+  open.dataset.tooltip = item.name;
+  populateDisplayName(open, item.name, folder);
   const title = document.createElement("div");
   title.className = "entry-title-wrap";
   title.append(open);
@@ -981,7 +988,7 @@ function renderItem(item, entries) {
     const views = document.createElement("small");
     views.className = "entry-views";
     localizeValue(views, () => translate("访问 {count}", { count: item.image_views ?? 0 }));
-    meta.append(views);
+    badges.append(views);
   }
   for (const label of item.tags) {
     const chip = document.createElement("small");
@@ -1017,6 +1024,7 @@ function renderItem(item, entries) {
       menu.append(
         localizedButton("复制 Markdown", () => copyLinkText(links.markdown, (msg) => notice(msg), "已复制 Markdown 外链")),
         localizedButton("复制 HTML", () => copyLinkText(links.html, (msg) => notice(msg), "已复制 HTML 外链")),
+        localizedButton("复制 BBCode", () => copyLinkText(links.bbcode, (msg) => notice(msg), "已复制 BBCode 外链")),
         localizedButton(item.image_blocked ? "恢复外链" : "阻断外链", async () => {
           const next = !item.image_blocked;
           await update(item, { image_blocked: next });
@@ -1114,9 +1122,11 @@ async function refresh(focus = null, folderTree = null) {
   crumbs.scrollLeft = crumbs.scrollWidth;
   const entries = $("entries");
   stopCovers?.disconnect();
+  hideAdminTooltip();
   visibleEntries = result.entries;
   entries.replaceChildren(...visibleEntries.map(item => renderItem(item, visibleEntries)));
   updateBatchControls();
+  syncAdminListColumns();
   stopCovers = observeCovers(entries, { Authorization: "Bearer " + token });
   if (focus) {
     const row = Array.from(entries.children).find((entry) => entry.dataset.entryId === focus);
@@ -1193,7 +1203,6 @@ async function uploadItems(items, parent = currentFolder()) {
         const updateProgress = feedback.progress(file, position, total);
         const payload = await uploadFile("/api/upload?" + params, file, { Authorization: "Bearer " + token }, updateProgress, language === "zh" ? null : translate);
         if (payload?.created_folders) created += payload.created_folders;
-        if (payload?.url) adminImageResults.add(file, payload);
         completed += 1;
       } catch (error) {
         if (error.status === 401) loggedOut();
