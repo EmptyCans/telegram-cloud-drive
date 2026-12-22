@@ -38,6 +38,10 @@ let uploadTarget;
 let shareItem;
 let linksPage = 0;
 let linksListing = 0;
+let tokensListing = 0;
+let tokenRecords = [];
+let editingTokenId = null;
+let refererFolder = null;
 let filesLoaded = false;
 const shouldCompressWebp = bindWebpToggle($("admin-webp"));
 const adminImageResults = createImageResultsPanel($("admin-image-results"), (msg) => notice(msg));
@@ -137,19 +141,32 @@ function loggedOut() {
   $("folder-tree").replaceChildren();
   $("notices").replaceChildren();
   $("links-list").replaceChildren();
+  $("tokens-list").replaceChildren();
+  $("token-secret-banner").hidden = true;
+  $("token-secret-value").value = "";
+  $("admin-image-subpath").value = "";
+  $("admin-image-tags").value = "";
   linksListing += 1;
+  tokensListing += 1;
+  tokenRecords = [];
+  editingTokenId = null;
+  refererFolder = null;
   $("share-dialog").close();
   $("settings-dialog").close();
+  $("token-dialog").close();
+  $("referer-dialog").close();
   $("preview-dialog").close();
   $("manager").hidden = $("account-actions").hidden = true;
   $("login").hidden = false;
 }
 
 async function loggedIn() {
-  const onLinks = location.hash === "#links";
-  if (onLinks) {
+  const view = location.hash === "#links" ? "links" : location.hash === "#tokens" ? "tokens" : "files";
+  if (view === "links") {
     linksPage = 0;
     await Promise.all([loadFolderTree(), refreshLinks()]);
+  } else if (view === "tokens") {
+    await Promise.all([loadFolderTree(), refreshTokens()]);
   } else {
     await refresh(null, loadFolderTree());
   }
@@ -157,8 +174,9 @@ async function loggedIn() {
   $("token").value = "";
   $("login").hidden = true;
   $("notice").textContent = "";
-  $("file-view").hidden = onLinks;
-  $("links-view").hidden = !onLinks;
+  $("file-view").hidden = view !== "files";
+  $("links-view").hidden = view !== "links";
+  $("tokens-view").hidden = view !== "tokens";
   $("manager").hidden = $("account-actions").hidden = false;
 }
 
@@ -172,7 +190,7 @@ function resetFilters() {
 }
 
 async function goRoot() {
-  if (location.hash === "#links") location.hash = "";
+  if (location.hash === "#links" || location.hash === "#tokens") location.hash = "";
   folders = [];
   adminImageResults.clear();
   resetFilters();
@@ -203,15 +221,59 @@ function isFolderPublic(id) {
 
 function folderImageApiInfo(folder) {
   if (!folder) return null;
-  const directPublic = Boolean(folder.share_code && !shareExpired(folder));
-  const inheritedPublic = !directPublic && Boolean(folder.folder_code) && isFolderPublic(folder.id);
-  if (directPublic) {
-    return { apiUrl: `${location.origin}/api/image/${folder.share_code}`, isPublic: true, folderName: folder.name };
-  }
-  if (inheritedPublic) {
-    return { apiUrl: `${location.origin}/api/image/${folder.folder_code}`, isPublic: true, folderName: folder.name };
-  }
   return { apiUrl: `${location.origin}/api/image/${folder.id}`, isPublic: false, folderName: folder.name };
+}
+
+function patternMatchesHost(pattern, hostname) {
+  if (pattern.startsWith("*.")) {
+    const suffix = pattern.slice(1);
+    return hostname.endsWith(suffix) && hostname.length > suffix.length;
+  }
+  return hostname === pattern;
+}
+
+function patternCovers(parentPattern, childPattern) {
+  if (parentPattern === childPattern) return true;
+  if (childPattern.startsWith("*.")) {
+    if (!parentPattern.startsWith("*.")) return false;
+    return childPattern.slice(1).endsWith(parentPattern.slice(1));
+  }
+  return patternMatchesHost(parentPattern, childPattern);
+}
+
+function intersectAllowlists(listA, listB) {
+  if (listA === null || listA === undefined) return listB ?? null;
+  if (listB === null || listB === undefined) return listA;
+  return [...new Set([
+    ...listA.filter((a) => listB.some((b) => patternCovers(b, a))),
+    ...listB.filter((b) => listA.some((a) => patternCovers(a, b)))
+  ])];
+}
+
+function effectiveFolderAllowlist(id, includeSelf = true) {
+  const path = folderPath(id);
+  const chain = includeSelf ? path : path.slice(0, -1);
+  return chain.reduce((acc, folder) => intersectAllowlists(acc, folder.referer_allowlist ?? null), null);
+}
+
+function formatAllowlistText(list) {
+  if (list === null) return translate("未限制（允许所有外嵌与空 Referer）");
+  if (!list.length) return translate("已禁止所有外部网站嵌入");
+  return list.join(", ");
+}
+
+function editRefererAllowlist(folder) {
+  const target = folderIndex.get(folder.id) ?? folder;
+  refererFolder = target;
+  const inherited = effectiveFolderAllowlist(target.id, false);
+  localizeValue($("referer-dialog-title"), () => translate("防盗链白名单") + " · " + target.name);
+  localizeValue($("referer-inherited-info"), () => translate("上级生效白名单：{list}", { list: formatAllowlistText(inherited) }));
+  const inheritCheckbox = $("referer-inherit");
+  const input = $("referer-allowlist-input");
+  inheritCheckbox.checked = target.referer_allowlist === null || target.referer_allowlist === undefined;
+  input.value = Array.isArray(target.referer_allowlist) ? target.referer_allowlist.join("\n") : "";
+  input.disabled = inheritCheckbox.checked;
+  $("referer-dialog").showModal();
 }
 
 function imageHostBadge(item) {
@@ -246,17 +308,16 @@ function updateImageHostToolbar() {
   if (enabled && folder) {
     const apiInfo = folderImageApiInfo(folder);
     updateAdminApiBar(apiInfo);
-    localizeValue($("admin-image-title"), () => translate(apiInfo.isPublic ? "公开图床目录" : "私有图床目录"));
-    localizeValue($("admin-image-hint"), () => translate(
-      apiInfo.isPublic
-        ? "访客与管理员均可无限上传图片，公开 API 免密钥直接调用"
-        : "仅管理员自己可上传图片，生成的图片直链支持外部网页引用"
-    ));
+    const effective = effectiveFolderAllowlist(folder.id, true);
+    localizeValue($("admin-image-title"), () => translate(direct ? "图床目录" : "随上级图床目录"));
+    localizeValue($("admin-image-hint"), () => effective === null
+      ? translate("仅管理员与授权凭证可上传；支持自动建子目录、打标签与白名单防盗链")
+      : translate("白名单：{list}", { list: formatAllowlistText(effective) }));
   }
 }
 
 async function openFolder(folder) {
-  if (location.hash === "#links") location.hash = "";
+  if (location.hash === "#links" || location.hash === "#tokens") location.hash = "";
   const path = folderPath(folder.id);
   folders = path.length ? path : [folder];
   adminImageResults.clear();
@@ -376,7 +437,7 @@ function moveTarget(element, parent, label) {
 
 async function update(item, data) {
   const result = await api(itemPath(item), { method: "PATCH", json: data });
-  if (item.kind === "folder" && (data.name !== undefined || data.share !== undefined || data.image_host !== undefined)) {
+  if (item.kind === "folder" && (data.name !== undefined || data.share !== undefined || data.image_host !== undefined || data.referer_allowlist !== undefined)) {
     await loadFolderTree();
   }
   await refresh();
@@ -532,7 +593,11 @@ function editShare(item) {
   shareItem = item;
   const inbox = item.kind === "folder";
   localizeValue($("share-title"), () => translate(inbox ? "公开文件夹" : "分享") + " · " + item.name);
-  const access = () => inbox ? translate("持有链接的人可以浏览、下载及上传此文件夹及其子文件夹内的文件。") : translate("持有链接的人可以读取此文件。");
+  const access = () => !inbox
+    ? translate("持有链接的人可以读取此文件。")
+    : (item.image_host || $("share-image-host").checked)
+      ? translate("持有链接的人可以在网页浏览和下载图床图片，不可上传或提取外链。")
+      : translate("持有链接的人可以浏览、下载及上传此文件夹及其子文件夹内的文件。");
   localizeValue($("share-description"), () => item.share_code ? access() + " " + shareStatus(item) : access());
   const duration = $("share-duration");
   duration.options[0].hidden = !item.share_code || shareExpired(item);
@@ -554,7 +619,7 @@ async function jumpToShareItem(item) {
   folders = folderPath(item.parent_id);
   resetFilters();
   location.hash = "";
-  await showLinksView();
+  await showWorkspaceView();
   await refresh(item.id);
 }
 
@@ -589,7 +654,7 @@ async function refreshLinks() {
       actions.append(open, localizedButton("复制链接", () => copyShare(item)));
       if (item.kind === "folder" && item.image_host) {
         actions.append(localizedButton("复制 API", () =>
-          copyLinkText(`${location.origin}/api/image/${item.share_code}`, (msg) => notice(msg), "已复制图床 API 地址")
+          copyLinkText(`${location.origin}/api/image/${item.id}`, (msg) => notice(msg), "已复制图床 API 地址")
         ));
       }
     }
@@ -604,14 +669,130 @@ async function refreshLinks() {
   localizeValue($("links-page"), () => translate("第 {page} 页", { page: linksPage + 1 }));
 }
 
-async function showLinksView() {
+function showTokenSecret(secret, headingKey) {
+  localizeValue($("token-secret-title"), () => translate(headingKey));
+  $("token-secret-value").value = secret;
+  $("token-secret-banner").hidden = false;
+}
+
+function populateTokenFolderOptions(scope, selectedId = "") {
+  const select = $("token-form").elements.namedItem("default_folder_id");
+  const candidates = [...folderIndex.values()].filter((folder) =>
+    scope === "image" ? (folder.image_host || isImageHostFolder(folder.id)) : true
+  );
+  select.replaceChildren(
+    new Option(translate("不绑定默认目录（调用时按路径或目录 ID 指定）"), ""),
+    ...candidates.map((folder) => new Option("/" + folderPath(folder.id).map((item) => item.name).join("/"), folder.id))
+  );
+  select.value = selectedId || "";
+}
+
+function openTokenDialog(record = null) {
+  editingTokenId = record?.id ?? null;
+  const form = $("token-form");
+  localizeValue($("token-dialog-title"), () => translate(record ? "编辑 API 凭证" : "新建 API 凭证"));
+  form.elements.namedItem("name").value = record?.name ?? "";
+  const scope = record?.scope ?? "image";
+  form.elements.namedItem("scope").value = scope;
+  populateTokenFolderOptions(scope, record?.default_folder_id ?? "");
+  form.elements.namedItem("daily_max_count").value = record?.daily_max_count ?? "";
+  form.elements.namedItem("daily_max_mib").value = record?.daily_max_bytes
+    ? Math.max(1, Math.round(record.daily_max_bytes / MiB))
+    : "";
+  $("token-dialog").showModal();
+}
+
+async function refreshTokens() {
+  const sequence = ++tokensListing;
+  const { tokens, today_utc: todayUtc } = await api("/api/tokens");
+  if (sequence !== tokensListing) return;
+  tokenRecords = tokens;
+  $("tokens-list").replaceChildren(...tokens.map((item) => {
+    const row = document.createElement("li");
+    const info = document.createElement("div");
+    const head = document.createElement("div");
+    head.className = "row";
+    const title = document.createElement("strong");
+    title.textContent = item.name;
+    const prefix = document.createElement("code");
+    prefix.className = "token-prefix-code";
+    prefix.textContent = item.token_prefix + "…";
+    const statusBadge = document.createElement("small");
+    statusBadge.className = "sharing-badge " + (item.status === "active" ? "is-shared" : "is-expired");
+    localizeValue(statusBadge, () => translate(item.status === "active" ? "启用中" : "已作废"));
+    const scopeBadge = document.createElement("small");
+    scopeBadge.className = "sharing-badge is-image-host";
+    localizeValue(scopeBadge, () => translate(item.scope === "all" ? "全网盘" : "仅图床"));
+    head.append(title, prefix, statusBadge, scopeBadge);
+
+    const folderText = item.default_folder_id
+      ? (item.default_folder_valid
+        ? "/" + folderPath(item.default_folder_id).map((f) => f.name).join("/")
+        : `${item.default_folder_name || item.default_folder_id}（已失效）`)
+      : translate("不限目录");
+    const dailyCountText = item.daily_max_count !== null
+      ? `${item.daily_upload_count}/${item.daily_max_count}`
+      : `${item.daily_upload_count}/不限`;
+    const dailyBytesText = item.daily_max_bytes !== null
+      ? `${formatEntrySize(item.daily_bytes)}/${formatEntrySize(item.daily_max_bytes)}`
+      : `${formatEntrySize(item.daily_bytes)}/不限`;
+    const lastUsedText = item.last_used_at ? formatEntryDate(item.last_used_at) : translate("尚未使用");
+
+    const meta = document.createElement("div");
+    meta.className = "token-meta";
+    const dirSpan = document.createElement("span");
+    dirSpan.textContent = translate("默认目录：{dir}", { dir: folderText });
+    const dailySpan = document.createElement("span");
+    dailySpan.textContent = translate("今日({date})：{count} 次 · {bytes}", { date: todayUtc, count: dailyCountText, bytes: dailyBytesText });
+    const totalSpan = document.createElement("span");
+    totalSpan.textContent = translate("累计：{count} 次 · {bytes} · 最近：{last}", {
+      count: item.upload_count,
+      bytes: formatEntrySize(item.total_bytes),
+      last: lastUsedText
+    });
+    meta.append(dirSpan, dailySpan, totalSpan);
+    info.append(head, meta);
+
+    const actions = document.createElement("div");
+    actions.className = "row links-actions";
+    actions.append(
+      localizedButton("编辑", () => openTokenDialog(item)),
+      localizedButton("替换密钥", async () => {
+        if (!confirm(translate("替换「{name}」的密钥？旧密钥将立即失效。", { name: item.name }))) return;
+        const { token: newSecret } = await api(`/api/tokens/${item.id}/rotate`, { method: "POST" });
+        showTokenSecret(newSecret, "已替换凭证密钥（仅展示一次，旧密钥已失效）");
+        await refreshTokens();
+      }),
+      localizedButton(item.status === "active" ? "作废" : "启用", async () => {
+        const nextStatus = item.status === "active" ? "revoked" : "active";
+        await api(`/api/tokens/${item.id}`, { method: "PATCH", json: { status: nextStatus } });
+        await refreshTokens();
+        notice(translate(nextStatus === "revoked" ? "已作废凭证「{name}」" : "已启用凭证「{name}」", { name: item.name }));
+      }),
+      localizedButton("删除", async () => {
+        if (!confirm(translate("永久删除凭证「{name}」及其统计记录？", { name: item.name }))) return;
+        await api(`/api/tokens/${item.id}`, { method: "DELETE" });
+        await refreshTokens();
+      })
+    );
+    actions.lastElementChild.className = "danger";
+    row.append(info, actions);
+    return row;
+  }));
+  $("tokens-empty").hidden = tokens.length > 0;
+}
+
+async function showWorkspaceView() {
   if ($("manager").hidden) return;
-  const visible = location.hash === "#links";
-  $("file-view").hidden = visible;
-  $("links-view").hidden = !visible;
-  if (visible) {
+  const view = location.hash === "#links" ? "links" : location.hash === "#tokens" ? "tokens" : "files";
+  $("file-view").hidden = view !== "files";
+  $("links-view").hidden = view !== "links";
+  $("tokens-view").hidden = view !== "tokens";
+  if (view === "links") {
     linksPage = 0;
     await Promise.all([loadFolderTree(), refreshLinks()]);
+  } else if (view === "tokens") {
+    await Promise.all([loadFolderTree(), refreshTokens()]);
   } else if (!filesLoaded) {
     await refresh();
   }
@@ -779,6 +960,25 @@ function renderItem(item, entries) {
     localizeValue(date, () => formatEntryDate(item.created_at));
     meta.append(date);
   }
+  const directUrl = !folder && isImageHostFolder(item.parent_id) ? directImageAddress(item) : null;
+  if (folder && item.referer_allowlist !== null && item.referer_allowlist !== undefined) {
+    const refBadge = document.createElement("small");
+    refBadge.className = "sharing-badge is-inherited";
+    localizeValue(refBadge, () => translate("白名单"));
+    badges.append(refBadge);
+  }
+  if (directUrl) {
+    if (item.image_blocked) {
+      const blockedBadge = document.createElement("small");
+      blockedBadge.className = "sharing-badge is-expired";
+      localizeValue(blockedBadge, () => translate("已阻断"));
+      badges.append(blockedBadge);
+    }
+    const views = document.createElement("small");
+    views.className = "entry-views";
+    localizeValue(views, () => translate("访问 {count}", { count: item.image_views ?? 0 }));
+    meta.append(views);
+  }
   for (const label of item.tags) {
     const chip = document.createElement("small");
     chip.textContent = label;
@@ -795,9 +995,6 @@ function renderItem(item, entries) {
   const menu = document.createElement("div");
   menu.className = "action-panel";
   details.append(summary, menu);
-  const directUrl = folder ? null : directImageAddress(item, {
-    shareActive: Boolean(item.share_code && !shareExpired(item))
-  });
   if (!folder) {
     const extension = entryExtension(item.name);
     if (extension) {
@@ -815,7 +1012,17 @@ function renderItem(item, entries) {
       const links = formatImageLinks(directUrl, item.name);
       menu.append(
         localizedButton("复制 Markdown", () => copyLinkText(links.markdown, (msg) => notice(msg), "已复制 Markdown 外链")),
-        localizedButton("复制 HTML", () => copyLinkText(links.html, (msg) => notice(msg), "已复制 HTML 外链"))
+        localizedButton("复制 HTML", () => copyLinkText(links.html, (msg) => notice(msg), "已复制 HTML 外链")),
+        localizedButton(item.image_blocked ? "恢复外链" : "阻断外链", async () => {
+          const next = !item.image_blocked;
+          await update(item, { image_blocked: next });
+          notice(translate(next ? "已阻断「{name}」的外链访问" : "已恢复「{name}」的外链访问", { name: item.name }));
+        }),
+        localizedButton("重置短码", async () => {
+          if (!confirm(translate("重置「{name}」的图床短码？旧外链将立即失效并清零访问统计。", { name: item.name }))) return;
+          const res = await update(item, { reset_image_code: true });
+          if (res?.url) await copyLinkText(res.url, (msg) => notice(msg), "已重置图床短码并复制新直链");
+        })
       );
     }
   } else {
@@ -826,6 +1033,7 @@ function renderItem(item, entries) {
           copyLinkText(info.apiUrl, (msg) => notice(msg), "已复制图床 API 地址")
         ));
       }
+      menu.append(localizedButton("防盗链白名单", () => editRefererAllowlist(item)));
     }
     menu.append(localizedButton(item.image_host ? "关闭图床" : "开启图床", async () => {
       const next = !item.image_host;
@@ -932,6 +1140,7 @@ function setUploadBusy(busy) {
   uploading = busy;
   $("choose-files").disabled = $("choose-directory").disabled = busy;
   $("admin-pick-images").disabled = $("admin-image-input").disabled = $("admin-webp").disabled = busy;
+  $("admin-image-subpath").disabled = $("admin-image-tags").disabled = busy;
   uploadNote.readOnly = busy;
   updateSendNote();
 }
@@ -943,6 +1152,8 @@ async function uploadItems(items, parent = currentFolder()) {
     return;
   }
   const inImageHost = isImageHostFolder(parent);
+  const subpath = inImageHost && parent === currentFolder() ? $("admin-image-subpath").value.trim() : "";
+  const uploadTags = inImageHost && parent === currentFolder() ? $("admin-image-tags").value.trim() : "";
   setUploadBusy(true);
   const failures = [];
   let completed = 0;
@@ -973,8 +1184,11 @@ async function uploadItems(items, parent = currentFolder()) {
         }
         const target = await ensurePath(path);
         const params = new URLSearchParams({ parent: target, name: file.name });
+        if (!path.length && subpath) params.set("subpath", subpath);
+        if (uploadTags) params.set("tags", uploadTags);
         const updateProgress = feedback.progress(file, position, total);
         const payload = await uploadFile("/api/upload?" + params, file, { Authorization: "Bearer " + token }, updateProgress, language === "zh" ? null : translate);
+        if (payload?.created_folders) created += payload.created_folders;
         if (payload?.url) adminImageResults.add(file, payload);
         completed += 1;
       } catch (error) {
@@ -1072,8 +1286,81 @@ $("login").addEventListener("submit", action(async (event) => {
 }));
 $("logout").addEventListener("click", () => { loggedOut(); notice(); });
 $("manage-links").addEventListener("click", () => { location.hash = "links"; });
+$("manage-tokens").addEventListener("click", () => { location.hash = "tokens"; });
 $("back-to-files").addEventListener("click", () => { location.hash = ""; });
-window.addEventListener("hashchange", action(showLinksView));
+$("back-from-tokens").addEventListener("click", () => { location.hash = ""; });
+window.addEventListener("hashchange", action(showWorkspaceView));
+$("create-token").addEventListener("click", () => openTokenDialog(null));
+$("copy-token-secret").addEventListener("click", () => {
+  const secret = $("token-secret-value").value;
+  if (secret) void copyLinkText(secret, (msg) => notice(msg), "已复制凭证密钥");
+});
+$("close-token-secret").addEventListener("click", () => {
+  $("token-secret-banner").hidden = true;
+  $("token-secret-value").value = "";
+});
+$("token-form").elements.namedItem("scope").addEventListener("change", (event) => {
+  populateTokenFolderOptions(event.target.value, $("token-form").elements.namedItem("default_folder_id").value);
+});
+$("token-form").addEventListener("submit", action(async (event) => {
+  event.preventDefault();
+  const form = event.target;
+  const countRaw = form.elements.namedItem("daily_max_count").value.trim();
+  const mibRaw = form.elements.namedItem("daily_max_mib").value.trim();
+  const payload = {
+    name: form.elements.namedItem("name").value.trim(),
+    scope: form.elements.namedItem("scope").value,
+    default_folder_id: form.elements.namedItem("default_folder_id").value || null,
+    daily_max_count: countRaw ? Number(countRaw) : null,
+    daily_max_bytes: mibRaw ? Math.round(Number(mibRaw) * MiB) : null
+  };
+  $("save-token").disabled = true;
+  try {
+    if (editingTokenId) {
+      await api(`/api/tokens/${editingTokenId}`, { method: "PATCH", json: payload });
+      notice(translate("已更新凭证「{name}」", { name: payload.name }));
+    } else {
+      const created = await api("/api/tokens", { method: "POST", json: payload });
+      showTokenSecret(created.token, "已生成新凭证密钥（仅展示一次，请立即复制保存）");
+    }
+    $("token-dialog").close();
+    await refreshTokens();
+  } finally {
+    $("save-token").disabled = false;
+  }
+}));
+$("admin-referer-btn").addEventListener("click", () => {
+  const folder = folderIndex.get(currentFolder());
+  if (folder) editRefererAllowlist(folder);
+});
+$("referer-inherit").addEventListener("change", (event) => {
+  $("referer-allowlist-input").disabled = event.target.checked;
+});
+$("referer-form").addEventListener("submit", action(async (event) => {
+  event.preventDefault();
+  if (!refererFolder) return;
+  const inherit = $("referer-inherit").checked;
+  const raw = $("referer-allowlist-input").value;
+  const allowlist = inherit ? null : raw.split(/[\s,，;]+/).map((s) => s.trim()).filter(Boolean);
+  $("save-referer").disabled = true;
+  try {
+    await update(refererFolder, { referer_allowlist: allowlist });
+    $("referer-dialog").close();
+    notice(translate("已保存「{name}」的防盗链白名单", { name: refererFolder.name }));
+  } finally {
+    $("save-referer").disabled = false;
+  }
+}));
+$("share-image-host").addEventListener("change", () => {
+  if (shareItem?.kind === "folder") {
+    localizeValue($("share-description"), () => {
+      const access = $("share-image-host").checked
+        ? translate("持有链接的人可以在网页浏览和下载图床图片，不可上传或提取外链。")
+        : translate("持有链接的人可以浏览、下载及上传此文件夹及其子文件夹内的文件。");
+      return shareItem.share_code ? access + " " + shareStatus(shareItem) : access;
+    });
+  }
+});
 $("links-previous").addEventListener("click", action(async () => { linksPage -= 1; await refreshLinks(); }));
 $("links-next").addEventListener("click", action(async () => { linksPage += 1; await refreshLinks(); }));
 $("share-form").addEventListener("submit", action(async (event) => {
@@ -1102,7 +1389,7 @@ $("toggle-image-host").addEventListener("click", action(async () => {
 }));
 $("admin-pick-images").addEventListener("click", () => $("admin-image-input").click());
 $("admin-image-bar").addEventListener("click", (event) => {
-  if (event.target.closest("button, label, input, .image-api-bar")) return;
+  if (event.target.closest("button, label, input, .image-api-bar, .admin-image-extras")) return;
   if (!$("admin-pick-images").disabled) $("admin-image-input").click();
 });
 $("admin-image-input").addEventListener("change", action(async (event) => {
@@ -1213,7 +1500,6 @@ $("manager").addEventListener("drop", action(async (event) => {
 $("settings").addEventListener("click", () => {
   const form = $("settings-form");
   for (const name of ["title", "description", "maxUploadMiB"]) form.elements.namedItem(name).value = config[name];
-  form.elements.externalUploadEnabled.checked = config.externalUploadEnabled === true;
   $("settings-dialog").showModal();
 });
 $("open-help").addEventListener("click", () => $("help-dialog").showModal());
@@ -1222,7 +1508,6 @@ $("settings-form").addEventListener("submit", action(async (event) => {
   const form = new FormData(event.target);
   const settings = Object.fromEntries(form);
   settings.maxUploadMiB = Number(settings.maxUploadMiB);
-  settings.externalUploadEnabled = event.target.elements.externalUploadEnabled.checked;
   applyConfig(await api("/api/config", { method: "PUT", json: settings }));
   $("settings-dialog").close();
   notice(translate("设置已保存。其他地区可能稍后更新。"));

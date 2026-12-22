@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <meta name="referrer" content="no-referrer">
+  <meta name="referrer" content="same-origin">
   <title>公开文件夹</title>
   <link rel="icon" type="image/png" href="/favicon.png">
   <link rel="stylesheet" href="/style.css">
@@ -106,22 +106,6 @@
           </svg>
         </button>
       </form>
-      <section id="inbox-image-uploader" class="image-bed-dropzone" aria-label="图床上传" hidden>
-        <input id="inbox-image-files" type="file" accept="image/jpeg,image/png,image/gif,image/webp,image/avif" multiple hidden>
-        <div class="image-bed-prompt">
-          <span class="image-bed-mark" aria-hidden="true"><span class="icon icon-image"></span></span>
-          <div class="image-bed-copy">
-            <strong>拖放、粘贴或选择图片上传</strong>
-            <p id="inbox-image-hint">自动生成带后缀的高速图床外链（支持 JPG、PNG、GIF、WebP、AVIF）</p>
-          </div>
-        </div>
-        <div class="row image-bed-controls">
-          <label class="row webp-switch"><input id="inbox-webp" type="checkbox" checked> <span>自动压缩为 WebP</span></label>
-          <button id="inbox-pick-images" class="primary" type="button">选择图片</button>
-        </div>
-        <div id="inbox-api-bar" class="row image-api-bar"></div>
-      </section>
-      <section id="inbox-image-results" class="image-results-panel" aria-live="polite" hidden></section>
       <div class="inbox-file-list">
         <div class="inbox-list-heading list-heading" aria-hidden="true">
           <span>名称</span><span>创建时间</span><span>类型</span><span>大小</span><span>操作</span>

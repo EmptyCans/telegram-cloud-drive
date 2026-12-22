@@ -25,10 +25,10 @@ export function entryImageType(item) {
   return hostableImages.has(type) ? type : null;
 }
 
-export function directImageAddress(item, { shareActive = false } = {}) {
+export function directImageAddress(item) {
   const type = entryImageType(item);
   if (!type) return null;
-  const code = item.image_code || (shareActive ? item.share_code : null) || item.folder_file_code;
+  const code = item?.image_code;
   if (!code) return null;
   const ext = mimeExtensions.get(type) ??
     item.name?.match(/\.(jpe?g|png|gif|webp|avif)$/i)?.[1]?.toLowerCase()?.replace("jpeg", "jpg") ?? "png";
@@ -302,12 +302,10 @@ function ensureApiDialog() {
   document.body.append(apiDialog);
 
   apiDialog._update = (notify) => {
-    const { apiUrl, isPublic, folderName } = apiDialogState;
+    const { apiUrl, folderName } = apiDialogState;
     localizeValue(title, () => translate("图床 API") + (folderName ? " · " + folderName : ""));
     localizeValue(note, () => translate(
-      isPublic
-        ? "此目录为公开图床，调用无需任何密钥，支持表单（file）或二进制流直接上传并返回图片外链。"
-        : "此目录为私有图床，仅限本人上传，请在请求头携带 Authorization: Bearer <管理员密钥>。"
+      "图床 API 仅限管理员或授权凭证调用（请在「API 凭证」中创建可随时作废/限额的凭证）。支持通过 path 自动创建子目录，通过 tags 自动打标签。"
     ));
     urlInput.value = apiUrl;
     copyUrlBtn.onclick = () => copyLinkText(apiUrl, notify, "已复制图床 API 地址");
@@ -317,7 +315,7 @@ function ensureApiDialog() {
       ["API 地址", () => apiUrl],
       ["POST 参数名", () => "file"],
       ["JSON 路径", () => "url"],
-      ["自定义请求头", () => isPublic ? translate("无需填写（公开免密钥）") : '{"Authorization": "Bearer <密钥>"}']
+      ["自定义请求头", () => '{"Authorization": "Bearer <API凭证或管理员密钥>"}']
     ];
     for (const [dtKey, ddRender] of specs) {
       const dt = document.createElement("dt");
@@ -327,9 +325,7 @@ function ensureApiDialog() {
       picgoGrid.append(dt, dd);
     }
 
-    const curlCmd = isPublic
-      ? `curl -X POST "${apiUrl}" \\\n  -F "file=@image.png"`
-      : `curl -X POST "${apiUrl}" \\\n  -H "Authorization: Bearer <密钥>" \\\n  -F "file=@image.png"`;
+    const curlCmd = `curl -X POST "${apiUrl}?path=2026/12&tags=blog,cover" \\\n  -H "Authorization: Bearer <API凭证>" \\\n  -F "file=@image.png"`;
     curlPre.textContent = curlCmd;
     copyCurlBtn.onclick = () => copyLinkText(curlCmd, notify, "已复制 curl 命令");
   };
@@ -337,7 +333,7 @@ function ensureApiDialog() {
   return apiDialog;
 }
 
-export function showImageApiDialog({ apiUrl, isPublic, folderName = "", notify }) {
+export function showImageApiDialog({ apiUrl, isPublic = false, folderName = "", notify }) {
   apiDialogState = { apiUrl, isPublic, folderName };
   const dialog = ensureApiDialog();
   dialog._update(notify);
@@ -345,10 +341,10 @@ export function showImageApiDialog({ apiUrl, isPublic, folderName = "", notify }
 }
 
 export function bindImageApiBar(container, notify) {
-  let state = { apiUrl: "", isPublic: true, folderName: "" };
+  let state = { apiUrl: "", isPublic: false, folderName: "" };
 
   const badge = document.createElement("small");
-  badge.className = "sharing-badge";
+  badge.className = "sharing-badge is-image-host";
 
   const input = document.createElement("input");
   input.type = "text";
@@ -373,10 +369,10 @@ export function bindImageApiBar(container, notify) {
 
   container.append(badge, input, copyBtn, guideBtn);
 
-  return function update({ apiUrl, isPublic, folderName = "" }) {
+  return function update({ apiUrl, isPublic = false, folderName = "" }) {
     state = { apiUrl, isPublic, folderName };
     input.value = apiUrl;
-    badge.className = "sharing-badge " + (isPublic ? "is-shared" : "is-image-host");
-    localizeValue(badge, () => translate(isPublic ? "免密钥 API" : "私有 API · 需密钥"));
+    badge.className = "sharing-badge is-image-host";
+    localizeValue(badge, () => translate("API · 需凭证"));
   };
 }

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <meta name="referrer" content="no-referrer">
+  <meta name="referrer" content="same-origin">
   <title>云盘</title>
   <link rel="icon" type="image/png" sizes="64x64" href="/favicon.png">
   <link rel="stylesheet" href="/style.css">
@@ -75,6 +75,11 @@
         </div>
         <div id="account-actions" class="row" role="group" aria-label="网盘管理" hidden>
           <button id="manage-links" type="button" aria-label="链接管理" title="链接管理"><span class="icon icon-link" aria-hidden="true"></span></button>
+          <button id="manage-tokens" type="button" aria-label="API 凭证" title="API 凭证">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="7.5" cy="15.5" r="4.5"/><path d="m10.8 12.2 8.7-8.7M17 6l2.5 2.5M14.5 8.5l2 2"/>
+            </svg>
+          </button>
           <button id="settings" type="button" aria-label="设置" title="设置"><span class="icon icon-settings" aria-hidden="true">⚙</span></button>
           <button id="open-help" type="button" aria-label="使用帮助" title="使用帮助"><span class="icon-help" aria-hidden="true">?</span></button>
           <button id="logout" type="button" aria-label="退出登录" title="退出登录"><span class="icon icon-logout" aria-hidden="true"></span></button>
@@ -141,7 +146,12 @@
           </div>
           <div class="row image-bed-controls">
             <label class="row webp-switch"><input id="admin-webp" type="checkbox" checked> <span>自动压缩为 WebP</span></label>
+            <button id="admin-referer-btn" type="button">白名单</button>
             <button id="admin-pick-images" class="primary" type="button">上传图片</button>
+          </div>
+          <div class="row admin-image-extras">
+            <input id="admin-image-subpath" type="text" placeholder="子目录（可选，如 2026/12）" aria-label="上传子目录" maxlength="200">
+            <input id="admin-image-tags" type="text" placeholder="标签（可选，逗号分隔）" aria-label="上传标签" maxlength="200">
           </div>
           <div id="admin-api-bar" class="row image-api-bar"></div>
         </section>
@@ -195,6 +205,25 @@
           <button id="links-previous">上一页</button><span id="links-page"></span><button id="links-next">下一页</button>
         </div>
       </section>
+      <section id="tokens-view" class="workspace" aria-labelledby="tokens-title" hidden>
+        <div class="toolbar workspace-heading">
+          <h2 id="tokens-title">API 凭证管理</h2>
+          <div class="row">
+            <button id="create-token" class="primary" type="button">新建凭证</button>
+            <button id="back-from-tokens" type="button">返回文件</button>
+          </div>
+        </div>
+        <div id="token-secret-banner" class="token-secret-banner" hidden>
+          <strong id="token-secret-title">已生成新凭证密钥（仅展示一次，请立即复制保存）</strong>
+          <div class="row image-api-copy-row">
+            <input id="token-secret-value" type="text" readonly class="image-api-url" aria-label="凭证密钥">
+            <button id="copy-token-secret" class="primary" type="button">复制密钥</button>
+            <button id="close-token-secret" type="button">关闭</button>
+          </div>
+        </div>
+        <ul id="tokens-list" class="links-list tokens-list"></ul>
+        <p id="tokens-empty" hidden>暂无 API 凭证。</p>
+      </section>
       <footer class="drive-footer">Telegram Cloud Drive · MIT 许可证</footer>
     </section>
     <p id="notice" role="status" aria-live="polite"></p>
@@ -225,8 +254,6 @@
       <label>站点名称<input name="title" required maxlength="60"></label>
       <label>站点描述<input name="description" maxlength="200"></label>
       <label>单文件上传上限（MiB）<input name="maxUploadMiB" type="number" min="1" max="20" required></label>
-      <label class="row settings-checkbox"><input name="externalUploadEnabled" type="checkbox" aria-describedby="external-upload-hint"> 启用对外上传接口</label>
-      <p id="external-upload-hint">开启前请在 Cloudflare 配置 EXTERNAL_UPLOAD_KEY。</p>
       <div class="row dialog-actions"><button type="button" data-close>取消</button><button class="primary">保存</button></div>
     </form>
   </dialog>
@@ -246,9 +273,39 @@
       </label>
       <label id="share-image-host-row" class="row settings-checkbox" hidden>
         <input id="share-image-host" type="checkbox">
-        <span>开启图床权限（允许访客无限传图并生成图片直链）</span>
+        <span>开启图床权限（仅管理员与授权凭证可上传；公开后访客仅可浏览下载）</span>
       </label>
       <div class="row dialog-actions"><button type="button" data-close>取消</button><button id="save-share" class="primary">保存并复制</button></div>
+    </form>
+  </dialog>
+  <dialog id="token-dialog" aria-labelledby="token-dialog-title">
+    <form id="token-form">
+      <h2 id="token-dialog-title">新建 API 凭证</h2>
+      <label>凭证名称<input name="name" required maxlength="60" placeholder="例如：博客 PicGo"></label>
+      <label>权限范围
+        <select name="scope">
+          <option value="image">仅限图床上传</option>
+          <option value="all">全网盘外部上传（含图床）</option>
+        </select>
+      </label>
+      <label>默认目标目录（可选）
+        <select name="default_folder_id"></select>
+      </label>
+      <label>每日上传次数上限（留空不限）<input name="daily_max_count" type="number" min="1" max="1000000" placeholder="不限"></label>
+      <label>每日上传流量上限 MiB（留空不限）<input name="daily_max_mib" type="number" min="1" max="1048576" placeholder="不限"></label>
+      <div class="row dialog-actions"><button type="button" data-close>取消</button><button id="save-token" class="primary">保存</button></div>
+    </form>
+  </dialog>
+  <dialog id="referer-dialog" aria-labelledby="referer-dialog-title">
+    <form id="referer-form">
+      <h2 id="referer-dialog-title">图床 Referer 白名单</h2>
+      <p id="referer-inherited-info" class="image-api-dialog-note"></p>
+      <label class="row settings-checkbox"><input id="referer-inherit" type="checkbox"> <span>继承上级目录设置</span></label>
+      <label>允许外嵌的域名（每行或逗号分隔）
+        <textarea id="referer-allowlist-input" rows="4" placeholder="例如：&#10;blog.example.com&#10;*.example.org"></textarea>
+      </label>
+      <p id="referer-hint" class="image-api-dialog-note">提示：启用白名单后将固定拒绝空 Referer；子目录只能收缩上级白名单，不能扩大。单独启用但留空表示禁止所有外部网站嵌入。</p>
+      <div class="row dialog-actions"><button type="button" data-close>取消</button><button id="save-referer" class="primary">保存</button></div>
     </form>
   </dialog>
   <dialog id="preview-dialog" class="media-preview" aria-labelledby="preview-name">

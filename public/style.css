@@ -1599,6 +1599,54 @@ dialog.image-api-dialog { width: min(92vw, 540px); }
   #links-view { overflow: auto; }
   #file-view > #drop-zone, .inbox-panel > .inbox-file-list { flex: 1 1 0; height: auto; }
 }
+.admin-image-extras {
+  flex: 1 0 100%;
+  gap: 8px;
+  cursor: default;
+}
+.admin-image-extras input {
+  flex: 1 1 180px;
+  min-width: 0;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--surface);
+  font-size: 12.5px;
+}
+.token-secret-banner {
+  margin-bottom: 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--image-host-border);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--image-host-background) 55%, var(--surface));
+  display: grid;
+  gap: 8px;
+}
+.tokens-list .token-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin-top: 4px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.token-prefix-code {
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--list-heading);
+  font: 12px/1.4 ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+.entry-views {
+  color: var(--muted);
+  font-size: 12px;
+}
+#tokens-view { overflow: auto; }
+dialog textarea {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 9px;
+  font: 12.5px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace;
+  resize: vertical;
+}
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
