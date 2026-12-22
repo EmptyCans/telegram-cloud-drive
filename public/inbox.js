@@ -408,9 +408,9 @@ async function loadFolder(target = folderCode, offsetPage = 0, historyMode, filt
   const switchingFolder = folderCode !== target;
   folderCode = target;
   page = offsetPage;
-  if (switchingFolder) imageResults.clear();
   if (data.maxUploadMiB !== undefined) maxUploadMiB = data.maxUploadMiB;
   if (data.imageHost !== undefined) isImageHost = Boolean(data.imageHost);
+  if (switchingFolder || !isImageHost) imageResults.clear();
   if (data.siteTitle) {
     const brandHeading = document.querySelector(".brand h1");
     if (brandHeading) localizeValue(brandHeading, () => data.siteTitle === "云盘" ? translate("云盘") : data.siteTitle);

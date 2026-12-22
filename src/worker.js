@@ -41,7 +41,7 @@ const filePathMaxEntries = 512;
 function hasSharedAncestor(folder, code) {
   return `EXISTS (
     WITH RECURSIVE ancestors(id, parent_id) AS (
-      SELECT id, parent_id FROM entries WHERE id = ${folder} AND kind = 'folder' AND deleted_at IS NULL
+      SELECT seed.id, seed.parent_id FROM entries AS seed WHERE seed.id = ${folder} AND seed.kind = 'folder' AND seed.deleted_at IS NULL
       UNION
       SELECT e.id, e.parent_id FROM entries e JOIN ancestors a ON e.id = a.parent_id
       WHERE e.kind = 'folder' AND e.deleted_at IS NULL
@@ -54,7 +54,7 @@ function hasSharedAncestor(folder, code) {
 function hasImageHostAncestor(folder) {
   return `EXISTS (
     WITH RECURSIVE img_ancestors(id, parent_id, image_host) AS (
-      SELECT id, parent_id, image_host FROM entries WHERE id = ${folder} AND kind = 'folder' AND deleted_at IS NULL
+      SELECT seed.id, seed.parent_id, seed.image_host FROM entries AS seed WHERE seed.id = ${folder} AND seed.kind = 'folder' AND seed.deleted_at IS NULL
       UNION
       SELECT e.id, e.parent_id, e.image_host FROM entries e JOIN img_ancestors a ON e.id = a.parent_id
       WHERE e.kind = 'folder' AND e.deleted_at IS NULL
@@ -904,10 +904,10 @@ async function publicShares(db, url) {
 }
 
 async function activeShortShare(db, code) {
-  const item = await db.prepare(`SELECT id, kind, name, mime, image_host,
-      CASE WHEN kind = 'folder' THEN ${hasImageHostAncestor("id")} ELSE 0 END AS in_image_host
-    FROM entries
-    WHERE share_code = ? AND deleted_at IS NULL AND ${activeShare}`).bind(code).first();
+  const item = await db.prepare(`SELECT item.id, item.kind, item.name, item.mime, item.image_host,
+      CASE WHEN item.kind = 'folder' THEN ${hasImageHostAncestor("item.id")} ELSE 0 END AS in_image_host
+    FROM entries AS item
+    WHERE item.share_code = ? AND item.deleted_at IS NULL AND ${activeShare}`).bind(code).first();
   if (!item) throw new HttpError(404, "分享链接已失效");
   return item;
 }

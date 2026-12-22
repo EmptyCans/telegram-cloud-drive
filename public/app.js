@@ -243,6 +243,7 @@ function updateImageHostToolbar() {
   toggle.setAttribute("aria-pressed", String(enabled));
   localizeValue(toggle, () => translate(inherited ? "随上级图床" : direct ? "关闭图床" : "设为图床"));
   bar.hidden = !enabled;
+  if (!enabled) adminImageResults.clear();
   if (enabled && folder) {
     const apiInfo = folderImageApiInfo(folder);
     updateAdminApiBar(apiInfo);
