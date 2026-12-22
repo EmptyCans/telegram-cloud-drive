@@ -15,6 +15,25 @@ const uploadNote = $("upload-note");
 const sendNote = $("send-note");
 const searchForm = $("search");
 localizeDrive();
+(function ensureViewsHeaderAndSort() {
+  const heading = $("entries-heading");
+  if (heading && heading.children.length < 6) {
+    const col = document.createElement("span");
+    col.className = "list-column";
+    localizeValue(col, () => translate("访问数"));
+    heading.insertBefore(col, heading.lastElementChild);
+  }
+  const sortSelect = searchForm?.elements?.namedItem("sort");
+  if (sortSelect) {
+    for (const [value, label] of [["views-desc", "访问数 · 从多到少"], ["views-asc", "访问数 · 从少到多"]]) {
+      if (![...sortSelect.options].some((opt) => opt.value === value)) {
+        const option = new Option("", value);
+        localizeValue(option, () => translate(label));
+        sortSelect.add(option);
+      }
+    }
+  }
+})();
 const MiB = 1024 * 1024;
 const pageSize = 50;
 let token = sessionStorage.getItem("cloud-drive-token") ?? "";
