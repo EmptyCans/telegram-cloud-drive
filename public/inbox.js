@@ -198,6 +198,10 @@ function renderEntry(item) {
   } else {
     open.addEventListener("click", event => {
       if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      if ($("inbox-entries").classList.contains("inbox-list") && event.detail !== 0 && !event.target.closest(".inbox-art, .inbox-name")) {
+        event.preventDefault();
+        return;
+      }
       event.preventDefault();
       preview(item, visibleEntries);
     });

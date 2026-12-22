@@ -986,8 +986,12 @@ function renderItem(item, entries) {
     }
     const views = document.createElement("small");
     views.className = "entry-views";
-    localizeValue(views, () => translate("访问 {count}", { count: item.image_views ?? 0 }));
-    badges.append(views);
+    const viewsLabel = document.createElement("span");
+    viewsLabel.className = "entry-views-label";
+    localizeValue(viewsLabel, () => translate("访问") + " ");
+    const viewsCount = document.createTextNode(String(item.image_views ?? 0));
+    views.append(viewsLabel, viewsCount);
+    meta.append(views);
   }
   for (const label of item.tags) {
     const chip = document.createElement("small");
@@ -1079,6 +1083,7 @@ function renderItem(item, entries) {
   li.classList.add("entry-openable");
   li.addEventListener("click", (event) => {
     if (event.target === check || open.hidden || open.contains(event.target) || actions.contains(event.target)) return;
+    if (!$("entries").classList.contains("entries-grid") && !event.target.closest(".file-tile, .entry-badges")) return;
     open.click();
   });
   return li;

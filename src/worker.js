@@ -480,7 +480,9 @@ const entrySort = new Map([
   ["size-asc", "size ASC, name COLLATE NOCASE ASC"],
   ["size-desc", "size DESC, name COLLATE NOCASE ASC"],
   ["created-asc", "created_at ASC"],
-  ["created-desc", "created_at DESC"]
+  ["created-desc", "created_at DESC"],
+  ["views-desc", "(image_code IS NULL) ASC, image_views DESC, created_at DESC, name COLLATE NOCASE ASC"],
+  ["views-asc", "(image_code IS NULL) ASC, image_views ASC, created_at DESC, name COLLATE NOCASE ASC"]
 ]);
 
 function entryTypeFilter(type, firstParameter) {
@@ -1240,7 +1242,8 @@ async function publicFolder(request, db, env, url, code, folder) {
 
   const offset = Math.max(0, Math.min(1000000, Number.parseInt(url.searchParams.get("offset"), 10) || 0));
   const query = (url.searchParams.get("q") ?? "").trim().slice(0, 120);
-  const order = entrySort.get(url.searchParams.get("sort")) ?? entrySort.get("created-desc");
+  const sortKey = url.searchParams.get("sort");
+  const order = (sortKey && !sortKey.startsWith("views-") ? entrySort.get(sortKey) : null) ?? entrySort.get("created-desc");
   const filter = entryTypeFilter(url.searchParams.get("type"), 5);
   const entriesQuery = db.prepare(`SELECT id, kind, name, mime, size, image_host, created_at FROM entries
     WHERE parent_id = ?1 AND deleted_at IS NULL AND ${hasSharedAncestor("?1", "?2")}
