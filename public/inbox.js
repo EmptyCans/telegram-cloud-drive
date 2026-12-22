@@ -191,14 +191,17 @@ function renderEntry(item) {
       }
     });
   }
-  open.append(art, info);
+  const nameZone = document.createElement("span");
+  nameZone.className = "inbox-name-zone";
+  nameZone.setAttribute("aria-hidden", "true");
+  open.append(nameZone, art, info);
   row.append(open);
   if (isFolder) {
     open.dataset.folderLink = "";
   } else {
     open.addEventListener("click", event => {
       if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-      if ($("inbox-entries").classList.contains("inbox-list") && event.detail !== 0 && !event.target.closest(".inbox-art, .inbox-name")) {
+      if ($("inbox-entries").classList.contains("inbox-list") && event.detail !== 0 && !event.target.closest(".inbox-name-zone, .inbox-art, .inbox-name")) {
         event.preventDefault();
         return;
       }

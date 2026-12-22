@@ -454,8 +454,11 @@ input::placeholder, textarea::placeholder { color: var(--placeholder); }
 #entries li + li { border-top: 1px solid var(--border-subtle); }
 #entries li:hover { background: var(--row-hover); }
 #entries .entry-located { background: var(--accent-soft); }
+#entries.entries-grid .entry-name-zone,
+#entries.batch-mode .entry-name-zone { display: none; }
 #entries.entries-grid .entry-openable,
-#entries:not(.entries-grid) :is(.file-tile, .entry-title, .entry-badges) { cursor: pointer; }
+#entries:not(.entries-grid) :is(.entry-name-zone, .file-tile, .entry-title, .entry-title-wrap, .entry-badges) { cursor: pointer; }
+#entries:not(.entries-grid) .entry-title-wrap:has(.rename-editor) { cursor: default; }
 #entries li[draggable="true"] .entry-title, #entries li[draggable="true"] .file-tile { cursor: grab; }
 #entries .drag-source { opacity: 0.5; }
 #manager .move-target { background: var(--accent-soft); outline: 2px solid var(--accent); outline-offset: -2px; }
@@ -542,8 +545,8 @@ input::placeholder, textarea::placeholder { color: var(--placeholder); }
   white-space: normal;
 }
 .inbox-grid:not(.inbox-list) .entry-title-text { display: inline; }
-#entries.entries-grid .entry-meta { justify-content: center; width: 100%; margin-top: auto; padding-top: 6px; }
-#entries.entries-grid .entry-meta time { order: 1; flex-basis: 100%; }
+#entries.entries-grid .entry-meta { justify-content: flex-start; text-align: left; width: 100%; margin-top: auto; padding-top: 6px; }
+#entries.entries-grid .entry-meta time { order: 1; flex-basis: 100%; text-align: left; }
 
 .file-tile { width: 48px; height: 38px; border-radius: 10px; }
 .file-tile.folder-tile { background: transparent; }
@@ -637,6 +640,8 @@ input::placeholder, textarea::placeholder { color: var(--placeholder); }
   #entries-heading .list-column { display: block; text-align: center; }
   #entries-heading > :last-child { width: max-content; justify-self: end; text-align: right; }
   #entries:not(.entries-grid) :is(.entry-name, .entry-meta) { display: contents; }
+  #entries:not(.entries-grid) .entry-name-zone { grid-column: 1 / 3; grid-row: 1 / span 2; align-self: stretch; justify-self: stretch; margin-block: -10px; margin-left: -14px; }
+  #entries.batch-mode:not(.entries-grid) .entry-name-zone { margin-left: -42px; }
   #entries:not(.entries-grid) .entry-title-wrap { grid-area: 1 / 2; align-self: end; justify-self: stretch; }
   #entries:not(.entries-grid) .entry-badges { grid-area: 2 / 2; display: flex; align-items: center; flex-wrap: wrap; gap: 4px 6px; align-self: start; justify-self: start; min-width: 0; margin-top: 2px; overflow-wrap: anywhere; }
   #entries:not(.entries-grid) .file-tile { grid-area: 1 / 1 / span 2; }
@@ -737,6 +742,18 @@ input::placeholder, textarea::placeholder { color: var(--placeholder); }
   border-radius: 8px;
   padding: 7px 10px;
   text-decoration: none;
+}
+.action-panel.action-panel-floating {
+  position: fixed;
+  right: auto;
+  bottom: auto;
+  z-index: 30;
+  font-size: 13px;
+  max-height: calc(100dvh - 16px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar) transparent;
 }
 .action-panel a:hover { background: var(--hover); }
 .upload-options summary { display: grid; place-items: center; width: 40px; height: 40px; padding: 0; border-radius: 10px; }
@@ -1112,6 +1129,17 @@ button.mkdir-button, #search > .mkdir-button {
   font-size: inherit;
   cursor: default;
   pointer-events: none;
+}
+.inbox-grid:not(.inbox-list) .inbox-name-zone { display: none; }
+.inbox-list .inbox-name-zone {
+  grid-column: 1 / 3;
+  grid-row: 1;
+  align-self: stretch;
+  justify-self: stretch;
+  margin-block: -10px;
+  margin-left: -14px;
+  pointer-events: auto;
+  cursor: pointer;
 }
 .inbox-list :is(.inbox-art, .inbox-name) { cursor: pointer; pointer-events: auto; }
 .inbox-list .inbox-art { height: 38px; }

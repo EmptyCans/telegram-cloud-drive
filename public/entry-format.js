@@ -210,6 +210,22 @@ export function bindNameTooltip(container) {
   return hide;
 }
 
+function syncGridExtensions(list, isList) {
+  const badges = [...list.querySelectorAll(".actions > .entry-extension")];
+  if (!badges.length) return;
+  for (const badge of badges) badge.hidden = false;
+  if (isList) return;
+  const hiddenBadges = [];
+  for (const badge of badges) {
+    const actions = badge.parentElement;
+    if (!actions) continue;
+    if (badge.scrollWidth > badge.clientWidth || actions.scrollWidth > actions.clientWidth + 1) {
+      hiddenBadges.push(badge);
+    }
+  }
+  for (const badge of hiddenBadges) badge.hidden = true;
+}
+
 export function bindListActionsSync(container, heading, list, isListMode, rowActionsSelector) {
   if (!container || !heading || !list) return () => {};
   let scheduled = 0;
@@ -230,6 +246,7 @@ export function bindListActionsSync(container, heading, list, isListMode, rowAct
       container.style.setProperty("--file-list-actions", `${maxWidth}px`);
     }
     syncListDisplayNames(container, heading, list, isList);
+    syncGridExtensions(list, isList);
   }
 
   function schedule() {

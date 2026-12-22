@@ -62,6 +62,46 @@ let tokenRecords = [];
 let editingTokenId = null;
 let refererFolder = null;
 let filesLoaded = false;
+let activeActionMenu = null;
+
+function restoreActionMenu(entry) {
+  if (!entry) return;
+  const { details, menu } = entry;
+  menu.classList.remove("action-panel-floating");
+  menu.style.left = "";
+  menu.style.top = "";
+  if (details.isConnected && menu.parentElement !== details) details.append(menu);
+  else if (!details.isConnected) menu.remove();
+  if (activeActionMenu === entry) activeActionMenu = null;
+}
+
+function closeActiveActionMenu(restoreFocus = false) {
+  if (!activeActionMenu) return;
+  const current = activeActionMenu;
+  restoreActionMenu(current);
+  current.details.open = false;
+  if (restoreFocus && current.summary.isConnected) current.summary.focus();
+}
+
+function positionFloatingActionMenu(entry) {
+  const { details, summary, menu } = entry;
+  if (!details.open || !details.isConnected) {
+    restoreActionMenu(entry);
+    return;
+  }
+  menu.classList.add("action-panel-floating");
+  if (menu.parentElement !== document.body) document.body.append(menu);
+  const summaryRect = summary.getBoundingClientRect();
+  const menuRect = menu.getBoundingClientRect();
+  const left = Math.max(8, Math.min(summaryRect.right - menuRect.width, window.innerWidth - menuRect.width - 8));
+  const spaceBelow = window.innerHeight - summaryRect.bottom - 12;
+  const spaceAbove = summaryRect.top - 12;
+  const top = menuRect.height <= spaceBelow || spaceBelow >= spaceAbove
+    ? Math.min(summaryRect.bottom + 6, Math.max(8, window.innerHeight - menuRect.height - 8))
+    : Math.max(8, summaryRect.top - menuRect.height - 6);
+  menu.style.left = `${Math.round(left)}px`;
+  menu.style.top = `${Math.round(top)}px`;
+}
 const shouldCompressWebp = bindWebpToggle($("admin-webp"));
 const updateAdminApiBar = bindImageApiBar($("admin-api-bar"), (msg) => notice(msg));
 const hideAdminTooltip = bindNameTooltip($("entries"));
@@ -75,6 +115,7 @@ const syncAdminListColumns = bindListActionsSync(
 const entryDragType = "application/x-cloud-drive-entry";
 bindViewSwitch($("entry-view-switch"), "cloud-drive-entry-view", "list", (view) => {
   const grid = view === "grid";
+  closeActiveActionMenu();
   $("entries").classList.toggle("entries-grid", grid);
   $("entries-heading").hidden = grid;
   hideAdminTooltip();
@@ -162,6 +203,7 @@ function loggedOut() {
   resetFilters();
   stopCovers?.disconnect();
   stopCovers = undefined;
+  closeActiveActionMenu();
   hideAdminTooltip();
   $("admin-image-bar").hidden = true;
   $("toggle-image-host").hidden = true;
@@ -1095,14 +1137,27 @@ function renderItem(item, entries) {
       await remove(item);
     })
   );
+  const zone = document.createElement("span");
+  zone.className = "entry-name-zone";
+  zone.setAttribute("aria-hidden", "true");
   menu.lastElementChild.className = "danger";
-  menu.addEventListener("click", () => { details.open = false; });
+  const actionEntry = { details, summary, menu };
+  details.addEventListener("toggle", () => {
+    if (details.open) {
+      if (activeActionMenu && activeActionMenu !== actionEntry) closeActiveActionMenu();
+      activeActionMenu = actionEntry;
+      positionFloatingActionMenu(actionEntry);
+    } else {
+      restoreActionMenu(actionEntry);
+    }
+  });
+  menu.addEventListener("click", () => { closeActiveActionMenu(); });
   actions.append(details);
-  li.append(tile, name, actions);
+  li.append(zone, tile, name, actions);
   li.classList.add("entry-openable");
   li.addEventListener("click", (event) => {
-    if (event.target === check || open.hidden || open.contains(event.target) || actions.contains(event.target)) return;
-    if (!$("entries").classList.contains("entries-grid") && !event.target.closest(".file-tile, .entry-badges")) return;
+    if (event.target === check || open.hidden || open.contains(event.target) || actions.contains(event.target) || event.target.closest(".rename-editor")) return;
+    if (!$("entries").classList.contains("entries-grid") && !event.target.closest(".entry-name-zone, .file-tile, .entry-title-wrap, .entry-badges")) return;
     open.click();
   });
   return li;
@@ -1145,6 +1200,7 @@ async function refresh(focus = null, folderTree = null) {
   crumbs.scrollLeft = crumbs.scrollWidth;
   const entries = $("entries");
   stopCovers?.disconnect();
+  closeActiveActionMenu();
   hideAdminTooltip();
   visibleEntries = result.entries;
   entries.replaceChildren(...visibleEntries.map(item => renderItem(item, visibleEntries)));
@@ -1273,6 +1329,7 @@ $("batch-toggle").addEventListener("click", () => {
   localizeValue($("batch-toggle"), () => enabled ? translate("退出批量") : translate("批量操作"));
   for (const check of batchChecks()) check.checked = false;
   updateBatchControls();
+  syncAdminListColumns();
 });
 $("batch-all").addEventListener("change", event => {
   for (const check of batchChecks()) check.checked = event.target.checked;
@@ -1440,16 +1497,28 @@ $("root-toggle").addEventListener("click", () => {
 });
 moveTarget($("go-root").parentElement, null, translate("根目录"));
 document.addEventListener("click", (event) => {
+  if (activeActionMenu && !activeActionMenu.details.contains(event.target) && !activeActionMenu.menu.contains(event.target)) {
+    closeActiveActionMenu();
+  }
   for (const menu of document.querySelectorAll(".actions details[open]")) {
     if (!menu.contains(event.target)) menu.open = false;
   }
 });
 document.addEventListener("keydown", (event) => {
   if (event.key !== "Escape") return;
+  if (activeActionMenu) closeActiveActionMenu(true);
   for (const menu of document.querySelectorAll(".actions details[open]")) {
     if (menu.contains(document.activeElement)) menu.querySelector("summary").focus();
     menu.open = false;
   }
+});
+document.addEventListener("scroll", (event) => {
+  if (activeActionMenu && event.target !== activeActionMenu.menu && !activeActionMenu.menu.contains(event.target)) {
+    closeActiveActionMenu();
+  }
+}, true);
+window.addEventListener("resize", () => {
+  if (activeActionMenu) positionFloatingActionMenu(activeActionMenu);
 });
 searchForm.addEventListener("submit", action(async (event) => {
   event.preventDefault();
