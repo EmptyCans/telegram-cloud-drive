@@ -1,9 +1,10 @@
 import { previewType } from "../public/media-types.js";
 import { extensionGroups } from "../public/file-icons.js";
+import { handleWebDav } from "./webdav.js";
 
 const MiB = 1024 * 1024;
 const downloadLimit = 20 * MiB;
-const defaults = { title: "云盘", description: "", maxUploadMiB: 20, externalUploadEnabled: false };
+const defaults = { title: "云盘", description: "", maxUploadMiB: 20 };
 const configKey = "site:config";
 const imageTypes = new Set(["image/jpeg", "image/png", "image/gif", "image/webp", "image/avif"]);
 const imageExtensions = new Map([
@@ -14,14 +15,16 @@ const imageExtensions = new Map([
   ["image/avif", "avif"]
 ]);
 const inlineMediaPrefix = /^(?:video|audio)\//;
-const columns = "id, parent_id, kind, name, mime, size, tags, share_code, share_expires_at, image_host, image_code, created_at";
+const columns = "id, parent_id, kind, name, mime, size, tags, share_code, share_expires_at, image_host, image_code, referer_allowlist, image_blocked, image_views, image_last_viewed_at, created_at";
 const activeShare = "(share_expires_at IS NULL OR share_expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))";
 const shareDurations = new Set([3600, 86400, 604800, 2592000]);
 const shortSharePath = /^\/s\/([a-zA-Z0-9_-]{12}|[a-f0-9]{18})$/;
-const directImagePath = /^\/i\/([a-zA-Z0-9_-]{12}|[a-f0-9]{18})(?:\.[a-zA-Z0-9]{2,5})?$/;
+const directImagePath = /^\/i\/([a-zA-Z0-9_-]{12})(?:\.[a-zA-Z0-9]{2,5})?$/;
 const shareDownloadPath = /^\/api\/share\/([a-zA-Z0-9_-]{12}|[a-f0-9]{18})\/download$/;
 const inboxPath = /^\/api\/inbox\/([a-zA-Z0-9_-]{12}|[a-f0-9]{18})$/;
-const imageApiPath = /^\/api\/image\/([a-zA-Z0-9_-]{12}|[a-f0-9]{18}|[a-f0-9-]{36})$/;
+const imageApiPath = /^\/api\/image(?:\/([^/]+))?$/;
+const uuidPattern = /^[a-f0-9-]{36}$/;
+const tokenApiPath = /^\/api\/tokens(?:\/([a-f0-9-]{36})(\/rotate)?)?$/;
 
 const imageApiCorsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -123,11 +126,153 @@ function newShareCode() {
   return btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_");
 }
 
+function generateApiToken() {
+  const bytes = crypto.getRandomValues(new Uint8Array(24));
+  const secret = btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+  return `tcd_${secret}`;
+}
+
+async function sha256Hex(value) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function utcDateString() {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function normalizeTags(input) {
+  if (input === undefined || input === null || input === "") return [];
+  let items = input;
+  if (typeof input === "string") {
+    const trimmed = input.trim();
+    if (!trimmed) return [];
+    if (trimmed.startsWith("[")) {
+      try {
+        items = JSON.parse(trimmed);
+      } catch {
+        items = trimmed.split(/[,，]/);
+      }
+    } else {
+      items = trimmed.split(/[,，]/);
+    }
+  }
+  if (!Array.isArray(items) ||
+      items.some((tag) => typeof tag !== "string" || tag.trim().length > 24)) {
+    throw new HttpError(400, "最多设置 8 个标签，每个标签不超过 24 字符");
+  }
+  const tags = [...new Set(items.map((tag) => tag.trim()).filter(Boolean))];
+  if (tags.length > 8) {
+    throw new HttpError(400, "最多设置 8 个标签，每个标签不超过 24 字符");
+  }
+  return tags;
+}
+
+function parseAllowlistColumn(raw) {
+  if (raw === null || raw === undefined) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeRefererPattern(raw) {
+  if (typeof raw !== "string") {
+    throw new HttpError(400, "允许外嵌的域名格式无效，请使用 example.com 或 *.example.com");
+  }
+  let value = raw.trim().toLowerCase();
+  if (/^https?:\/\//.test(value)) {
+    value = value.replace(/^https?:\/\//, "").split(/[/?#]/)[0];
+  }
+  value = value.replace(/:\d+$/, "").replace(/\.+$/, "");
+  if (!value || value.length > 253 ||
+      !/^(\*\.)?([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(value)) {
+    throw new HttpError(400, "允许外嵌的域名格式无效，请使用 example.com 或 *.example.com");
+  }
+  return value;
+}
+
+function normalizeRefererAllowlist(input) {
+  if (input === null || input === undefined) return null;
+  const rawItems = typeof input === "string" ? input.split(/[\s,，;]+/) : input;
+  if (!Array.isArray(rawItems)) {
+    throw new HttpError(400, "Referer 白名单格式无效");
+  }
+  const list = [...new Set(rawItems.map((item) => typeof item === "string" ? item.trim() : "").filter(Boolean).map(normalizeRefererPattern))];
+  if (list.length > 50) throw new HttpError(400, "单个目录最多设置 50 个允许域名");
+  return list;
+}
+
+function patternMatchesHost(pattern, hostname) {
+  if (pattern.startsWith("*.")) {
+    const suffix = pattern.slice(1);
+    return hostname.endsWith(suffix) && hostname.length > suffix.length;
+  }
+  return hostname === pattern;
+}
+
+function allowlistMatchesHost(list, hostname) {
+  return list.some((pattern) => patternMatchesHost(pattern, hostname));
+}
+
+function patternCovers(parentPattern, childPattern) {
+  if (parentPattern === childPattern) return true;
+  if (childPattern.startsWith("*.")) {
+    if (!parentPattern.startsWith("*.")) return false;
+    return childPattern.slice(1).endsWith(parentPattern.slice(1));
+  }
+  return patternMatchesHost(parentPattern, childPattern);
+}
+
+function isAllowlistSubset(childList, parentList) {
+  if (parentList === null) return true;
+  return childList.every((child) => parentList.some((parent) => patternCovers(parent, child)));
+}
+
+function intersectAllowlists(listA, listB) {
+  if (listA === null) return listB;
+  if (listB === null) return listA;
+  return [...new Set([
+    ...listA.filter((a) => listB.some((b) => patternCovers(b, a))),
+    ...listB.filter((b) => listA.some((a) => patternCovers(a, b)))
+  ])];
+}
+
+function assertEmbedProtected(request, url) {
+  const secSite = request.headers.get("Sec-Fetch-Site");
+  const secDest = request.headers.get("Sec-Fetch-Dest");
+  const secMode = request.headers.get("Sec-Fetch-Mode");
+  if (secSite) {
+    if (secSite === "same-origin") return;
+    if (secSite === "none" && (secDest === "document" || secMode === "navigate")) return;
+    if ((secSite === "cross-site" || secSite === "same-site") && secMode === "navigate" && secDest === "document") return;
+    throw new HttpError(403, "不允许外部网站或 Markdown 嵌入该链接，请直接打开网页访问");
+  }
+  const referer = request.headers.get("Referer");
+  const accept = (request.headers.get("Accept") ?? "").toLowerCase();
+  const isHtmlNav = accept.includes("text/html");
+  if (referer) {
+    let refOrigin = null;
+    try {
+      refOrigin = new URL(referer).origin;
+    } catch {}
+    if (refOrigin === url.origin || isHtmlNav) return;
+    throw new HttpError(403, "不允许外部网站或 Markdown 嵌入该链接，请直接打开网页访问");
+  }
+  if (!isHtmlNav) {
+    throw new HttpError(403, "不允许外部网站或 Markdown 嵌入该链接，请直接打开网页访问");
+  }
+}
+
 async function sharePage(env, url, page) {
   const asset = await env.ASSETS.fetch(new URL(page, url));
   const headers = new Headers(asset.headers);
   headers.set("Cache-Control", "no-store");
-  headers.set("Referrer-Policy", "no-referrer");
+  headers.set("Referrer-Policy", "same-origin");
+  headers.set("X-Frame-Options", "SAMEORIGIN");
+  headers.set("Content-Security-Policy", "frame-ancestors 'self'");
   return new Response(asset.body, { status: asset.status, headers });
 }
 
@@ -158,7 +303,7 @@ function validateConfig(value) {
       !Number.isInteger(maxUploadMiB) || maxUploadMiB < 1 || maxUploadMiB > 20) {
     throw new HttpError(400, "请填写站点名称，上传限制须为 1–20 MiB");
   }
-  return { title, description, maxUploadMiB, externalUploadEnabled: value.externalUploadEnabled === true };
+  return { title, description, maxUploadMiB };
 }
 
 async function getConfig(env, fresh = false) {
@@ -194,12 +339,66 @@ async function bodyJson(request) {
   }
 }
 
+const systemJunkExact = new Set([
+  ".ds_store", "thumbs.db", "ehthumbs.db", "ehthumbs_vista.db", "desktop.ini",
+  ".localized", ".spotlight-v100", ".trashes", ".fseventsd", ".temporaryitems", ".apdisk"
+]);
+const systemJunkPrefix = /^(?:\._|~\$|\.~lock\.)/i;
+
+function isSystemJunkName(name) {
+  const trimmed = String(name ?? "").trim();
+  return systemJunkExact.has(trimmed.toLowerCase()) || systemJunkPrefix.test(trimmed);
+}
+
 function validName(value) {
   if (typeof value !== "string" || !value.trim() || value.trim().length > 180 ||
       /[\u0000-\u001f\u007f/\\]/.test(value) || [".", ".."].includes(value.trim())) {
     throw new HttpError(400, "名称须为 1–180 字符，且不能包含路径分隔符");
   }
   return value.trim();
+}
+
+function assertAllowedEntryName(value) {
+  const name = validName(value);
+  if (isSystemJunkName(name)) {
+    throw new HttpError(403, "已拦截系统垃圾文件，禁止创建或上传");
+  }
+  return name;
+}
+
+function apiTokensTable(table = "api_tokens") {
+  return `CREATE TABLE IF NOT EXISTS ${table} (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    token_prefix TEXT NOT NULL,
+    scope TEXT NOT NULL CHECK (scope IN ('none', 'image', 'all')) DEFAULT 'image',
+    webdav_access TEXT NOT NULL CHECK (webdav_access IN ('none', 'read', 'readwrite')) DEFAULT 'none',
+    default_folder_id TEXT REFERENCES entries(id),
+    status TEXT NOT NULL CHECK (status IN ('active', 'revoked')) DEFAULT 'active',
+    upload_count INTEGER NOT NULL DEFAULT 0,
+    total_bytes INTEGER NOT NULL DEFAULT 0,
+    daily_date TEXT,
+    daily_upload_count INTEGER NOT NULL DEFAULT 0,
+    daily_bytes INTEGER NOT NULL DEFAULT 0,
+    daily_max_count INTEGER,
+    daily_max_bytes INTEGER,
+    last_used_at TEXT,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    revoked_at TEXT
+  )`;
+}
+
+async function migrateApiTokens(db) {
+  const cols = "id, name, token_hash, token_prefix, scope, default_folder_id, status, upload_count, total_bytes, daily_date, daily_upload_count, daily_bytes, daily_max_count, daily_max_bytes, last_used_at, created_at, revoked_at";
+  await db.batch([
+    db.prepare("PRAGMA defer_foreign_keys = ON"),
+    db.prepare(apiTokensTable("api_tokens_v2")),
+    db.prepare(`INSERT INTO api_tokens_v2 (${cols}, webdav_access) SELECT ${cols}, 'none' FROM api_tokens`),
+    db.prepare("DROP TABLE api_tokens"),
+    db.prepare("ALTER TABLE api_tokens_v2 RENAME TO api_tokens"),
+    db.prepare("CREATE INDEX IF NOT EXISTS api_tokens_status ON api_tokens(status, created_at DESC)")
+  ]);
 }
 
 async function database(env) {
@@ -212,10 +411,17 @@ async function database(env) {
     code TEXT NOT NULL UNIQUE DEFAULT (lower(hex(randomblob(9)))),
     PRIMARY KEY (folder_code, file_id)
   )`;
-  const [{ results: fields }] = await db.batch([
+  const [{ results: fields }, , , , tokenTableMeta] = await db.batch([
     db.prepare("PRAGMA table_info(entries)"),
-    db.prepare(folderLinksTable)
+    db.prepare(folderLinksTable),
+    db.prepare(apiTokensTable()),
+    db.prepare("CREATE INDEX IF NOT EXISTS api_tokens_status ON api_tokens(status, created_at DESC)"),
+    db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'api_tokens'")
   ]);
+  const tokenSql = tokenTableMeta?.results?.[0]?.sql ?? "";
+  if (tokenSql && (!tokenSql.includes("webdav_access") || !tokenSql.includes("'none'"))) {
+    await migrateApiTokens(db);
+  }
   if (!fields.length) {
     await db.batch([
       db.prepare(entriesTable("entries")),
@@ -227,7 +433,11 @@ async function database(env) {
       ["share_expires_at", "TEXT"],
       ["share_code", "TEXT"],
       ["image_host", "INTEGER NOT NULL DEFAULT 0"],
-      ["image_code", "TEXT"]
+      ["image_code", "TEXT"],
+      ["referer_allowlist", "TEXT"],
+      ["image_blocked", "INTEGER NOT NULL DEFAULT 0"],
+      ["image_views", "INTEGER NOT NULL DEFAULT 0"],
+      ["image_last_viewed_at", "TEXT"]
     ]) {
       if (fields.some(({ name }) => name === column)) continue;
       try {
@@ -262,6 +472,10 @@ function entriesTable(table) {
         share_expires_at TEXT,
         image_host INTEGER NOT NULL DEFAULT 0,
         image_code TEXT,
+        referer_allowlist TEXT,
+        image_blocked INTEGER NOT NULL DEFAULT 0,
+        image_views INTEGER NOT NULL DEFAULT 0,
+        image_last_viewed_at TEXT,
         created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
         deleted_at TEXT
       )`;
@@ -270,6 +484,7 @@ function entriesTable(table) {
 function entryIndexes(db) {
   return [
     db.prepare("CREATE INDEX IF NOT EXISTS entries_parent_active ON entries(parent_id, kind, created_at DESC, id) WHERE deleted_at IS NULL"),
+    db.prepare("CREATE INDEX IF NOT EXISTS entries_parent_name_active ON entries(parent_id, name, created_at DESC, id) WHERE deleted_at IS NULL"),
     db.prepare("CREATE INDEX IF NOT EXISTS entries_folders_active ON entries(name COLLATE NOCASE, id) WHERE kind = 'folder' AND deleted_at IS NULL"),
     db.prepare("CREATE UNIQUE INDEX IF NOT EXISTS entries_share_code ON entries(share_code) WHERE share_code IS NOT NULL"),
     db.prepare("CREATE UNIQUE INDEX IF NOT EXISTS entries_image_code ON entries(image_code) WHERE image_code IS NOT NULL")
@@ -307,7 +522,9 @@ const entrySort = new Map([
   ["size-asc", "size ASC, name COLLATE NOCASE ASC"],
   ["size-desc", "size DESC, name COLLATE NOCASE ASC"],
   ["created-asc", "created_at ASC"],
-  ["created-desc", "created_at DESC"]
+  ["created-desc", "created_at DESC"],
+  ["views-desc", "(image_code IS NULL) ASC, image_views DESC, created_at DESC, name COLLATE NOCASE ASC"],
+  ["views-asc", "(image_code IS NULL) ASC, image_views ASC, created_at DESC, name COLLATE NOCASE ASC"]
 ]);
 
 function entryTypeFilter(type, firstParameter) {
@@ -389,6 +606,33 @@ async function ensureImageCodes(db, entries, knownInImageHost = null) {
   return entries.map((entry) => assigned.has(entry.id) ? { ...entry, image_code: assigned.get(entry.id) } : entry);
 }
 
+async function getFolderChain(db, folderId) {
+  if (!folderId) return { exists: true, inImageHost: false, effectiveAllowlist: null, parentEffectiveAllowlist: null, folders: [] };
+  const { results } = await db.prepare(`WITH RECURSIVE chain(id, parent_id, name, image_host, referer_allowlist, depth) AS (
+      SELECT id, parent_id, name, image_host, referer_allowlist, 0 FROM entries
+      WHERE id = ?1 AND kind = 'folder' AND deleted_at IS NULL
+      UNION ALL
+      SELECT e.id, e.parent_id, e.name, e.image_host, e.referer_allowlist, c.depth + 1
+      FROM entries e JOIN chain c ON e.id = c.parent_id
+      WHERE e.kind = 'folder' AND e.deleted_at IS NULL
+    )
+    SELECT id, parent_id, name, image_host, referer_allowlist FROM chain ORDER BY depth DESC`).bind(folderId).all();
+  if (!results.length) return { exists: false, inImageHost: false, effectiveAllowlist: null, parentEffectiveAllowlist: null, folders: [] };
+  let effectiveAllowlist = null;
+  let parentEffectiveAllowlist = null;
+  for (let i = 0; i < results.length; i += 1) {
+    if (i === results.length - 1) parentEffectiveAllowlist = effectiveAllowlist;
+    effectiveAllowlist = intersectAllowlists(effectiveAllowlist, parseAllowlistColumn(results[i].referer_allowlist));
+  }
+  return {
+    exists: true,
+    inImageHost: results.some((row) => Boolean(row.image_host)),
+    effectiveAllowlist,
+    parentEffectiveAllowlist,
+    folders: results
+  };
+}
+
 async function list(db, url) {
   const q = (url.searchParams.get("q") ?? "").trim().slice(0, 120);
   const tag = (url.searchParams.get("tag") ?? "").trim().slice(0, 24);
@@ -429,35 +673,97 @@ async function list(db, url) {
   const withFolderCodes = await addFolderEntryCodes(db, results.slice(0, 50));
   const entries = await ensureImageCodes(db, withFolderCodes, !q && !tag && !parent ? false : null);
   return json({
-    entries: entries.map((entry) => ({ ...entry, image_host: Boolean(entry.image_host), tags: JSON.parse(entry.tags) })),
+    entries: entries.map((entry) => ({
+      ...entry,
+      image_host: Boolean(entry.image_host),
+      image_blocked: Boolean(entry.image_blocked),
+      image_views: Number(entry.image_views || 0),
+      referer_allowlist: parseAllowlistColumn(entry.referer_allowlist),
+      tags: JSON.parse(entry.tags)
+    })),
     hasMore: results.length > 50,
     ...(focus ? { offset } : {})
   });
 }
 
-async function createEntry(db, { parent, kind, name, mime = null, size = null, fileId = null, messageId = null, chatId = null, inboxCode = null, imageHost = false, imageCode = null, origin = null }) {
+async function hasSiblingWithName(db, parent, name, excludeId = null) {
+  const row = await db.prepare(
+    `SELECT id FROM entries WHERE parent_id IS ?1 AND name = ?2 AND deleted_at IS NULL
+     ${excludeId ? "AND id != ?3" : ""} LIMIT 1`
+  ).bind(...(excludeId ? [parent, name, excludeId] : [parent, name])).first();
+  return Boolean(row);
+}
+
+function splitNameExtension(name) {
+  const dot = name.lastIndexOf(".");
+  const hasExt = dot > 0 && dot < name.length - 1;
+  return {
+    stem: hasExt ? name.slice(0, dot) : name,
+    ext: hasExt ? name.slice(dot) : ""
+  };
+}
+
+function buildNumberedName(name, index) {
+  const { stem, ext } = splitNameExtension(name);
+  const suffix = ` (${index})`;
+  const budget = Math.max(1, 180 - suffix.length - ext.length);
+  return `${stem.slice(0, budget)}${suffix}${ext}`.slice(0, 180);
+}
+
+async function resolveUniqueUploadName(db, parent, desiredName) {
+  if (!await hasSiblingWithName(db, parent, desiredName)) return desiredName;
+  const { stem } = splitNameExtension(desiredName);
+  const prefix = stem.slice(0, 160).replace(/[\\%_]/g, "\\$&");
+  const { results } = await db.prepare(
+    `SELECT name FROM entries WHERE parent_id IS ?1 AND deleted_at IS NULL
+     AND (name = ?2 OR name LIKE ?3 ESCAPE '\\')`
+  ).bind(parent, desiredName, `${prefix}%`).all();
+  const taken = new Set(results.map((r) => r.name));
+  if (!taken.has(desiredName)) return desiredName;
+  for (let i = 1; i < 10000; i += 1) {
+    const candidate = buildNumberedName(desiredName, i);
+    if (!taken.has(candidate)) return candidate;
+  }
+  return buildNumberedName(desiredName, crypto.randomUUID().slice(0, 6));
+}
+
+async function createEntry(db, { parent, kind, name, mime = null, size = null, fileId = null, messageId = null, chatId = null, inboxCode = null, imageHost = false, imageCode = null, tags = [], refererAllowlist = null, origin = null }) {
+  name = assertAllowedEntryName(name);
   const id = crypto.randomUUID();
+  const allowlistJson = refererAllowlist === null ? null : JSON.stringify(refererAllowlist);
   const insert = db.prepare(`INSERT INTO entries
-    (id, parent_id, kind, name, mime, size, telegram_file_id, telegram_message_id, telegram_chat_id, image_host, image_code)
-    SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?11, ?12
-    WHERE ?2 IS NULL OR EXISTS (
+    (id, parent_id, kind, name, mime, size, telegram_file_id, telegram_message_id, telegram_chat_id, tags, image_host, image_code, referer_allowlist)
+    SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?13, ?11, ?12, ?14
+    WHERE (?2 IS NULL OR EXISTS (
       SELECT 1 FROM entries WHERE id = ?2 AND kind = 'folder' AND deleted_at IS NULL
       AND (?10 IS NULL OR ${hasSharedAncestor("?2", "?10")})
+    ))
+    AND NOT EXISTS (
+      SELECT 1 FROM entries WHERE parent_id IS ?2 AND name = ?4 AND deleted_at IS NULL
     )`)
-    .bind(id, parent, kind, name, mime, size, fileId, messageId, chatId, inboxCode, Number(Boolean(imageHost)), imageCode);
+    .bind(id, parent, kind, name, mime, size, fileId, messageId, chatId, inboxCode, Number(Boolean(imageHost)), imageCode, JSON.stringify(tags), allowlistJson);
   if (inboxCode && kind === "folder") {
     const [, { results }] = await db.batch([
       insert,
       db.prepare(`INSERT INTO folder_file_links (folder_code, file_id)
         SELECT ?1, id FROM entries WHERE id = ?2 RETURNING code`).bind(inboxCode, id)
     ]);
-    if (!results.length) throw new HttpError(404, "收件链接已失效");
+    if (!results.length) {
+      if (await hasSiblingWithName(db, parent, name)) throw new HttpError(409, "同目录下已存在同名项目");
+      throw new HttpError(404, "收件链接已失效");
+    }
     return json({ id, folder_code: results[0].code }, 201);
   }
   const result = await insert.run();
-  if (!result.meta.changes) throw new HttpError(404, inboxCode ? "收件链接已失效" : "目录已不存在");
+  if (!result.meta.changes) {
+    if (await hasSiblingWithName(db, parent, name)) throw new HttpError(409, "同目录下已存在同名项目");
+    throw new HttpError(404, inboxCode ? "收件链接已失效" : "目录已不存在");
+  }
   return json({
     id,
+    parent_id: parent ?? null,
+    name,
+    tags,
     ...(imageCode && origin ? imageLinkPayload(origin, imageCode, name, mime) : imageCode ? { image_code: imageCode } : {})
   }, 201);
 }
@@ -489,37 +795,64 @@ async function telegram(env, method, body) {
   return data.result;
 }
 
-async function saveTelegramFile(db, env, { chunks, size, contentType, name, parent, inboxCode = null, inImageHost = false, requireImage = false, origin = null }) {
+async function saveTelegramFile(db, env, { chunks, size, contentType, name, parent, inboxCode = null, inImageHost = false, requireImage = false, tags = [], tokenRow = null, createdFolders = 0, origin = null }) {
   if (!size) throw new HttpError(400, "请选择非空文件");
+  precheckTokenDailyQuota(tokenRow, size);
   const detectedMime = detectImageMime(chunks);
   if (requireImage && !detectedMime) {
     throw new HttpError(400, "图床仅支持上传 JPG、PNG、GIF、WebP 或 AVIF 图片");
   }
   const mime = detectedMime ?? (imageTypes.has(contentType) ? contentType : "application/octet-stream");
   if (!name) {
-    name = `image-${new Date().toISOString().replace(/[:.]/g, "-")}.${imageExtension("", mime)}`;
+    name = `image-${new Date().toISOString().replace(/[:.]/g, "-")}-${crypto.randomUUID().slice(0, 6)}.${imageExtension("", mime)}`;
   }
-  name = validName(name);
+  const baseName = assertAllowedEntryName(name);
+  let savedName = await resolveUniqueUploadName(db, parent, baseName);
   const form = new FormData();
   form.set("chat_id", env.TELEGRAM_STORAGE_CHAT_ID);
   form.set("disable_content_type_detection", "true");
-  form.set("document", new Blob(chunks, { type: mime }), name);
+  form.set("document", new Blob(chunks, { type: mime }), savedName);
   const message = await telegram(env, "sendDocument", form);
   if (!message.document?.file_id) throw new HttpError(502, "文件保存失败，请稍后重试");
   const messageId = String(message.message_id);
   const chatId = String(message.chat?.id ?? env.TELEGRAM_STORAGE_CHAT_ID);
   const imageCode = (inImageHost || requireImage) && imageTypes.has(mime) ? newShareCode() : null;
-  try {
-    return await createEntry(db, {
-      parent, kind: "file", name, mime, size, fileId: message.document.file_id,
-      messageId, chatId, inboxCode, imageCode, origin
-    });
-  } catch (error) {
-    if (error instanceof HttpError && error.status === 404) {
-      await telegram(env, "deleteMessage", new URLSearchParams({ chat_id: chatId, message_id: messageId })).catch(() => {});
+  let created;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    try {
+      created = await createEntry(db, {
+        parent, kind: "file", name: savedName, mime, size, fileId: message.document.file_id,
+        messageId, chatId, inboxCode, imageCode, tags, origin
+      });
+      break;
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 409 && attempt < 3) {
+        savedName = await resolveUniqueUploadName(db, parent, baseName);
+        continue;
+      }
+      if (error instanceof HttpError && (error.status === 404 || error.status === 409)) {
+        await telegram(env, "deleteMessage", new URLSearchParams({ chat_id: chatId, message_id: messageId })).catch(() => {});
+      }
+      throw error;
     }
-    throw error;
   }
+  if (tokenRow) {
+    const recorded = await recordTokenUpload(db, tokenRow, size);
+    if (!recorded) {
+      const payload = await created.json();
+      await db.prepare("UPDATE entries SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1").bind(payload.id).run().catch(() => {});
+      await telegram(env, "deleteMessage", new URLSearchParams({ chat_id: chatId, message_id: messageId })).catch(() => {});
+      throw new HttpError(429, "该上传凭证今日上传额度已满或已被作废");
+    }
+    if (createdFolders) {
+      const payload = await created.json();
+      return json({ ...payload, created_folders: createdFolders }, 201);
+    }
+  } else if (createdFolders) {
+    const payload = await created.json();
+    return json({ ...payload, created_folders: createdFolders }, 201);
+  }
+  return created;
 }
 
 async function inspectTargetFolder(db, parent) {
@@ -530,16 +863,24 @@ async function inspectTargetFolder(db, parent) {
   return row ? { exists: true, inImageHost: Boolean(row.in_image_host) } : { exists: false, inImageHost: false };
 }
 
-async function upload(request, db, env, { name, parent, inboxCode, maxUploadMiB, requireImage = false, allowAutoName = false, origin = null }) {
-  if (!allowAutoName || name) name = validName(name);
+async function upload(request, db, env, { name, parent, inboxCode, maxUploadMiB, requireImage = false, allowAutoName = false, tags = [], tokenRow = null, subpath = "", allowCreateSubfolders = false, createdFolders = 0, origin = null }) {
+  if (!allowAutoName || name) name = assertAllowedEntryName(name);
   maxUploadMiB ??= (await getConfig(env)).maxUploadMiB;
   const limit = maxUploadMiB * MiB;
   const tooLarge = () => new HttpError(413, `文件不能超过 ${maxUploadMiB} MiB`);
-  if (Number(request.headers.get("Content-Length")) > limit) throw tooLarge();
+  const contentLength = Number(request.headers.get("Content-Length"));
+  if (contentLength > limit) throw tooLarge();
+  precheckTokenDailyQuota(tokenRow, Number.isFinite(contentLength) && contentLength > 0 ? contentLength : 0);
   if (!/^-?\d+$/.test(env.TELEGRAM_STORAGE_CHAT_ID ?? "")) {
     throw new HttpError(503, "文件服务暂不可用，请联系管理员");
   }
-  const target = await inspectTargetFolder(db, parent);
+  let targetParent = parent;
+  if (subpath) {
+    const resolved = await resolveSubpath(db, parent, subpath, { allowCreate: allowCreateSubfolders });
+    targetParent = resolved.folderId;
+    createdFolders += resolved.createdFolders;
+  }
+  const target = await inspectTargetFolder(db, targetParent);
   if (!target.exists) throw new HttpError(404, "目录已不存在");
   if (requireImage && !target.inImageHost) throw new HttpError(403, "目标目录未开启图床权限");
   const reader = request.body?.getReader();
@@ -561,10 +902,13 @@ async function upload(request, db, env, { name, parent, inboxCode, maxUploadMiB,
     size,
     contentType: request.headers.get("Content-Type"),
     name,
-    parent,
+    parent: targetParent,
     inboxCode: inboxCode ?? null,
     inImageHost: target.inImageHost,
     requireImage: requireImage || Boolean(inboxCode && target.inImageHost),
+    tags,
+    tokenRow,
+    createdFolders,
     origin
   });
 }
@@ -597,7 +941,7 @@ async function resolveTelegramFilePath(env, fileId, forceRefresh = false) {
   return file.file_path;
 }
 
-async function streamTelegramItem(request, env, item, { inlineType = null, publicCache = false } = {}) {
+async function streamTelegramItem(request, env, item, { inlineType = null, publicCache = false, ctx = null, cacheOrigin = null } = {}) {
   if (item.size > downloadLimit) throw new HttpError(413, "文件超过下载大小限制");
   const encodedName = encodeURIComponent(item.name.toWellFormed()).replace(/['()*]/g, (character) =>
     "%" + character.charCodeAt(0).toString(16).toUpperCase());
@@ -606,20 +950,43 @@ async function streamTelegramItem(request, env, item, { inlineType = null, publi
     "Content-Type": inlineType || "application/octet-stream",
     "X-File-Mime": imageTypes.has(item.mime) ? item.mime : "application/octet-stream",
     "Content-Disposition": `${inlineType ? "inline" : "attachment"}; filename*=UTF-8''${encodedName}`,
-    "Cache-Control": publicCache ? "public, max-age=300, stale-while-revalidate=60" : "private, no-cache",
+    "Cache-Control": "private, no-cache",
     "ETag": etag,
     ...(publicCache ? {
       "Cross-Origin-Resource-Policy": "cross-origin",
       "Access-Control-Allow-Origin": "*"
-    } : { "Vary": "Authorization" }),
+    } : {
+      "Cross-Origin-Resource-Policy": "same-origin",
+      "X-Frame-Options": "SAMEORIGIN",
+      "Vary": "Authorization"
+    }),
     "X-Content-Type-Options": "nosniff",
-    "Content-Security-Policy": "default-src 'none'; sandbox"
+    "Content-Security-Policy": publicCache ? "default-src 'none'; sandbox" : "default-src 'none'; sandbox; frame-ancestors 'self'"
   };
   const range = request.headers.get("Range");
   const upstreamHeaders = range && /^bytes=\d*-\d*$/.test(range) ? { Range: range } : undefined;
   const ifNoneMatch = request.headers.get("If-None-Match");
   if (!upstreamHeaders && ifNoneMatch && ifNoneMatch.split(",").map((part) => part.trim()).includes(etag)) {
     return new Response(null, { status: 304, headers: baseHeaders });
+  }
+  const edgeCache = publicCache && !upstreamHeaders && cacheOrigin && typeof caches !== "undefined" ? caches.default : null;
+  const cacheKey = edgeCache
+    ? new Request(new URL(`/_internal_tg_cache/${encodeURIComponent(item.telegram_file_id)}`, cacheOrigin).href)
+    : null;
+  if (edgeCache && cacheKey) {
+    const cached = await edgeCache.match(cacheKey).catch(() => null);
+    if (cached) {
+      const headers = new Headers(baseHeaders);
+      headers.set("Accept-Ranges", "bytes");
+      const contentLength = cached.headers.get("Content-Length");
+      if (contentLength) headers.set("Content-Length", contentLength);
+      else if (Number.isSafeInteger(item.size) && item.size >= 0) headers.set("Content-Length", String(item.size));
+      if (request.method === "HEAD") {
+        await cached.body?.cancel().catch(() => {});
+        return new Response(null, { status: 200, headers });
+      }
+      return new Response(cached.body, { status: 200, headers });
+    }
   }
   const token = telegramToken(env);
   const hadCachedPath = filePathCache.has(item.telegram_file_id);
@@ -647,6 +1014,22 @@ async function streamTelegramItem(request, env, item, { inlineType = null, publi
       headers.set("Content-Length", String(item.size));
     }
   }
+  if (request.method === "HEAD") {
+    await upstream.body.cancel().catch(() => {});
+    return new Response(null, { status: upstream.status, headers });
+  }
+  if (edgeCache && cacheKey && upstream.status === 200 && request.method === "GET") {
+    const [clientBody, cacheBody] = upstream.body.tee();
+    const cacheHeaders = new Headers({
+      "Content-Type": inlineType || "application/octet-stream",
+      "Cache-Control": "public, max-age=604800"
+    });
+    const contentLength = headers.get("Content-Length");
+    if (contentLength) cacheHeaders.set("Content-Length", contentLength);
+    const cachePut = edgeCache.put(cacheKey, new Response(cacheBody, { status: 200, headers: cacheHeaders })).catch(() => {});
+    if (ctx?.waitUntil) ctx.waitUntil(cachePut);
+    return new Response(clientBody, { status: 200, headers });
+  }
   if (upstream.status === 206) {
     const contentRange = upstream.headers.get("Content-Range");
     if (contentRange) headers.set("Content-Range", contentRange);
@@ -667,33 +1050,66 @@ async function content(request, db, env, column, id, preview, inboxCode = null, 
   return streamTelegramItem(request, env, item, { inlineType });
 }
 
-async function directImage(request, db, env, code) {
-  let item;
-  if (code.length === 18) {
-    const linked = await activeFolderEntry(db, code);
-    if (linked.kind !== "file") throw new HttpError(404, "图片不存在或外链已失效");
-    item = await db.prepare(
-      "SELECT id, name, mime, size, telegram_file_id FROM entries WHERE id = ? AND kind = 'file' AND deleted_at IS NULL"
-    ).bind(linked.id).first();
-  } else {
-    item = await db.prepare(`SELECT id, name, mime, size, telegram_file_id FROM entries AS item
-      WHERE (image_code = ?1 OR share_code = ?1)
-        AND kind = 'file' AND deleted_at IS NULL
-        AND (
-          (share_code = ?1 AND ${activeShare})
-          OR (item.parent_id IS NOT NULL AND (${hasImageHostAncestor("item.parent_id")} OR ${hasSharedAncestor("item.parent_id")}))
-        )
-      LIMIT 1`).bind(code).first();
-  }
-  if (!item) throw new HttpError(404, "图片不存在或外链已失效");
+async function directImage(request, db, env, ctx, code, url) {
+  const item = await db.prepare(
+    "SELECT id, parent_id, name, mime, size, telegram_file_id, image_blocked FROM entries WHERE image_code = ?1 AND kind = 'file' AND deleted_at IS NULL LIMIT 1"
+  ).bind(code).first();
+  if (!item || !item.parent_id) throw new HttpError(404, "图片不存在或外链已失效");
   const type = imageTypes.has(item.mime) ? item.mime : previewType(item);
   if (!imageTypes.has(type)) throw new HttpError(404, "图片不存在或外链已失效");
-  return streamTelegramItem(request, env, item, { inlineType: type, publicCache: true });
+  const chain = await getFolderChain(db, item.parent_id);
+  if (!chain.exists || !chain.inImageHost) throw new HttpError(404, "图片不存在或外链已失效");
+  if (item.image_blocked) throw new HttpError(403, "该图片外链已被管理员阻断");
+  if (chain.effectiveAllowlist !== null) {
+    const secSite = request.headers.get("Sec-Fetch-Site");
+    const referer = request.headers.get("Referer");
+    let refererUrl = null;
+    try {
+      if (referer) refererUrl = new URL(referer);
+    } catch {}
+    const sameOrigin = secSite === "same-origin" || (refererUrl && refererUrl.origin === url.origin);
+    if (!sameOrigin) {
+      if (!refererUrl) throw new HttpError(403, "该目录已启用 Referer 白名单，禁止空来源访问");
+      const hostname = refererUrl.hostname.toLowerCase();
+      if (!allowlistMatchesHost(chain.effectiveAllowlist, hostname)) {
+        throw new HttpError(403, "当前来源域名未被允许访问该图床外链");
+      }
+    }
+  }
+  if (request.method === "GET") {
+    const recordView = db.prepare(
+      "UPDATE entries SET image_views = image_views + 1, image_last_viewed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1"
+    ).bind(item.id).run().catch(() => {});
+    if (ctx?.waitUntil) ctx.waitUntil(recordView);
+    else await recordView;
+  }
+  return streamTelegramItem(request, env, item, { inlineType: type, publicCache: true, ctx, cacheOrigin: url.origin });
 }
 
 async function moveEntry(db, id, parent) {
-  if (parent !== null && (typeof parent !== "string" || !/^[a-f0-9-]{36}$/.test(parent))) {
+  if (parent !== null && (typeof parent !== "string" || !uuidPattern.test(parent))) {
     throw new HttpError(400, "目标目录无效");
+  }
+  const target = await db.prepare("SELECT id, kind, name FROM entries WHERE id = ?1 AND deleted_at IS NULL").bind(id).first();
+  if (!target) throw new HttpError(404, "项目不存在");
+  if (target.kind === "folder" && parent) {
+    const parentChain = await getFolderChain(db, parent);
+    if (!parentChain.exists) throw new HttpError(409, "无法移动：目标目录已不存在");
+    if (parentChain.effectiveAllowlist !== null) {
+      const { results: subtree } = await db.prepare(`WITH RECURSIVE sub(id, kind, referer_allowlist) AS (
+          SELECT id, kind, referer_allowlist FROM entries WHERE id = ?1 AND deleted_at IS NULL
+          UNION ALL
+          SELECT e.id, e.kind, e.referer_allowlist FROM entries e JOIN sub ON e.parent_id = sub.id
+          WHERE e.kind = 'folder' AND e.deleted_at IS NULL
+        )
+        SELECT referer_allowlist FROM sub WHERE kind = 'folder' AND referer_allowlist IS NOT NULL`).bind(id).all();
+      for (const row of subtree) {
+        const list = parseAllowlistColumn(row.referer_allowlist);
+        if (list !== null && !isAllowlistSubset(list, parentChain.effectiveAllowlist)) {
+          throw new HttpError(409, "无法移动：该目录或子目录的 Referer 白名单超出了目标上级目录的允许范围");
+        }
+      }
+    }
   }
   const moved = await db.prepare(`WITH RECURSIVE ancestors(id, parent_id) AS (
     SELECT id, parent_id FROM entries WHERE id = ?1 AND kind = 'folder' AND deleted_at IS NULL
@@ -708,12 +1124,20 @@ async function moveEntry(db, id, parent) {
       AND NOT EXISTS (SELECT 1 FROM ancestors WHERE id = ?2)
     )
   )
+  AND NOT EXISTS (
+    SELECT 1 FROM entries dup WHERE dup.parent_id IS ?1 AND dup.name = entries.name AND dup.deleted_at IS NULL AND dup.id != entries.id
+  )
   RETURNING id`).bind(parent, id).first();
-  if (!moved) throw new HttpError(409, "无法移动：项目或目标目录已不存在，或者目标目录位于该项目内");
+  if (!moved) {
+    if (await hasSiblingWithName(db, parent, target.name, id)) {
+      throw new HttpError(409, "目标目录已存在同名项目");
+    }
+    throw new HttpError(409, "无法移动：项目或目标目录已不存在，或者目标目录位于该项目内");
+  }
   return json({ ok: true });
 }
 
-async function updateEntry(db, id, body) {
+async function updateEntry(db, id, body, url) {
   if (body?.parent !== undefined) return moveEntry(db, id, body.parent);
   if (body?.share !== undefined) {
     if (typeof body.share !== "boolean") throw new HttpError(400, "无效的分享设置");
@@ -748,21 +1172,130 @@ async function updateEntry(db, id, body) {
     if (!folder) throw new HttpError(404, "目录不存在");
     return json({ image_host: Boolean(folder.image_host) });
   }
+  if (body?.referer_allowlist !== undefined) {
+    const folder = await db.prepare(
+      "SELECT id, parent_id FROM entries WHERE id = ?1 AND kind = 'folder' AND deleted_at IS NULL"
+    ).bind(id).first();
+    if (!folder) throw new HttpError(404, "目录不存在");
+    const allowlist = normalizeRefererAllowlist(body.referer_allowlist);
+    if (allowlist !== null && folder.parent_id) {
+      const parentChain = await getFolderChain(db, folder.parent_id);
+      if (!isAllowlistSubset(allowlist, parentChain.effectiveAllowlist)) {
+        throw new HttpError(400, "子目录的白名单只能收缩，不能超出上级目录白名单范围");
+      }
+    }
+    await db.prepare(
+      "UPDATE entries SET referer_allowlist = ?1 WHERE id = ?2 AND kind = 'folder' AND deleted_at IS NULL"
+    ).bind(allowlist === null ? null : JSON.stringify(allowlist), id).run();
+    return json({ referer_allowlist: allowlist });
+  }
+  if (body?.image_blocked !== undefined) {
+    if (typeof body.image_blocked !== "boolean") throw new HttpError(400, "无效的阻断状态");
+    const file = await db.prepare(
+      "UPDATE entries SET image_blocked = ?1 WHERE id = ?2 AND kind = 'file' AND deleted_at IS NULL RETURNING image_blocked"
+    ).bind(Number(body.image_blocked), id).first();
+    if (!file) throw new HttpError(404, "文件不存在");
+    return json({ image_blocked: Boolean(file.image_blocked) });
+  }
+  if (body?.reset_image_code === true) {
+    const file = await db.prepare(
+      "SELECT id, parent_id, name, mime FROM entries WHERE id = ?1 AND kind = 'file' AND deleted_at IS NULL"
+    ).bind(id).first();
+    if (!file) throw new HttpError(404, "文件不存在");
+    const type = imageTypes.has(file.mime) ? file.mime : previewType(file);
+    if (!imageTypes.has(type)) throw new HttpError(400, "仅支持为图片文件重置图床短码");
+    const chain = await getFolderChain(db, file.parent_id);
+    if (!file.parent_id || !chain.exists || !chain.inImageHost) {
+      throw new HttpError(403, "仅图床目录内的图片支持重置图床短码");
+    }
+    const nextCode = newShareCode();
+    await db.prepare(
+      "UPDATE entries SET image_code = ?1, image_blocked = 0, image_views = 0, image_last_viewed_at = NULL WHERE id = ?2"
+    ).bind(nextCode, id).run();
+    return json({
+      ...imageLinkPayload(url.origin, nextCode, file.name, type),
+      image_blocked: false,
+      image_views: 0
+    });
+  }
   if (body?.name !== undefined) {
-    const { meta } = await db.prepare("UPDATE entries SET name = ? WHERE id = ? AND deleted_at IS NULL")
-      .bind(validName(body.name), id).run();
-    if (!meta.changes) throw new HttpError(404, "项目不存在");
+    const nextName = assertAllowedEntryName(body.name);
+    const { meta } = await db.prepare(
+      `UPDATE entries SET name = ?1 WHERE id = ?2 AND deleted_at IS NULL
+       AND NOT EXISTS (
+         SELECT 1 FROM entries dup WHERE dup.parent_id IS entries.parent_id AND dup.name = ?1
+           AND dup.deleted_at IS NULL AND dup.id != entries.id
+       )`
+    ).bind(nextName, id).run();
+    if (!meta.changes) {
+      const existing = await db.prepare("SELECT id FROM entries WHERE id = ?1 AND deleted_at IS NULL").bind(id).first();
+      if (existing) throw new HttpError(409, "同目录下已存在同名项目");
+      throw new HttpError(404, "项目不存在");
+    }
     return json({ ok: true });
   }
-  if (!Array.isArray(body?.tags) || body.tags.length > 8 ||
-      body.tags.some((tag) => typeof tag !== "string" || !tag.trim() || tag.trim().length > 24)) {
-    throw new HttpError(400, "最多设置 8 个标签，每个标签不超过 24 字符");
+  if (body?.tags !== undefined) {
+    const tags = normalizeTags(body.tags);
+    const { meta } = await db.prepare("UPDATE entries SET tags = ? WHERE id = ? AND deleted_at IS NULL")
+      .bind(JSON.stringify(tags), id).run();
+    if (!meta.changes) throw new HttpError(404, "项目不存在");
+    return json({ ok: true, tags });
   }
-  const tags = [...new Set(body.tags.map((tag) => tag.trim()))];
-  const { meta } = await db.prepare("UPDATE entries SET tags = ? WHERE id = ? AND deleted_at IS NULL")
-    .bind(JSON.stringify(tags), id).run();
-  if (!meta.changes) throw new HttpError(404, "项目不存在");
-  return json({ ok: true });
+  throw new HttpError(400, "无效的修改参数");
+}
+
+async function cleanupTelegramMessages(db, env, files, legacyMode = "skip") {
+  const cutoff = Date.now() - 48 * 60 * 60 * 1000;
+  const candidateMsgIds = [...new Set(
+    files.map((file) => file.telegram_message_id).filter((id) => typeof id === "string" && id.length > 0)
+  )];
+  const sharedKeys = new Set();
+  for (let start = 0; start < candidateMsgIds.length; start += 50) {
+    const chunk = candidateMsgIds.slice(start, start + 50);
+    const placeholders = chunk.map(() => "?").join(", ");
+    const { results: refs } = await db.prepare(
+      `SELECT DISTINCT telegram_chat_id, telegram_message_id FROM entries
+       WHERE deleted_at IS NULL AND telegram_message_id IN (${placeholders})`
+    ).bind(...chunk).all();
+    for (const ref of refs) {
+      sharedKeys.add(`${ref.telegram_chat_id ?? "*"}:${ref.telegram_message_id}`);
+      sharedKeys.add(`*:${ref.telegram_message_id}`);
+    }
+  }
+  const groups = new Map();
+  let skippedShared = 0;
+  for (const file of files) {
+    if (Date.parse(file.created_at) <= cutoff) continue;
+    const chatId = file.telegram_chat_id ?? (legacyMode === "current" ? env.TELEGRAM_STORAGE_CHAT_ID : null);
+    const messageId = Number(file.telegram_message_id);
+    if (!/^-?\d+$/.test(chatId ?? "") || !Number.isSafeInteger(messageId) || messageId < 1) continue;
+    const rawMsgId = String(file.telegram_message_id);
+    if (sharedKeys.has(`${chatId}:${rawMsgId}`) || sharedKeys.has(`*:${rawMsgId}`)) {
+      skippedShared += 1;
+      continue;
+    }
+    if (!groups.has(chatId)) groups.set(chatId, new Set());
+    groups.get(chatId).add(messageId);
+  }
+  let confirmed = 0;
+  let requestsLeft = 40;
+  for (const [chatId, group] of groups) {
+    const messages = [...group];
+    for (let start = 0; start < messages.length && requestsLeft > 0; start += 100) {
+      const batch = messages.slice(start, start + 100);
+      requestsLeft -= 1;
+      try {
+        const single = batch.length === 1;
+        const parameters = single ? { message_id: String(batch[0]) } : { message_ids: JSON.stringify(batch) };
+        const success = await telegram(env, single ? "deleteMessage" : "deleteMessages",
+          new URLSearchParams({ chat_id: chatId, ...parameters }));
+        if (success === true) confirmed += batch.length;
+      } catch {
+        // Keep the drive deletion and report original messages that could not be confirmed.
+      }
+    }
+  }
+  return { confirmed, skippedShared };
 }
 
 async function removeEntry(db, id, env, legacyMode) {
@@ -787,69 +1320,88 @@ async function removeEntry(db, id, env, legacyMode) {
     throw new HttpError(404, "项目不存在");
   }
 
-  const files = results.filter((entry) => entry.kind === "file");
-  const cutoff = Date.now() - 48 * 60 * 60 * 1000;
-  const groups = new Map();
-  for (const file of files) {
-    if (Date.parse(file.created_at) <= cutoff) continue;
-    const chatId = file.telegram_chat_id ?? (legacyMode === "current" ? env.TELEGRAM_STORAGE_CHAT_ID : null);
-    const messageId = Number(file.telegram_message_id);
-    if (!/^-?\d+$/.test(chatId ?? "") || !Number.isSafeInteger(messageId) || messageId < 1) continue;
-    if (!groups.has(chatId)) groups.set(chatId, new Set());
-    groups.get(chatId).add(messageId);
-  }
-  let confirmed = 0;
-  let requestsLeft = 40;
-  for (const [chatId, group] of groups) {
-    const messages = [...group];
-    for (let start = 0; start < messages.length && requestsLeft > 0; start += 100) {
-      const batch = messages.slice(start, start + 100);
-      requestsLeft -= 1;
-      try {
-        const single = batch.length === 1;
-        const parameters = single ? { message_id: String(batch[0]) } : { message_ids: JSON.stringify(batch) };
-        const success = await telegram(env, single ? "deleteMessage" : "deleteMessages",
-          new URLSearchParams({ chat_id: chatId, ...parameters }));
-        if (success === true) confirmed += batch.length;
-      } catch {
-        // Keep the drive deletion and report original messages that could not be confirmed.
-      }
+  const files = results.filter((entry) => entry.kind === "file" && entry.telegram_message_id);
+  const { confirmed, skippedShared } = await cleanupTelegramMessages(db, env, files, legacyMode);
+  return json({ removed: results.length, originalConfirmed: confirmed, originalUnconfirmed: Math.max(0, files.length - skippedShared - confirmed) });
+}
+
+async function ensureChildFolder(db, parentId, name) {
+  name = assertAllowedEntryName(name);
+  const newId = crypto.randomUUID();
+  await db.prepare(`INSERT INTO entries (id, parent_id, kind, name, image_host)
+    SELECT ?1, ?2, 'folder', ?3, 0
+    WHERE (?2 IS NULL OR EXISTS (SELECT 1 FROM entries WHERE id = ?2 AND kind = 'folder' AND deleted_at IS NULL))
+      AND NOT EXISTS (SELECT 1 FROM entries WHERE parent_id IS ?2 AND name = ?3 AND deleted_at IS NULL)`)
+    .bind(newId, parentId, name).run();
+  const { results } = await db.prepare(
+    "SELECT id, kind FROM entries WHERE parent_id IS ?1 AND name = ?2 AND deleted_at IS NULL LIMIT 2"
+  ).bind(parentId, name).all();
+  if (!results.length) throw new HttpError(404, "上级目录已不存在");
+  if (results.some((r) => r.kind !== "folder")) throw new HttpError(409, "同目录下已存在同名文件，无法创建目录");
+  if (results.length > 1) throw new HttpError(409, "目标路径有同名目录，无法确定上传位置");
+  return results[0].id;
+}
+
+function parsePathSegments(rawPath, maxDepth = 16) {
+  const normalized = (rawPath ?? "").trim().replace(/^\/+|\/+$/g, "");
+  if (!normalized) return [];
+  if (normalized.length > 4096) throw new HttpError(400, "目录路径过长");
+  const segments = normalized.split("/");
+  if (segments.length > maxDepth) throw new HttpError(400, `目标路径最多支持 ${maxDepth} 层目录`);
+  return segments.map(assertAllowedEntryName);
+}
+
+async function resolveSubpath(db, baseParent, rawPath, { allowCreate = false } = {}) {
+  const names = parsePathSegments(rawPath, 16);
+  let parent = baseParent;
+  let createdFolders = 0;
+  for (const name of names) {
+    const { results } = await db.prepare(
+      "SELECT id FROM entries WHERE parent_id IS ?1 AND name = ?2 AND kind = 'folder' AND deleted_at IS NULL LIMIT 2"
+    ).bind(parent, name).all();
+    if (results.length > 1) throw new HttpError(409, "目标路径有同名目录，无法确定上传位置");
+    if (results.length === 1) {
+      parent = results[0].id;
+      continue;
     }
+    if (!allowCreate) throw new HttpError(404, "目标目录不存在");
+    parent = await ensureChildFolder(db, parent, name);
+    createdFolders += 1;
   }
-  return json({ removed: results.length, originalConfirmed: confirmed, originalUnconfirmed: files.length - confirmed });
+  return { folderId: parent, createdFolders };
 }
 
 async function publicFolder(request, db, env, url, code, folder) {
   const { id, root_id: rootId = id } = folder;
   const imageHost = Boolean(folder.image_host || folder.in_image_host);
   if (request.method === "POST") {
+    if (imageHost) throw new HttpError(403, "图床目录仅限管理员上传，不开放访客上传");
     if (url.searchParams.get("action") === "mkdir") {
-      if (imageHost) throw new HttpError(403, "公开图床目录不支持访客新建文件夹");
       const body = await bodyJson(request);
-      return createEntry(db, { parent: id, kind: "folder", name: validName(body?.name), inboxCode: code });
+      return createEntry(db, { parent: id, kind: "folder", name: assertAllowedEntryName(body?.name), inboxCode: code });
     }
     return upload(request, db, env, {
       name: url.searchParams.get("name"),
       parent: id,
       inboxCode: code,
-      requireImage: imageHost,
+      requireImage: false,
       origin: url.origin
     });
   }
 
   const offset = Math.max(0, Math.min(1000000, Number.parseInt(url.searchParams.get("offset"), 10) || 0));
   const query = (url.searchParams.get("q") ?? "").trim().slice(0, 120);
-  const order = entrySort.get(url.searchParams.get("sort")) ?? entrySort.get("created-desc");
+  const sortKey = url.searchParams.get("sort");
+  const order = (sortKey && !sortKey.startsWith("views-") ? entrySort.get(sortKey) : null) ?? entrySort.get("created-desc");
   const filter = entryTypeFilter(url.searchParams.get("type"), 5);
-  const entriesQuery = db.prepare(`SELECT id, kind, name, mime, size, image_host, image_code, created_at FROM entries
+  const entriesQuery = db.prepare(`SELECT id, kind, name, mime, size, image_host, created_at FROM entries
     WHERE parent_id = ?1 AND deleted_at IS NULL AND ${hasSharedAncestor("?1", "?2")}
     AND (?4 = '' OR instr(lower(name), lower(?4)) > 0)
     AND ${filter.sql}
     ORDER BY kind DESC, ${order}, id LIMIT 51 OFFSET ?3`).bind(id, code, offset, query, ...filter.values);
   if (url.searchParams.get("tree") === "0") {
     const { results } = await entriesQuery.all();
-    const withFolderCodes = await addFolderEntryCodes(db, results.slice(0, 50), code);
-    const entries = await ensureImageCodes(db, withFolderCodes, imageHost);
+    const entries = await addFolderEntryCodes(db, results.slice(0, 50), code);
     return json({ id, name: folder.name, parent: folder.parent_id ?? null, root: id === rootId,
       imageHost, entries: entries.map((entry) => ({ ...entry, image_host: Boolean(entry.image_host) })),
       hasMore: results.length > 50 });
@@ -874,8 +1426,7 @@ async function publicFolder(request, db, env, url, code, folder) {
     db.batch([createFolderLinks, entriesQuery, treeQuery]),
     getConfig(env)
   ]);
-  const withFolderCodes = await addFolderEntryCodes(db, results.slice(0, 50), code);
-  const entries = await ensureImageCodes(db, withFolderCodes, imageHost);
+  const entries = await addFolderEntryCodes(db, results.slice(0, 50), code);
   return json({
     id,
     name: folder.name,
@@ -924,56 +1475,173 @@ async function activeFolderEntry(db, code) {
   return item;
 }
 
-function externalUploadKey(env) {
-  const key = env.EXTERNAL_UPLOAD_KEY;
-  return typeof key === "string" && /^[\x21-\x7e]{32,256}$/.test(key) && key !== env.ADMIN_TOKEN ? key : null;
+function formatTokenRecord(row, today = utcDateString()) {
+  const isToday = row.daily_date === today;
+  const boundDeleted = Boolean(row.default_folder_id) && (row.default_folder_deleted_at !== null || !row.default_folder_name);
+  return {
+    id: row.id,
+    name: row.name,
+    token_prefix: row.token_prefix,
+    scope: row.scope,
+    webdav_access: row.webdav_access ?? "none",
+    default_folder_id: row.default_folder_id ?? null,
+    default_folder_name: row.default_folder_name ?? null,
+    default_folder_valid: !row.default_folder_id || !boundDeleted,
+    status: row.status,
+    upload_count: Number(row.upload_count || 0),
+    total_bytes: Number(row.total_bytes || 0),
+    daily_date: today,
+    daily_upload_count: isToday ? Number(row.daily_upload_count || 0) : 0,
+    daily_bytes: isToday ? Number(row.daily_bytes || 0) : 0,
+    daily_max_count: row.daily_max_count !== null && row.daily_max_count !== undefined ? Number(row.daily_max_count) : null,
+    daily_max_bytes: row.daily_max_bytes !== null && row.daily_max_bytes !== undefined ? Number(row.daily_max_bytes) : null,
+    last_used_at: row.last_used_at ?? null,
+    created_at: row.created_at,
+    revoked_at: row.revoked_at ?? null
+  };
 }
 
-async function resolveUploadPath(db, path) {
-  if (path === "/") return null;
-  if (!path || !path.startsWith("/") || path.length > 4096) throw new HttpError(400, "请提供绝对目录路径");
-  const segments = path.slice(1).split("/");
-  if (segments.length > 32) throw new HttpError(400, "目标路径最多支持 32 层目录");
-  const names = segments.map(validName);
-  let parent = null;
-  for (const name of names) {
-    const { results } = await db.prepare(`SELECT id FROM entries
-      WHERE parent_id IS ? AND name = ? AND kind = 'folder' AND deleted_at IS NULL LIMIT 2`)
-      .bind(parent, name).all();
-    if (!results.length) throw new HttpError(404, "目标目录不存在");
-    if (results.length > 1) throw new HttpError(409, "目标路径有同名目录，无法确定上传位置");
-    parent = results[0].id;
+function precheckTokenDailyQuota(tokenRow, incomingSize = 0) {
+  if (!tokenRow) return;
+  const today = utcDateString();
+  const usedCount = tokenRow.daily_date === today ? Number(tokenRow.daily_upload_count || 0) : 0;
+  const usedBytes = tokenRow.daily_date === today ? Number(tokenRow.daily_bytes || 0) : 0;
+  if (tokenRow.daily_max_count !== null && tokenRow.daily_max_count !== undefined && usedCount >= Number(tokenRow.daily_max_count)) {
+    throw new HttpError(429, "该上传凭证已达到今日上传次数上限");
   }
-  return parent;
+  if (tokenRow.daily_max_bytes !== null && tokenRow.daily_max_bytes !== undefined && usedBytes + incomingSize > Number(tokenRow.daily_max_bytes)) {
+    throw new HttpError(429, "该上传凭证今日上传流量额度不足");
+  }
+}
+
+async function recordTokenUpload(db, tokenRow, bytes) {
+  if (!tokenRow) return true;
+  const today = utcDateString();
+  const { meta } = await db.prepare(`UPDATE api_tokens
+    SET daily_date = ?1,
+        daily_upload_count = CASE WHEN daily_date = ?1 THEN daily_upload_count ELSE 0 END + 1,
+        daily_bytes = CASE WHEN daily_date = ?1 THEN daily_bytes ELSE 0 END + ?2,
+        upload_count = upload_count + 1,
+        total_bytes = total_bytes + ?2,
+        last_used_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+    WHERE id = ?3
+      AND status = 'active'
+      AND (daily_max_count IS NULL OR (CASE WHEN daily_date = ?1 THEN daily_upload_count ELSE 0 END) < daily_max_count)
+      AND (daily_max_bytes IS NULL OR (CASE WHEN daily_date = ?1 THEN daily_bytes ELSE 0 END) + ?2 <= daily_max_bytes)`)
+    .bind(today, bytes, tokenRow.id).run();
+  return meta.changes > 0;
+}
+
+async function authenticateUpload(request, db, env, { requiredScope = "image" } = {}) {
+  const provided = bearerToken(request);
+  if (!provided) throw new HttpError(401, "接口需要携带 Bearer 上传凭证");
+  if (env.ADMIN_TOKEN && env.ADMIN_TOKEN.length >= 8 && await sameSecret(provided, env.ADMIN_TOKEN)) {
+    return { isAdmin: true, tokenRow: null };
+  }
+  const hash = await sha256Hex(provided);
+  const tokenRow = await db.prepare(`SELECT t.*, f.name AS default_folder_name, f.deleted_at AS default_folder_deleted_at
+    FROM api_tokens t
+    LEFT JOIN entries f ON f.id = t.default_folder_id AND f.kind = 'folder'
+    WHERE t.token_hash = ?1 LIMIT 1`).bind(hash).first();
+  if (!tokenRow || tokenRow.status !== "active") {
+    throw new HttpError(401, "上传凭证无效或已作废");
+  }
+  if (requiredScope === "image" && tokenRow.scope === "none") {
+    throw new HttpError(403, "该凭证未开启图床 API 上传权限");
+  }
+  if (requiredScope === "all" && tokenRow.scope !== "all") {
+    throw new HttpError(403, "该凭证仅限图床上传，无全盘上传权限");
+  }
+  if (tokenRow.default_folder_id && (tokenRow.default_folder_deleted_at !== null || !tokenRow.default_folder_name)) {
+    throw new HttpError(404, "该凭证绑定的默认目录已不存在");
+  }
+  return { isAdmin: false, tokenRow };
+}
+
+async function resolveUploadPath(db, path, { baseParent = null, allowCreate = false } = {}) {
+  if (!path || path === "/") return { folderId: baseParent, createdFolders: 0 };
+  if (baseParent !== null) {
+    return resolveSubpath(db, baseParent, path, { allowCreate });
+  }
+  if (!path.startsWith("/") || path.length > 4096) throw new HttpError(400, "请提供绝对目录路径");
+  return resolveSubpath(db, null, path, { allowCreate });
+}
+
+async function resolveImageUploadFolder(db, { rootFolderId = null, rawPath = "", allowCreate = true } = {}) {
+  const trimmed = (rawPath ?? "").trim();
+  if (rootFolderId) {
+    const chain = await getFolderChain(db, rootFolderId);
+    if (!chain.exists) throw new HttpError(404, "目录已不存在");
+    if (!chain.inImageHost) throw new HttpError(403, "目标目录未开启图床权限");
+    if (!trimmed || trimmed === "/") return { folderId: rootFolderId, createdFolders: 0 };
+    return resolveSubpath(db, rootFolderId, trimmed, { allowCreate });
+  }
+  if (!trimmed) {
+    const { results } = await db.prepare(
+      "SELECT id FROM entries WHERE kind = 'folder' AND image_host = 1 AND deleted_at IS NULL LIMIT 2"
+    ).all();
+    if (!results.length) throw new HttpError(404, "未找到已开启图床权限的目录，请先在网盘开启图床或指定 path 参数");
+    if (results.length > 1) throw new HttpError(409, "存在多个图床目录，请通过 path 参数或目录接口指定目标目录");
+    return { folderId: results[0].id, createdFolders: 0 };
+  }
+  if (!trimmed.startsWith("/")) {
+    const { results } = await db.prepare(
+      "SELECT id FROM entries WHERE kind = 'folder' AND image_host = 1 AND deleted_at IS NULL LIMIT 2"
+    ).all();
+    if (!results.length) throw new HttpError(404, "未找到已开启图床权限的目录，请先在网盘开启图床或使用以 / 开头的绝对路径");
+    if (results.length > 1) throw new HttpError(409, "存在多个图床目录，请使用以 / 开头的完整目录路径或绑定凭证默认目录");
+    return resolveSubpath(db, results[0].id, trimmed, { allowCreate });
+  }
+  const names = parsePathSegments(trimmed, 32);
+  if (!names.length) throw new HttpError(400, "请通过 path 指定已开启图床权限的目录");
+  let parent = null;
+  let enteredImageHost = false;
+  let createdFolders = 0;
+  for (const name of names) {
+    const { results } = await db.prepare(
+      "SELECT id, image_host FROM entries WHERE parent_id IS ?1 AND name = ?2 AND kind = 'folder' AND deleted_at IS NULL LIMIT 2"
+    ).bind(parent, name).all();
+    if (results.length > 1) throw new HttpError(409, "目标路径有同名目录，无法确定上传位置");
+    if (results.length === 1) {
+      parent = results[0].id;
+      if (results[0].image_host) enteredImageHost = true;
+      continue;
+    }
+    if (!enteredImageHost) {
+      throw new HttpError(404, "目标图床根目录不存在，请先创建并开启图床权限");
+    }
+    if (!allowCreate) throw new HttpError(404, "目标目录不存在");
+    parent = await ensureChildFolder(db, parent, name);
+    createdFolders += 1;
+  }
+  if (!enteredImageHost) throw new HttpError(403, "目标目录未开启图床权限");
+  return { folderId: parent, createdFolders };
 }
 
 async function externalUpload(request, env, url) {
-  const key = externalUploadKey(env);
-  const provided = bearerToken(request);
-  if (!key || !provided || !await sameSecret(provided, key)) throw new HttpError(401, "上传接口密钥无效");
   const config = await getConfig(env);
-  if (!config.externalUploadEnabled) throw new HttpError(403, "对外上传接口未开启");
-  const name = validName(url.searchParams.get("name"));
   const db = await database(env);
-  const parent = await resolveUploadPath(db, url.searchParams.get("path"));
-  return upload(request, db, env, { name, parent, maxUploadMiB: config.maxUploadMiB, origin: url.origin });
+  const { tokenRow } = await authenticateUpload(request, db, env, { requiredScope: "all" });
+  precheckTokenDailyQuota(tokenRow, 0);
+  const name = assertAllowedEntryName(url.searchParams.get("name"));
+  const tags = normalizeTags(url.searchParams.get("tags"));
+  const allowCreate = url.searchParams.get("mkdir") === "1";
+  const { folderId, createdFolders } = await resolveUploadPath(db, url.searchParams.get("path"), {
+    baseParent: tokenRow?.default_folder_id ?? null,
+    allowCreate
+  });
+  return upload(request, db, env, {
+    name,
+    parent: folderId,
+    maxUploadMiB: config.maxUploadMiB,
+    tags,
+    tokenRow,
+    createdFolders,
+    origin: url.origin
+  });
 }
 
-async function resolveExternalImageFolder(db, rawPath) {
-  if (rawPath) {
-    const parent = await resolveUploadPath(db, rawPath);
-    if (!parent) throw new HttpError(400, "请通过 path 指定已开启图床权限的目录");
-    return parent;
-  }
-  const { results } = await db.prepare(
-    "SELECT id FROM entries WHERE kind = 'folder' AND image_host = 1 AND deleted_at IS NULL LIMIT 2"
-  ).all();
-  if (!results.length) throw new HttpError(404, "未找到已开启图床权限的目录，请先在网盘开启图床或指定 path 参数");
-  if (results.length > 1) throw new HttpError(409, "存在多个图床目录，请通过 path 参数指定目标目录");
-  return results[0].id;
-}
-
-async function uploadImageBody(request, db, env, url, { parent, inboxCode = null, maxUploadMiB, cors = false }) {
+async function uploadImageBody(request, db, env, url, { rootFolderId = null, maxUploadMiB, tokenRow = null, cors = false }) {
   maxUploadMiB ??= (await getConfig(env)).maxUploadMiB;
   const contentType = request.headers.get("Content-Type") ?? "";
   let response;
@@ -982,12 +1650,10 @@ async function uploadImageBody(request, db, env, url, { parent, inboxCode = null
     if (Number(request.headers.get("Content-Length")) > limit + 65536) {
       throw new HttpError(413, `文件不能超过 ${maxUploadMiB} MiB`);
     }
+    precheckTokenDailyQuota(tokenRow, 0);
     if (!/^-?\d+$/.test(env.TELEGRAM_STORAGE_CHAT_ID ?? "")) {
       throw new HttpError(503, "文件服务暂不可用，请联系管理员");
     }
-    const target = await inspectTargetFolder(db, parent);
-    if (!target.exists) throw new HttpError(404, "目录已不存在");
-    if (!target.inImageHost) throw new HttpError(403, "目标目录未开启图床权限");
     let formData;
     try {
       formData = await request.formData();
@@ -997,27 +1663,43 @@ async function uploadImageBody(request, db, env, url, { parent, inboxCode = null
     const part = formData.get("file") ?? formData.get("image") ?? [...formData.values()].find((item) => item instanceof Blob);
     if (!(part instanceof Blob) || !part.size) throw new HttpError(400, "请选择非空图片文件");
     if (part.size > limit) throw new HttpError(413, `文件不能超过 ${maxUploadMiB} MiB`);
-    const bytes = new Uint8Array(await part.arrayBuffer());
+    precheckTokenDailyQuota(tokenRow, part.size);
+    const rawPath = url.searchParams.get("path") ?? url.searchParams.get("dir") ??
+      (typeof formData.get("path") === "string" ? formData.get("path") : null) ??
+      (typeof formData.get("dir") === "string" ? formData.get("dir") : "");
+    const rawTags = url.searchParams.get("tags") ?? (typeof formData.get("tags") === "string" ? formData.get("tags") : "");
+    const tags = normalizeTags(rawTags);
+    const { folderId, createdFolders } = await resolveImageUploadFolder(db, { rootFolderId, rawPath, allowCreate: true });
     const explicitName = url.searchParams.get("name") || (typeof part.name === "string" && part.name !== "blob" ? part.name : "");
+    if (explicitName) assertAllowedEntryName(explicitName);
+    const bytes = new Uint8Array(await part.arrayBuffer());
     response = await saveTelegramFile(db, env, {
       chunks: [bytes],
       size: bytes.byteLength,
       contentType: part.type,
       name: explicitName,
-      parent,
-      inboxCode,
+      parent: folderId,
       inImageHost: true,
       requireImage: true,
+      tags,
+      tokenRow,
+      createdFolders,
       origin: url.origin
     });
   } else {
+    precheckTokenDailyQuota(tokenRow, 0);
+    const rawPath = url.searchParams.get("path") ?? url.searchParams.get("dir") ?? "";
+    const tags = normalizeTags(url.searchParams.get("tags"));
+    const { folderId, createdFolders } = await resolveImageUploadFolder(db, { rootFolderId, rawPath, allowCreate: true });
     response = await upload(request, db, env, {
       name: url.searchParams.get("name") || "",
-      parent,
-      inboxCode,
+      parent: folderId,
       maxUploadMiB,
       requireImage: true,
       allowAutoName: true,
+      tags,
+      tokenRow,
+      createdFolders,
       origin: url.origin
     });
   }
@@ -1027,69 +1709,241 @@ async function uploadImageBody(request, db, env, url, { parent, inboxCode = null
   return new Response(response.body, { status: response.status, headers });
 }
 
-async function requirePrivateImageAuth(request, env, config) {
-  const provided = bearerToken(request);
-  if (!provided) throw new HttpError(401, "私有图床接口需要携带 Bearer 密钥");
-  const adminOk = env.ADMIN_TOKEN && env.ADMIN_TOKEN.length >= 8 && await sameSecret(provided, env.ADMIN_TOKEN);
-  if (adminOk) return;
-  const extKey = config.externalUploadEnabled ? externalUploadKey(env) : null;
-  const extOk = extKey && await sameSecret(provided, extKey);
-  if (extOk) return;
-  throw new HttpError(401, "图床密钥无效");
-}
-
-async function imageHostApiUpload(request, env, url, target) {
+async function imageHostApiUpload(request, env, url, target = null) {
   const config = await getConfig(env);
   const db = await database(env);
-  if (target.length === 36) {
-    await requirePrivateImageAuth(request, env, config);
-    return uploadImageBody(request, db, env, url, {
-      parent: target,
-      maxUploadMiB: config.maxUploadMiB,
-      cors: true
-    });
+  if (target && !uuidPattern.test(target)) {
+    throw new HttpError(403, "公开图床免密上传已关闭，请携带上传凭证访问 /api/image 或指定目录 ID");
   }
-  const folder = target.length === 18 ? await activeFolderEntry(db, target) : await activeShortShare(db, target);
-  if (folder.kind !== "folder") throw new HttpError(404, "图床接口地址已失效");
-  if (!folder.image_host && !folder.in_image_host) {
-    throw new HttpError(403, "该公开目录未开启图床权限");
+  const { tokenRow } = await authenticateUpload(request, db, env, { requiredScope: "image" });
+  let rootFolderId = target ?? tokenRow?.default_folder_id ?? null;
+  if (target && tokenRow?.default_folder_id && target !== tokenRow.default_folder_id) {
+    const targetChain = await getFolderChain(db, target);
+    if (!targetChain.exists) throw new HttpError(404, "目录已不存在");
+    if (!targetChain.folders.some((folder) => folder.id === tokenRow.default_folder_id)) {
+      throw new HttpError(403, "该凭证仅限上传到其绑定的默认目录及其子目录");
+    }
   }
   return uploadImageBody(request, db, env, url, {
-    parent: folder.id,
-    inboxCode: folder.folder_code ?? target,
+    rootFolderId,
     maxUploadMiB: config.maxUploadMiB,
+    tokenRow,
     cors: true
   });
 }
 
 async function externalImageUpload(request, env, url) {
-  const key = externalUploadKey(env);
-  const provided = bearerToken(request);
-  if (!key || !provided || !await sameSecret(provided, key)) throw new HttpError(401, "上传接口密钥无效");
   const config = await getConfig(env);
-  if (!config.externalUploadEnabled) throw new HttpError(403, "对外上传接口未开启");
   const db = await database(env);
-  const parent = await resolveExternalImageFolder(db, url.searchParams.get("path"));
-  return uploadImageBody(request, db, env, url, { parent, maxUploadMiB: config.maxUploadMiB });
+  const { tokenRow } = await authenticateUpload(request, db, env, { requiredScope: "image" });
+  return uploadImageBody(request, db, env, url, {
+    rootFolderId: tokenRow?.default_folder_id ?? null,
+    maxUploadMiB: config.maxUploadMiB,
+    tokenRow
+  });
 }
 
-async function handle(request, env) {
+function validateTokenQuotaInput(body) {
+  const result = {};
+  if (body?.daily_max_count !== undefined) {
+    if (body.daily_max_count === null || body.daily_max_count === "") {
+      result.daily_max_count = null;
+    } else if (Number.isInteger(body.daily_max_count) && body.daily_max_count >= 1 && body.daily_max_count <= 1000000) {
+      result.daily_max_count = body.daily_max_count;
+    } else {
+      throw new HttpError(400, "每日上传次数上限须为 1–1000000 的整数或留空");
+    }
+  }
+  if (body?.daily_max_bytes !== undefined) {
+    if (body.daily_max_bytes === null || body.daily_max_bytes === "") {
+      result.daily_max_bytes = null;
+    } else if (Number.isSafeInteger(body.daily_max_bytes) && body.daily_max_bytes >= 1024) {
+      result.daily_max_bytes = body.daily_max_bytes;
+    } else {
+      throw new HttpError(400, "每日上传流量上限无效");
+    }
+  }
+  return result;
+}
+
+async function validateTokenFolder(db, folderId, scope) {
+  if (folderId === null || folderId === undefined || folderId === "") return null;
+  if (typeof folderId !== "string" || !uuidPattern.test(folderId)) {
+    throw new HttpError(400, "默认目录标识无效");
+  }
+  const chain = await getFolderChain(db, folderId);
+  if (!chain.exists) throw new HttpError(404, "指定的默认目录不存在");
+  if (scope === "image" && !chain.inImageHost) {
+    throw new HttpError(400, "图床凭证绑定的默认目录必须已开启图床权限");
+  }
+  return folderId;
+}
+
+async function handleTokensApi(request, db, pathname) {
+  const match = pathname.match(tokenApiPath);
+  const id = match[1];
+  const rotate = Boolean(match[2]);
+  const { method } = request;
+  const selectSql = `SELECT t.id, t.name, t.token_prefix, t.scope, t.webdav_access, t.default_folder_id, t.status,
+      t.upload_count, t.total_bytes, t.daily_date, t.daily_upload_count, t.daily_bytes,
+      t.daily_max_count, t.daily_max_bytes, t.last_used_at, t.created_at, t.revoked_at,
+      f.name AS default_folder_name, f.deleted_at AS default_folder_deleted_at
+    FROM api_tokens t
+    LEFT JOIN entries f ON f.id = t.default_folder_id AND f.kind = 'folder'`;
+  if (!id && method === "GET") {
+    const { results } = await db.prepare(`${selectSql} ORDER BY t.created_at DESC`).all();
+    const today = utcDateString();
+    return json({ tokens: results.map((row) => formatTokenRecord(row, today)), today_utc: today });
+  }
+  if (!id && method === "POST") {
+    const body = await bodyJson(request);
+    const name = typeof body?.name === "string" ? body.name.trim() : "";
+    if (!name || name.length > 60) throw new HttpError(400, "凭证名称须为 1–60 字符");
+    const scope = body?.scope === undefined ? "image" : body.scope;
+    if (scope !== "none" && scope !== "image" && scope !== "all") throw new HttpError(400, "凭证权限范围无效");
+    const webdavAccess = body?.webdav_access === undefined ? "none" : body.webdav_access;
+    if (webdavAccess !== "none" && webdavAccess !== "read" && webdavAccess !== "readwrite") {
+      throw new HttpError(400, "WebDAV 权限配置无效");
+    }
+    if (scope === "none" && webdavAccess === "none") {
+      throw new HttpError(400, "请至少启用一项上传 API 或 WebDAV 权限");
+    }
+    const defaultFolderId = await validateTokenFolder(db, body?.default_folder_id, scope);
+    const quota = validateTokenQuotaInput(body);
+    const tokenId = crypto.randomUUID();
+    const plaintext = generateApiToken();
+    const hash = await sha256Hex(plaintext);
+    const prefix = plaintext.slice(0, 12);
+    await db.prepare(`INSERT INTO api_tokens
+      (id, name, token_hash, token_prefix, scope, webdav_access, default_folder_id, daily_max_count, daily_max_bytes)
+      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)`)
+      .bind(tokenId, name, hash, prefix, scope, webdavAccess, defaultFolderId, quota.daily_max_count ?? null, quota.daily_max_bytes ?? null)
+      .run();
+    const row = await db.prepare(`${selectSql} WHERE t.id = ?1`).bind(tokenId).first();
+    return json({ token: plaintext, record: formatTokenRecord(row) }, 201);
+  }
+  if (id && rotate && method === "POST") {
+    const plaintext = generateApiToken();
+    const hash = await sha256Hex(plaintext);
+    const prefix = plaintext.slice(0, 12);
+    const { meta } = await db.prepare(
+      "UPDATE api_tokens SET token_hash = ?1, token_prefix = ?2, status = 'active', revoked_at = NULL WHERE id = ?3"
+    ).bind(hash, prefix, id).run();
+    if (!meta.changes) throw new HttpError(404, "凭证不存在");
+    const row = await db.prepare(`${selectSql} WHERE t.id = ?1`).bind(id).first();
+    return json({ token: plaintext, record: formatTokenRecord(row) });
+  }
+  if (id && !rotate && method === "PATCH") {
+    const existing = await db.prepare("SELECT * FROM api_tokens WHERE id = ?1").bind(id).first();
+    if (!existing) throw new HttpError(404, "凭证不存在");
+    const body = await bodyJson(request);
+    const updates = [];
+    const params = [];
+    if (body?.name !== undefined) {
+      const name = typeof body.name === "string" ? body.name.trim() : "";
+      if (!name || name.length > 60) throw new HttpError(400, "凭证名称须为 1–60 字符");
+      updates.push("name = ?");
+      params.push(name);
+    }
+    const nextScope = body?.scope !== undefined ? body.scope : existing.scope;
+    if (nextScope !== "none" && nextScope !== "image" && nextScope !== "all") throw new HttpError(400, "凭证权限范围无效");
+    const nextWebdav = body?.webdav_access !== undefined ? body.webdav_access : (existing.webdav_access ?? "none");
+    if (nextWebdav !== "none" && nextWebdav !== "read" && nextWebdav !== "readwrite") {
+      throw new HttpError(400, "WebDAV 权限配置无效");
+    }
+    if (nextScope === "none" && nextWebdav === "none") {
+      throw new HttpError(400, "请至少启用一项上传 API 或 WebDAV 权限");
+    }
+    if (body?.scope !== undefined) {
+      updates.push("scope = ?");
+      params.push(nextScope);
+    }
+    if (body?.webdav_access !== undefined) {
+      updates.push("webdav_access = ?");
+      params.push(nextWebdav);
+    }
+    if (body?.default_folder_id !== undefined || body?.scope !== undefined) {
+      const nextFolder = await validateTokenFolder(
+        db,
+        body?.default_folder_id !== undefined ? body.default_folder_id : existing.default_folder_id,
+        nextScope
+      );
+      if (body?.default_folder_id !== undefined) {
+        updates.push("default_folder_id = ?");
+        params.push(nextFolder);
+      }
+    }
+    if (body?.status !== undefined) {
+      if (body.status !== "active" && body.status !== "revoked") throw new HttpError(400, "凭证状态无效");
+      updates.push("status = ?");
+      params.push(body.status);
+      updates.push(body.status === "revoked" ? "revoked_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')" : "revoked_at = NULL");
+    }
+    const quota = validateTokenQuotaInput(body);
+    if (quota.daily_max_count !== undefined) {
+      updates.push("daily_max_count = ?");
+      params.push(quota.daily_max_count);
+    }
+    if (quota.daily_max_bytes !== undefined) {
+      updates.push("daily_max_bytes = ?");
+      params.push(quota.daily_max_bytes);
+    }
+    if (!updates.length) throw new HttpError(400, "未提供需要修改的凭证字段");
+    await db.prepare(`UPDATE api_tokens SET ${updates.join(", ")} WHERE id = ?`).bind(...params, id).run();
+    const row = await db.prepare(`${selectSql} WHERE t.id = ?1`).bind(id).first();
+    return json({ record: formatTokenRecord(row) });
+  }
+  if (id && !rotate && method === "DELETE") {
+    const { meta } = await db.prepare("DELETE FROM api_tokens WHERE id = ?1").bind(id).run();
+    if (!meta.changes) throw new HttpError(404, "凭证不存在");
+    return json({ ok: true });
+  }
+  throw new HttpError(404, "接口不存在");
+}
+
+async function handle(request, env, ctx) {
   const url = new URL(request.url);
   const { pathname } = url;
   const { method } = request;
   if (pathname === "/api/config" && method === "GET") return json(await getConfig(env));
   if (pathname === "/api/public-shares" && method === "GET") return publicShares(await database(env), url);
   if (pathname === "/api/health" && method === "GET") return json({ status: "ok" });
+  if (pathname === "/dav" || pathname.startsWith("/dav/")) {
+    return handleWebDav(request, env, ctx, url, {
+      MiB,
+      HttpError,
+      database,
+      getConfig,
+      validName,
+      assertAllowedEntryName,
+      sameSecret,
+      sha256Hex,
+      imageTypes,
+      inlineMediaPrefix,
+      detectImageMime,
+      telegram,
+      getFolderChain,
+      parseAllowlistColumn,
+      isAllowlistSubset,
+      newShareCode,
+      createEntry,
+      removeEntry,
+      cleanupTelegramMessages,
+      streamTelegramItem,
+      precheckTokenDailyQuota,
+      recordTokenUpload
+    });
+  }
   if (pathname === "/api/external/upload" && method === "POST") return externalUpload(request, env, url);
   if (pathname === "/api/external/image" && method === "POST") return externalImageUpload(request, env, url);
   const imageApi = pathname.match(imageApiPath);
   if (imageApi) {
     if (method === "OPTIONS") return new Response(null, { status: 204, headers: imageApiCorsHeaders });
-    if (method === "POST") return imageHostApiUpload(request, env, url, imageApi[1]);
+    if (method === "POST") return imageHostApiUpload(request, env, url, imageApi[1] ?? null);
   }
   const directImg = pathname.match(directImagePath);
   if (directImg && (method === "GET" || method === "HEAD")) {
-    return directImage(request, await database(env), env, directImg[1]);
+    return directImage(request, await database(env), env, ctx, directImg[1], url);
   }
   const shortShare = pathname.match(shortSharePath);
   if (shortShare && method === "GET") {
@@ -1102,16 +1956,18 @@ async function handle(request, env) {
       const item = await activeFolderEntry(db, code);
       if (item.kind === "folder") return sharePage(env, url, "/inbox");
       if (previewType(item)) return sharePage(env, url, "/html-preview");
+      assertEmbedProtected(request, url);
       return content(request, db, env, "id", item.id, false, item.folder_code);
     }
     const item = await activeShortShare(db, code);
     if (item.kind === "folder") return sharePage(env, url, "/inbox");
-    const type = previewType(item);
-    if (type && !imageTypes.has(type)) return sharePage(env, url, "/html-preview");
-    return content(request, db, env, "share_code", code, true);
+    if (previewType(item)) return sharePage(env, url, "/html-preview");
+    assertEmbedProtected(request, url);
+    return content(request, db, env, "share_code", code, false);
   }
   const sharedFile = pathname.match(shareDownloadPath);
   if (sharedFile && method === "GET") {
+    assertEmbedProtected(request, url);
     const code = sharedFile[1];
     const mediaInline = url.searchParams.get("preview") === "1";
     const db = await database(env);
@@ -1140,12 +1996,6 @@ async function handle(request, env) {
   if (pathname === "/api/config" && method === "PUT") {
     const input = await bodyJson(request);
     const settings = validateConfig(input);
-    if (input.externalUploadEnabled === undefined) {
-      settings.externalUploadEnabled = (await getConfig(env, true)).externalUploadEnabled;
-    }
-    if (input.externalUploadEnabled === true && !externalUploadKey(env)) {
-      throw new HttpError(400, "请先在 Cloudflare 配置独立的 EXTERNAL_UPLOAD_KEY");
-    }
     try {
       await env.CONFIG.put(configKey, JSON.stringify(settings));
       cachedConfig = settings;
@@ -1157,6 +2007,7 @@ async function handle(request, env) {
     return json(settings);
   }
   const db = await database(env);
+  if (tokenApiPath.test(pathname)) return handleTokensApi(request, db, pathname);
   if (pathname === "/api/links" && method === "GET") {
     const offset = Math.max(0, Number.parseInt(url.searchParams.get("offset"), 10) || 0);
     const { results } = await db.prepare(`SELECT id, parent_id, name, kind, mime, share_code, share_expires_at, image_host
@@ -1170,21 +2021,50 @@ async function handle(request, env) {
   if (pathname === "/api/entries" && method === "GET") return list(db, url);
   if (pathname === "/api/folders" && method === "GET") {
     const { results } = await db.prepare(`SELECT id, parent_id, kind, name,
-      share_code, share_expires_at, image_host FROM entries
+      share_code, share_expires_at, image_host, referer_allowlist FROM entries
       WHERE kind = 'folder' AND deleted_at IS NULL ORDER BY name COLLATE NOCASE, id`).all();
     const withCodes = await addFolderEntryCodes(db, results);
-    return json({ folders: withCodes.map(({ kind: _kind, ...item }) => ({ ...item, image_host: Boolean(item.image_host) })) });
+    return json({
+      folders: withCodes.map(({ kind: _kind, ...item }) => ({
+        ...item,
+        image_host: Boolean(item.image_host),
+        referer_allowlist: parseAllowlistColumn(item.referer_allowlist)
+      }))
+    });
   }
   if (pathname === "/api/folders" && method === "POST") {
     const body = await bodyJson(request);
     const parent = body?.parent ?? null;
     if (parent !== null && typeof parent !== "string") throw new HttpError(400, "目录标识无效");
-    return createEntry(db, { parent, kind: "folder", name: validName(body?.name), imageHost: Boolean(body?.image_host) });
+    let refererAllowlist = null;
+    if (body?.referer_allowlist !== undefined) {
+      refererAllowlist = normalizeRefererAllowlist(body.referer_allowlist);
+      if (refererAllowlist !== null && parent) {
+        const parentChain = await getFolderChain(db, parent);
+        if (!parentChain.exists) throw new HttpError(404, "目录已不存在");
+        if (!isAllowlistSubset(refererAllowlist, parentChain.effectiveAllowlist)) {
+          throw new HttpError(400, "子目录的白名单只能收缩，不能超出上级目录白名单范围");
+        }
+      }
+    }
+    return createEntry(db, {
+      parent,
+      kind: "folder",
+      name: assertAllowedEntryName(body?.name),
+      imageHost: Boolean(body?.image_host),
+      refererAllowlist
+    });
   }
   if (pathname === "/api/upload" && method === "POST") {
+    const tags = normalizeTags(url.searchParams.get("tags"));
+    const subpath = url.searchParams.get("subpath") || "";
+    const parent = url.searchParams.get("parent") || null;
     return upload(request, db, env, {
       name: url.searchParams.get("name"),
-      parent: url.searchParams.get("parent") || null,
+      parent,
+      tags,
+      subpath,
+      allowCreateSubfolders: Boolean(subpath),
       origin: url.origin
     });
   }
@@ -1194,31 +2074,32 @@ async function handle(request, env) {
       const isPreview = entry[2] === "/preview";
       return content(request, db, env, "id", entry[1], isPreview, null, isPreview || url.searchParams.get("preview") === "1");
     }
-    if (!entry[2] && method === "PATCH") return updateEntry(db, entry[1], await bodyJson(request));
+    if (!entry[2] && method === "PATCH") return updateEntry(db, entry[1], await bodyJson(request), url);
     if (!entry[2] && method === "DELETE") return removeEntry(db, entry[1], env, url.searchParams.get("legacy"));
   }
   throw new HttpError(404, "接口不存在");
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     try {
-      return await handle(request, env);
+      return await handle(request, env, ctx);
     } catch (error) {
       if (!(error instanceof HttpError) && schemaReady && !request.bodyUsed && /no such table/i.test(error?.message ?? "")) {
         schemaReady = false;
         try {
-          return await handle(request, env);
+          return await handle(request, env, ctx);
         } catch (retryError) {
           error = retryError;
         }
       }
-      const corsHeaders = new URL(request.url).pathname.startsWith("/api/image/") ? imageApiCorsHeaders : undefined;
+      const pathname = new URL(request.url).pathname;
+      const corsHeaders = pathname === "/api/image" || pathname.startsWith("/api/image/") ? imageApiCorsHeaders : undefined;
       if (error instanceof HttpError) return json({ error: error.message }, error.status, corsHeaders);
       console.error(JSON.stringify({
         message: "unhandled_worker_error",
         method: request.method,
-        path: new URL(request.url).pathname,
+        path: pathname,
         error: error instanceof Error ? error.message : String(error)
       }));
       return json({ error: "服务暂不可用，请稍后重试" }, 500, corsHeaders);

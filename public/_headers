@@ -1,0 +1,20 @@
+/
+  Cache-Control: no-store
+/index.html
+  Cache-Control: no-store
+/admin
+  Cache-Control: no-store
+/admin.html
+  Cache-Control: no-store
+/inbox
+  Cache-Control: no-store
+/inbox.html
+  Cache-Control: no-store
+/html-preview
+  Cache-Control: no-store
+/html-preview.html
+  Cache-Control: no-store
+/*.js
+  Cache-Control: no-cache
+/*.css
+  Cache-Control: no-cache

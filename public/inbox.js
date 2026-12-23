@@ -4,11 +4,10 @@ import "./notifications.js";
 import { previewType } from "./media-types.js";
 import { observeCovers } from "./media-covers.js";
 import { fileIcon } from "./file-icons.js";
-import { formatEntryDate, formatEntryKind, formatEntrySize } from "./entry-format.js";
+import { formatEntryDate, formatEntryKind, formatEntrySize, populateDisplayName, bindNameTooltip, bindListActionsSync } from "./entry-format.js";
 import { clearLocalizedValue, language, localizeDrive, localizeValue, translate } from "./drive-i18n.js";
 import { bindViewSwitch } from "./view-switch.js";
 import { createUploadFeedback, droppedItems, pastedFiles, selectedDirectoryItems, uploadDirectories, uploadFile } from "./uploads.js";
-import { bindImageApiBar, bindWebpToggle, compressImageForUpload, copyLinkText, createImageResultsPanel, directImageAddress, formatImageLinks, isHostableImageFile } from "./image-bed.js";
 
 const $ = (id) => document.getElementById(id);
 localizeDrive();
@@ -24,17 +23,7 @@ const directoryInput = $("inbox-directory");
 const chooseDirectory = $("inbox-choose-directory");
 const mkdir = $("inbox-mkdir");
 const status = $("inbox-status");
-const imageUploader = $("inbox-image-uploader");
-const imageFilesInput = $("inbox-image-files");
-const pickImagesButton = $("inbox-pick-images");
 const modeBadge = $("inbox-mode-badge");
-const shouldCompressWebp = bindWebpToggle($("inbox-webp"));
-const notifyInbox = (msg) => {
-  clearLocalizedValue(status);
-  status.textContent = msg;
-};
-const imageResults = createImageResultsPanel($("inbox-image-results"), notifyInbox);
-const updateInboxApiBar = bindImageApiBar($("inbox-api-bar"), notifyInbox);
 const pageSize = 50;
 let page = 0;
 let visibleEntries = [];
@@ -63,8 +52,19 @@ function showMore(available) {
 }
 
 const viewSwitch = $("inbox-view-switch");
+const hideInboxTooltip = bindNameTooltip($("inbox-entries"));
+const syncInboxListColumns = bindListActionsSync(
+  document.querySelector(".inbox-file-list"),
+  document.querySelector(".inbox-list-heading"),
+  $("inbox-entries"),
+  () => $("inbox-entries").classList.contains("inbox-list"),
+  ":scope > li > .inbox-entry-actions, :scope > li .inbox-info > .sharing-badge"
+);
 bindViewSwitch(viewSwitch, "cloud-drive-inbox-view", "grid", (view) => {
-  $("inbox-entries").classList.toggle("inbox-list", view === "list");
+  const isList = view === "list";
+  $("inbox-entries").classList.toggle("inbox-list", isList);
+  hideInboxTooltip();
+  syncInboxListColumns();
 });
 
 function folderCodeFromPath(pathname) {
@@ -122,17 +122,17 @@ function renderEntry(item) {
   const row = document.createElement("li");
   const isFolder = item.kind === "folder";
   const type = previewType(item);
-  const directUrl = isFolder ? null : directImageAddress(item);
   const open = document.createElement("a");
   open.className = "inbox-tile";
-  open.title = item.name;
-  open.href = isFolder ? folderAddress(item.folder_code) : (directUrl ?? previewAddress(item));
+  open.setAttribute("aria-label", item.name);
+  open.href = isFolder ? folderAddress(item.folder_code) : previewAddress(item);
+  if (isImageHost) open.dataset.noShareMenu = "1";
   const icon = document.createElement("span");
   icon.className = "inbox-icon " + (isFolder ? "icon-folder" : "inbox-file-art");
   if (!isFolder) icon.append(fileIcon(item.name, type));
   if (!isFolder && (type?.startsWith("image/") || type?.startsWith("video/"))) {
     icon.dataset.coverType = type;
-    icon.dataset.coverSource = directUrl ?? fileAddress(item);
+    icon.dataset.coverSource = fileAddress(item);
   }
   const art = document.createElement("span");
   art.className = "inbox-art";
@@ -140,7 +140,8 @@ function renderEntry(item) {
   art.append(icon);
   const name = document.createElement("span");
   name.className = "inbox-name";
-  name.textContent = item.name;
+  name.dataset.tooltip = item.name;
+  populateDisplayName(name, item.name, isFolder);
   const info = document.createElement("span");
   info.className = "inbox-info";
   info.append(name);
@@ -190,43 +191,25 @@ function renderEntry(item) {
       }
     });
   }
-  open.append(art, info);
+  const nameZone = document.createElement("span");
+  nameZone.className = "inbox-name-zone";
+  nameZone.setAttribute("aria-hidden", "true");
+  open.append(nameZone, art, info);
   row.append(open);
   if (isFolder) {
     open.dataset.folderLink = "";
   } else {
     open.addEventListener("click", event => {
       if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      if ($("inbox-entries").classList.contains("inbox-list") && event.detail !== 0 && !event.target.closest(".inbox-name-zone, .inbox-art, .inbox-name")) {
+        event.preventDefault();
+        return;
+      }
       event.preventDefault();
       preview(item, visibleEntries);
     });
     const entryActions = document.createElement("div");
     entryActions.className = "row inbox-entry-actions";
-    if (directUrl) {
-      const copyDirect = document.createElement("button");
-      copyDirect.type = "button";
-      copyDirect.className = "inbox-copy-direct";
-      localizeValue(copyDirect, () => translate("复制直链"));
-      copyDirect.addEventListener("click", () => copyLinkText(directUrl, (msg) => {
-        clearLocalizedValue(feedback);
-        feedback.textContent = msg;
-        setTimeout(() => { if (feedback.textContent === msg) feedback.textContent = ""; }, 2500);
-      }));
-      entryActions.append(copyDirect);
-      if (isImageHost) {
-        const copyMd = document.createElement("button");
-        copyMd.type = "button";
-        copyMd.className = "inbox-copy-direct";
-        copyMd.textContent = "MD";
-        localizeValue(copyMd, () => translate("复制 Markdown"), "@title");
-        copyMd.addEventListener("click", () => copyLinkText(formatImageLinks(directUrl, item.name).markdown, (msg) => {
-          clearLocalizedValue(feedback);
-          feedback.textContent = msg;
-          setTimeout(() => { if (feedback.textContent === msg) feedback.textContent = ""; }, 2500);
-        }, "已复制 Markdown 外链"));
-        entryActions.append(copyMd);
-      }
-    }
     const download = document.createElement("a");
     download.className = "inbox-download";
     download.href = fileAddress(item);
@@ -390,6 +373,7 @@ async function loadFolder(target = folderCode, offsetPage = 0, historyMode, filt
     for (const item of added) rows.append(renderEntry(item));
     covers.observe(rows);
     grid.append(rows);
+    syncInboxListColumns();
     page = offsetPage;
     hasMore = data.hasMore;
     showMore(hasMore);
@@ -405,7 +389,6 @@ async function loadFolder(target = folderCode, offsetPage = 0, historyMode, filt
     $("inbox-type").value = fileType;
     sortSelect.value = sort;
   }
-  const switchingFolder = folderCode !== target;
   folderCode = target;
   page = offsetPage;
   if (data.maxUploadMiB !== undefined) maxUploadMiB = data.maxUploadMiB;
@@ -420,35 +403,24 @@ async function loadFolder(target = folderCode, offsetPage = 0, historyMode, filt
   $("inbox-title").title = data.name;
   modeBadge.hidden = !isImageHost;
   mkdir.hidden = isImageHost;
-  if (isImageHost) {
-    updateInboxApiBar({
-      apiUrl: `${location.origin}/api/image/${folderCode}`,
-      isPublic: true,
-      folderName: data.name
-    });
-    if (maxUploadMiB) {
-      localizeValue($("inbox-image-hint"), () =>
-        translate("单张不超过 {limit} MiB · 自动生成带后缀的高速图床直链", { limit: maxUploadMiB })
-      );
-    }
-  }
   if (data.folders) {
     renderBreadcrumbs(data);
     renderFolderTree(data);
   }
   visibleEntries = data.entries;
   covers?.disconnect();
+  hideInboxTooltip();
   grid.replaceChildren(...visibleEntries.map(renderEntry));
+  syncInboxListColumns();
   covers = observeCovers(grid);
   $("inbox-empty").hidden = data.entries.length > 0;
   localizeValue($("inbox-empty"), () => translate(
     query || fileType
       ? "没有找到匹配的文件或文件夹。"
-      : (isImageHost ? "这个图床还没有图片，欢迎上传第一张图片。" : "这个文件夹还没有文件。")
+      : (isImageHost ? "这个图床还没有图片。" : "这个文件夹还没有文件。")
   ));
   hasMore = data.hasMore;
   showMore(hasMore);
-  imageUploader.hidden = !isImageHost;
   form.hidden = isImageHost;
   $("inbox-search").hidden = false;
 }
@@ -495,8 +467,6 @@ function folderError(error) {
   if (error.status === 404) {
     $("inbox-sidebar").hidden = true;
     form.hidden = true;
-    imageUploader.hidden = true;
-    imageResults.clear();
     $("inbox-search").hidden = true;
     covers?.disconnect();
     hasMore = false;
@@ -518,14 +488,12 @@ async function createFolder(name, target = folderCode) {
 
 function setUploadBusy(busy) {
   input.disabled = directoryInput.disabled = submit.disabled = chooseDirectory.disabled = mkdir.disabled = busy;
-  imageFilesInput.disabled = pickImagesButton.disabled = busy;
-  $("inbox-webp").disabled = busy;
   note.readOnly = busy;
   updateSendNote();
 }
 
 function canAcceptUploads() {
-  return (!form.hidden || !imageUploader.hidden) && !submit.disabled && !navigating;
+  return !isImageHost && !form.hidden && !submit.disabled && !navigating;
 }
 
 function updateSendNote() {
@@ -535,7 +503,6 @@ function updateSendNote() {
 async function uploadItems(items) {
   if (!canAcceptUploads()) return;
   const uploadFolder = folderCode;
-  const imageBedUpload = isImageHost;
   setUploadBusy(true);
   const feedback = createUploadFeedback($("inbox-progress"), translate);
   clearLocalizedValue(status);
@@ -554,16 +521,6 @@ async function uploadItems(items) {
     const total = items.filter(item => item.file).length;
     for (let { file, path } of items) {
       try {
-        if (imageBedUpload) {
-          if (!file) continue;
-          if (!isHostableImageFile(file)) {
-            throw new Error(translate("图床仅支持上传 JPG、PNG、GIF、WebP 或 AVIF 图片"));
-          }
-          if (file.size <= 80 * 1024 * 1024) {
-            file = await compressImageForUpload(file, shouldCompressWebp());
-          }
-          path = [];
-        }
         if (!file) {
           await ensurePath(path);
           continue;
@@ -574,8 +531,7 @@ async function uploadItems(items) {
         }
         const target = await ensurePath(path);
         const update = feedback.progress(file, position, total);
-        const payload = await uploadFile(folderQuery({ name: file.name }, target), file, {}, update, translate);
-        if (payload?.url) imageResults.add(file, payload);
+        await uploadFile(folderQuery({ name: file.name }, target), file, {}, update, translate);
         completed += 1;
       } catch (error) {
         failures.push([...path, ...(file ? [file.name] : [])].join("/") + " · " + error.message);
@@ -590,12 +546,12 @@ async function uploadItems(items) {
     clearLocalizedValue(status);
     status.textContent = [...summary, ...failures].join("\n");
     feedback.finish([...summary, ...failures.slice(0, 1)].join("\n"), failures.length > 0);
-    if ((completed || created) && (!form.hidden || !imageUploader.hidden) && !navigating) await loadFolder().catch(folderError);
+    if ((completed || created) && !form.hidden && !navigating) await loadFolder().catch(folderError);
   } catch (error) {
     feedback.finish(error.message, true);
     folderError(error);
   } finally {
-    input.value = directoryInput.value = imageFilesInput.value = "";
+    input.value = directoryInput.value = "";
     feedback.close();
     setUploadBusy(false);
   }
@@ -643,12 +599,6 @@ uploadOptions.addEventListener("keydown", event => {
 });
 submit.addEventListener("click", () => openUploadPicker(input));
 input.addEventListener("change", () => uploadFiles(Array.from(input.files)));
-pickImagesButton.addEventListener("click", () => imageFilesInput.click());
-imageUploader.addEventListener("click", (event) => {
-  if (event.target.closest("button, label, input, .image-api-bar")) return;
-  if (!pickImagesButton.disabled) imageFilesInput.click();
-});
-imageFilesInput.addEventListener("change", () => uploadFiles(Array.from(imageFilesInput.files)));
 chooseDirectory.hidden = !("webkitdirectory" in directoryInput);
 chooseDirectory.addEventListener("click", () => openUploadPicker(directoryInput));
 directoryInput.addEventListener("change", () => {
@@ -688,19 +638,16 @@ window.addEventListener("dragover", (event) => {
   const ready = canAcceptUploads() && !$("inbox-preview").open;
   event.dataTransfer.dropEffect = ready ? "copy" : "none";
   form.classList.toggle("inbox-dragging", ready && !form.hidden);
-  imageUploader.classList.toggle("inbox-dragging", ready && !imageUploader.hidden);
 });
 window.addEventListener("dragleave", (event) => {
   if (!event.relatedTarget) {
     form.classList.remove("inbox-dragging");
-    imageUploader.classList.remove("inbox-dragging");
   }
 });
 window.addEventListener("drop", (event) => {
   if (!isFileDrag(event)) return;
   event.preventDefault();
   form.classList.remove("inbox-dragging");
-  imageUploader.classList.remove("inbox-dragging");
   if (canAcceptUploads() && !$("inbox-preview").open) {
     void uploadItems(droppedItems(event.dataTransfer));
   }
@@ -708,7 +655,7 @@ window.addEventListener("drop", (event) => {
 
 function applyFilters() {
   clearTimeout(searchTimer);
-  if (!canAcceptUploads()) return;
+  if ($("inbox-search").hidden || navigating) return;
   loadFolder(folderCode, 0, undefined, {
     query: $("inbox-query").value.trim(), fileType: $("inbox-type").value, sort: sortSelect.value
   }, !treeSnapshot).catch(folderError);
@@ -745,6 +692,7 @@ async function openSharedFolder() {
   try {
     await loadFolder();
     panel.hidden = false;
+    syncInboxListColumns();
   } catch (error) {
     startMessage.textContent = error.message;
     retry.hidden = error.status === 404;
