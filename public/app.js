@@ -766,6 +766,7 @@ function openTokenDialog(record = null) {
   form.elements.namedItem("name").value = record?.name ?? "";
   const scope = record?.scope ?? "image";
   form.elements.namedItem("scope").value = scope;
+  form.elements.namedItem("webdav_access").value = record?.webdav_access ?? "none";
   populateTokenFolderOptions(scope, record?.default_folder_id ?? "");
   form.elements.namedItem("daily_max_count").value = record?.daily_max_count ?? "";
   form.elements.namedItem("daily_max_mib").value = record?.daily_max_bytes
@@ -776,6 +777,9 @@ function openTokenDialog(record = null) {
 
 async function refreshTokens() {
   const sequence = ++tokensListing;
+  localizeValue($("webdav-endpoint-info"), () => translate("WebDAV 挂载地址：{url}（用户名任意如 drive，密码填凭证密钥或管理员密钥；绑定默认目录时仅可访问该目录）", {
+    url: `${location.origin}/dav`
+  }));
   const { tokens, today_utc: todayUtc } = await api("/api/tokens");
   if (sequence !== tokensListing) return;
   tokenRecords = tokens;
@@ -794,8 +798,16 @@ async function refreshTokens() {
     localizeValue(statusBadge, () => translate(item.status === "active" ? "启用中" : "已作废"));
     const scopeBadge = document.createElement("small");
     scopeBadge.className = "sharing-badge is-image-host";
-    localizeValue(scopeBadge, () => translate(item.scope === "all" ? "全网盘" : "仅图床"));
+    localizeValue(scopeBadge, () => translate(
+      item.scope === "all" ? "全网盘" : item.scope === "none" ? "关闭上传 API" : "仅图床"
+    ));
     head.append(title, prefix, statusBadge, scopeBadge);
+    if (item.webdav_access && item.webdav_access !== "none") {
+      const davBadge = document.createElement("small");
+      davBadge.className = "sharing-badge is-inherited";
+      localizeValue(davBadge, () => translate(item.webdav_access === "readwrite" ? "WebDAV 读写" : "WebDAV 只读"));
+      head.append(davBadge);
+    }
 
     const folderText = item.default_folder_id
       ? (item.default_folder_valid
@@ -1413,6 +1425,7 @@ $("token-form").addEventListener("submit", action(async (event) => {
   const payload = {
     name: form.elements.namedItem("name").value.trim(),
     scope: form.elements.namedItem("scope").value,
+    webdav_access: form.elements.namedItem("webdav_access").value,
     default_folder_id: form.elements.namedItem("default_folder_id").value || null,
     daily_max_count: countRaw ? Number(countRaw) : null,
     daily_max_bytes: mibRaw ? Math.round(Number(mibRaw) * MiB) : null

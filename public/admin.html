@@ -222,6 +222,7 @@
             <button id="close-token-secret" type="button">关闭</button>
           </div>
         </div>
+        <p id="webdav-endpoint-info" class="image-api-dialog-note"></p>
         <ul id="tokens-list" class="links-list tokens-list"></ul>
         <p id="tokens-empty" hidden>暂无 API 凭证。</p>
       </section>
@@ -283,10 +284,18 @@
     <form id="token-form">
       <h2 id="token-dialog-title">新建 API 凭证</h2>
       <label>凭证名称<input name="name" required maxlength="60" placeholder="例如：博客 PicGo"></label>
-      <label>权限范围
+      <label>上传 API 权限
         <select name="scope">
           <option value="image">仅限图床上传</option>
           <option value="all">全网盘外部上传（含图床）</option>
+          <option value="none">关闭上传 API（仅限 WebDAV）</option>
+        </select>
+      </label>
+      <label>WebDAV 权限
+        <select name="webdav_access">
+          <option value="none">不允许访问</option>
+          <option value="read">只读（播放器 / 浏览）</option>
+          <option value="readwrite">读写（Rclone / 笔记同步）</option>
         </select>
       </label>
       <label>默认目标目录（可选）

@@ -6,7 +6,7 @@
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
     "build:preview": "node -e \"import('node:fs').then(fs=>fs.rmSync('public/renderers',{recursive:true,force:true}))\" && esbuild src/document-renderers.js --bundle --splitting --format=esm --platform=browser --minify --legal-comments=eof --outdir=public --entry-names=[name] --chunk-names=renderers/[name]-[hash]",
-    "check": "node --check src/worker.js && node --check public/app.js && node --check public/inbox.js && node --check public/home.js && node --check public/html-preview.js && node --check public/image-bed.js"
+    "check": "node --check src/worker.js && node --check src/webdav.js && node --check public/app.js && node --check public/inbox.js && node --check public/home.js && node --check public/html-preview.js && node --check public/image-bed.js && node --check public/entry-format.js"
   },
   "devDependencies": {
     "docx-preview": "^0.4.1",
