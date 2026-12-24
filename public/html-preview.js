@@ -47,7 +47,11 @@ function addActionLink(container, href, labelKey, downloadName = null) {
   return link;
 }
 
+const statusIcon = document.getElementById("preview-status-icon");
+
 function downloadFallback(messageKey, url, name) {
+  status.classList.add("is-error");
+  if (statusIcon) statusIcon.hidden = false;
   localizeValue(status, () => translate(messageKey));
   errorActions.replaceChildren();
   addActionLink(errorActions, url, "下载文件", name);
@@ -197,6 +201,8 @@ async function loadPreview() {
 }
 
 loadPreview().catch((error) => {
+  status.classList.add("is-error");
+  if (statusIcon) statusIcon.hidden = false;
   localizeValue(status, () => downloadTimeout.aborted && ["TimeoutError", "AbortError"].includes(error.name)
     ? translate("预览请求超时，请重新打开或下载原文件。")
     : translate(error.message));

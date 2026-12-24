@@ -3,10 +3,12 @@ import { previewType } from "./media-types.js";
 import { formatEntryDate, formatEntryKind, formatEntrySize } from "./entry-format.js";
 import { localizeDrive, localizeValue, translate } from "./drive-i18n.js";
 import { bindShareMenu } from "./share-menu.js";
-import { copyTextSafely, createToastManager } from "./ui-feedback.js";
+import { copyTextSafely, createToastManager, enhanceSelects, syncHeaderHeight } from "./ui-feedback.js";
 
 const $ = id => document.getElementById(id);
 localizeDrive();
+enhanceSelects();
+syncHeaderHeight();
 const toasts = createToastManager(translate);
 const list = $("public-shares");
 const status = $("public-shares-status");

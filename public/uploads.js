@@ -1,4 +1,5 @@
 import { clearLocalizedValue, localizeValue } from "./drive-i18n.js";
+import { dismissWithMotion, getToastStack } from "./ui-feedback.js";
 
 export function pastedFiles(event) {
   if (event.target.closest?.("input, textarea, select, [contenteditable]:not([contenteditable='false'])")) return [];
@@ -108,14 +109,14 @@ function showUploadProgress(panel, file, index, total, translate) {
     localizeValue(label, () => translate(message, { name, percent, overall }));
   }
   update(0);
-  panel.hidden = false;
+  if (panel) panel.hidden = false;
   return update;
 }
 
 export function createUploadFeedback(panel, translate, { onCancel = null } = {}) {
   document.querySelector(".upload-toast")?.remove();
   const toast = document.createElement("div");
-  toast.className = "upload-toast upload-progress";
+  toast.className = "upload-toast upload-progress is-info";
   toast.setAttribute("role", "status");
   toast.setAttribute("aria-live", "polite");
 
@@ -129,58 +130,45 @@ export function createUploadFeedback(panel, translate, { onCancel = null } = {})
   if (onCancel) {
     cancelBtn = document.createElement("button");
     cancelBtn.type = "button";
-    cancelBtn.className = "upload-toast-btn";
+    cancelBtn.className = "app-toast-action";
     localizeValue(cancelBtn, () => translate("取消"));
-    cancelBtn.addEventListener("click", () => {
+    cancelBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
       cancelBtn.disabled = true;
       onCancel();
     });
     actions.append(cancelBtn);
   }
 
-  const closeBtn = document.createElement("button");
-  closeBtn.type = "button";
-  closeBtn.className = "upload-toast-btn";
-  closeBtn.hidden = true;
-  localizeValue(closeBtn, () => translate("关闭"));
-  closeBtn.addEventListener("click", () => toast.remove());
-  actions.append(closeBtn);
-
-  head.append(label, actions);
+  head.append(label);
+  if (actions.childElementCount) head.append(actions);
   const bar = document.createElement("progress");
   bar.max = 100;
   localizeValue(bar, () => translate("文件上传进度"), "@aria-label");
   localizeValue(label, () => translate("正在准备上传…"));
   toast.append(head, bar);
-  document.body.append(toast);
+  getToastStack("bottom-right", translate).append(toast);
 
   let finished = false;
-  let dismissTimer = 0;
 
   return {
     progress(file, index, total) {
-      const updatePanel = showUploadProgress(panel, file, index, total, translate);
+      const updatePanel = panel ? showUploadProgress(panel, file, index, total, translate) : null;
       const updateToast = showUploadProgress(toast, file, index, total, translate);
       return percent => {
-        updatePanel(percent);
+        updatePanel?.(percent);
         updateToast(percent);
       };
     },
-    finish(message, error = false) {
+    finish() {
       finished = true;
-      panel.hidden = bar.hidden = true;
-      if (cancelBtn) cancelBtn.hidden = true;
-      closeBtn.hidden = false;
-      toast.classList.toggle("upload-toast-error", error);
-      toast.setAttribute("role", error ? "alert" : "status");
-      clearLocalizedValue(label);
-      label.textContent = message;
-      clearTimeout(dismissTimer);
-      if (!error) dismissTimer = setTimeout(() => toast.remove(), 4500);
+      if (panel) panel.hidden = true;
+      bar.hidden = true;
+      dismissWithMotion(toast);
     },
     close() {
-      panel.hidden = true;
-      if (!finished) toast.remove();
+      if (panel) panel.hidden = true;
+      if (!finished) dismissWithMotion(toast);
     }
   };
 }

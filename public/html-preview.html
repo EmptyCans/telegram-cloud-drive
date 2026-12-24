@@ -67,7 +67,25 @@
       text-align: center;
     }
     .embedded-preview .preview-status-wrap:not([hidden]) { min-height: 100dvh; }
+    .preview-status-pill {
+      display: inline-flex;
+      align-items: flex-start;
+      gap: 9px;
+      max-width: 52ch;
+      text-align: left;
+    }
+    .preview-status-pill:has(#status.is-error) {
+      padding: 10px 14px;
+      border: 1px solid #fecdd3;
+      border-radius: 10px;
+      background: #fff1f2;
+      color: #b4233c;
+      font-size: 13.5px;
+      font-weight: 500;
+    }
+    .preview-status-icon { flex: none; display: inline-grid; place-items: center; margin-top: 2px; }
     .preview-status-wrap p { margin: 0; max-width: 48ch; }
+    .preview-status-wrap p.is-error { color: inherit; }
     .preview-error-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; }
     .preview-error-actions a {
       display: inline-flex;
@@ -129,7 +147,12 @@
     </div>
   </header>
   <div id="preview-status-wrap" class="preview-status-wrap">
-    <p id="status" role="status"></p>
+    <div class="preview-status-pill">
+      <span id="preview-status-icon" class="preview-status-icon" hidden aria-hidden="true">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9v4"/><path d="M12 17h.01"/><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/></svg>
+      </span>
+      <p id="status" role="status"></p>
+    </div>
     <div id="preview-error-actions" class="preview-error-actions" hidden></div>
   </div>
   <iframe title="文件预览" sandbox="allow-scripts" referrerpolicy="no-referrer" hidden></iframe>

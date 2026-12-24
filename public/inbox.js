@@ -1,6 +1,5 @@
 import { bindShareMenu } from "./share-menu.js";
 import { createMediaPreview } from "./media-preview.js";
-import "./notifications.js";
 import { previewType } from "./media-types.js";
 import { observeCovers } from "./media-covers.js";
 import { fileIcon } from "./file-icons.js";
@@ -8,10 +7,12 @@ import { formatEntryDate, formatEntryKind, formatEntrySize, populateDisplayName,
 import { clearLocalizedValue, localizeDrive, localizeValue, translate } from "./drive-i18n.js";
 import { bindViewSwitch } from "./view-switch.js";
 import { createUploadFeedback, droppedItems, pastedFiles, selectedDirectoryItems, uploadDirectories, uploadFile } from "./uploads.js";
-import { bindFilterDrawer, bindNoteDrawer, createToastManager, promptInput } from "./ui-feedback.js";
+import { bindFilterDrawer, bindNoteDrawer, bindSidebarTreeToggle, createToastManager, enhanceSelects, promptInput, setAlertBox, syncHeaderHeight } from "./ui-feedback.js";
 
 const $ = (id) => document.getElementById(id);
 localizeDrive();
+enhanceSelects();
+syncHeaderHeight();
 const toasts = createToastManager(translate);
 let folderCode = folderCodeFromPath(location.pathname);
 const form = $("inbox-form");
@@ -29,7 +30,6 @@ const mkdir = $("inbox-mkdir");
 const status = $("inbox-status");
 const statusBanner = $("inbox-status-banner");
 const statusActions = $("inbox-status-actions");
-const inboxNotices = $("inbox-notices");
 const modeBadge = $("inbox-mode-badge");
 const imageHostNotice = $("inbox-image-host-notice");
 const uploadLimit = $("inbox-upload-limit");
@@ -54,16 +54,18 @@ let searchTimer;
 let treeSnapshot;
 let uploadAbort = null;
 
-function setSidebarOpen(open) {
-  sidebar.classList.toggle("is-mobile-open", open);
-  treeToggle?.setAttribute("aria-expanded", String(open));
-}
-treeToggle?.addEventListener("click", () => setSidebarOpen(!sidebar.classList.contains("is-mobile-open")));
-treeClose?.addEventListener("click", () => setSidebarOpen(false));
+const setSidebarOpen = bindSidebarTreeToggle({
+  layout: panel,
+  sidebar,
+  toggle: treeToggle,
+  closeBtn: treeClose,
+  storageKey: "cloud-drive-inbox-tree-collapsed",
+  translate
+});
 
-function setInboxStatus(message = "", { error = false, showHome = false, onRetry = null } = {}) {
+function setInboxStatus(message = "", { error = false, level = null, showHome = false, onRetry = null } = {}) {
   clearLocalizedValue(status);
-  status.textContent = message;
+  setAlertBox(status, message, { error, toggleHidden: false });
   statusBanner.classList.toggle("is-error", error);
   statusBanner.hidden = !message;
   statusActions.replaceChildren();
@@ -82,14 +84,7 @@ function setInboxStatus(message = "", { error = false, showHome = false, onRetry
       localizeValue(homeLink, () => translate("返回首页"));
       statusActions.append(homeLink);
     }
-    if (inboxNotices) {
-      const item = document.createElement("li");
-      item.className = error ? "notice error" : "notice";
-      item.textContent = message;
-      inboxNotices.prepend(item);
-      if (inboxNotices.childElementCount > 20) inboxNotices.lastElementChild.remove();
-    }
-    toasts.show(message, { error });
+    toasts.show(message, { level: level ?? (error ? "error" : "success") });
   }
 }
 
@@ -604,7 +599,7 @@ async function uploadItems(items) {
   const uploadFolder = folderCode;
   setUploadBusy(true);
   uploadAbort = new AbortController();
-  const feedback = createUploadFeedback($("inbox-progress"), translate, {
+  const feedback = createUploadFeedback(null, translate, {
     onCancel: () => uploadAbort?.abort()
   });
   setInboxStatus("");
@@ -650,8 +645,11 @@ async function uploadItems(items) {
     const summary = [translate("已上传 {done}/{total} 个文件", { done: completed, total })];
     if (created) summary.push(translate("已创建 {count} 个文件夹", { count: created }));
     const message = [...summary, ...failures].join("\n");
-    setInboxStatus(message, { error: failures.length > 0 });
-    feedback.finish([...summary, ...failures.slice(0, 1)].join("\n"), failures.length > 0);
+    const uploadLevel = failures.length > 0 && completed === 0 && created === 0
+      ? "error"
+      : (failures.length > 0 || uploadAbort?.signal.aborted ? "warning" : "success");
+    setInboxStatus(message, { error: uploadLevel === "error", level: uploadLevel });
+    feedback.finish();
     if ((completed || created) && !form.hidden && !navigating) await loadFolder().catch(folderError);
   } catch (error) {
     feedback.finish(error.message, true);

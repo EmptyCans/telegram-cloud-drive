@@ -16,7 +16,6 @@
   <link rel="modulepreload" href="/entry-format.js">
   <link rel="modulepreload" href="/view-switch.js">
   <link rel="modulepreload" href="/uploads.js">
-  <link rel="modulepreload" href="/notifications.js">
   <link rel="modulepreload" href="/image-bed.js">
   <link rel="modulepreload" href="/ui-feedback.js">
   <script type="module" src="/app.js"></script>
@@ -25,46 +24,42 @@
   <header class="site-header">
     <div class="header-inner">
       <a class="brand brand-link" href="/" aria-label="返回首页">
-        <img class="brand-mark" src="/logo.svg" alt="" width="38" height="38">
+        <img class="brand-mark" src="/logo.svg" alt="" width="36" height="36">
         <div><h1 id="title">云盘</h1><p id="description" hidden></p></div>
       </a>
       <nav id="account-actions" class="account-nav" aria-label="网盘管理" hidden>
         <div class="account-nav-tabs">
-          <button id="manage-files" type="button" aria-label="文件管理" title="文件管理" aria-current="page"><span class="account-btn-label">文件</span></button>
-          <button id="manage-links" type="button" aria-label="链接管理" title="链接管理"><span class="account-btn-label">链接</span></button>
-          <button id="manage-tokens" type="button" aria-label="API 凭证" title="API 凭证"><span class="account-btn-label">凭证</span></button>
-        </div>
-        <div class="account-nav-utils">
-          <button id="settings" type="button" aria-label="设置" title="设置"><span class="icon icon-settings" aria-hidden="true"></span><span class="account-btn-label">设置</span></button>
-          <button id="open-help" type="button" aria-label="使用帮助" title="使用帮助">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 0 1 5 .5c0 1.5-2.5 2-2.5 3.5"/><path d="M12 17h.01"/>
-            </svg>
-            <span class="account-btn-label">帮助</span>
+          <button id="manage-files" type="button" aria-label="文件管理" title="文件管理" aria-current="page">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h7l2 2h9v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+            <span class="account-btn-label">文件</span>
           </button>
-          <button id="logout" type="button" aria-label="退出登录" title="退出登录"><span class="icon icon-logout" aria-hidden="true"></span><span class="account-btn-label">退出</span></button>
+          <button id="manage-links" type="button" aria-label="链接管理" title="链接管理">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+            <span class="account-btn-label">链接</span>
+          </button>
+          <button id="manage-tokens" type="button" aria-label="API 凭证" title="API 凭证">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7.5" cy="15.5" r="4.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>
+            <span class="account-btn-label">凭证</span>
+          </button>
         </div>
       </nav>
       <div class="row header-actions">
+        <div class="row admin-session-utils">
+          <button id="settings" type="button" aria-label="设置" title="设置">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+            <span class="account-btn-label">设置</span>
+          </button>
+          <button id="open-help" type="button" aria-label="使用帮助" title="使用帮助">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 0 1 5 .5c0 1.5-2.5 2-2.5 3.5"/><path d="M12 17h.01"/></svg>
+            <span class="account-btn-label">帮助</span>
+          </button>
+          <button id="logout" type="button" aria-label="退出登录" title="退出登录">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+            <span class="account-btn-label">退出</span>
+          </button>
+          <span class="header-vsep" aria-hidden="true"></span>
+        </div>
         <a class="github-project" href="https://github.com/innboom/telegram-cloud-drive" target="_blank" rel="noopener noreferrer" aria-label="在 GitHub 查看项目" title="在 GitHub 查看项目"></a>
-        <details class="notification-menu">
-          <summary aria-label="通知" title="通知">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9m-8 12a2 2 0 0 0 4 0"/>
-            </svg>
-          </summary>
-          <section class="notifications" aria-labelledby="notifications-title">
-            <div class="notifications-heading">
-              <h2 id="notifications-title">通知</h2>
-              <button type="button" class="notifications-clear" data-clear-notices>清空</button>
-            </div>
-            <div id="upload-progress" class="upload-progress" hidden>
-              <span></span><progress max="100" aria-label="文件上传进度"></progress>
-            </div>
-            <ol id="notices" class="notices-log" aria-live="polite"></ol>
-            <p class="no-notices">暂无通知</p>
-          </section>
-        </details>
         <select data-drive-language aria-label="语言">
           <option value="zh" lang="zh-CN">中文</option>
           <option value="en" lang="en">English</option>
@@ -78,7 +73,7 @@
     <div id="session-loading" class="session-loading" role="status" hidden>
       <span>正在验证会话…</span>
     </div>
-    <form id="login" hidden>
+    <form id="login" novalidate hidden>
       <div class="login-heading">
         <span class="login-inline-icon" aria-hidden="true"><span class="icon icon-lock"></span></span>
         <h2>管理员登录</h2>
@@ -98,18 +93,14 @@
     </form>
     <section id="manager" hidden aria-label="文件管理">
       <div class="admin-rail">
-        <nav class="sidebar" aria-label="文件结构">
+        <nav id="admin-sidebar" class="sidebar" aria-label="文件结构">
           <div class="sidebar-mobile-head">
             <strong>目录树</strong>
             <button id="admin-tree-close" type="button" aria-label="关闭">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
             </button>
           </div>
-          <div class="directory-scroll" tabindex="0" aria-label="目录树">
-            <div class="tree-row" data-upload-parent="">
-              <button id="root-toggle" class="tree-toggle" type="button" aria-label="根目录的子目录" aria-controls="folder-tree" aria-expanded="true"></button>
-              <button id="go-root" class="tree-folder" aria-current="location"><span class="icon icon-folder" aria-hidden="true"></span>根目录</button>
-            </div>
+          <div id="directory-scroll" class="directory-scroll" tabindex="0" aria-label="目录树" data-upload-parent="">
             <ul id="folder-tree" class="folder-tree"></ul>
           </div>
         </nav>
@@ -118,8 +109,8 @@
         <form id="search" role="search">
           <div class="workspace-head">
             <div class="workspace-head-main">
-              <button id="admin-tree-toggle" class="mobile-tree-toggle" type="button" aria-expanded="false">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h7l2 2h9v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+              <button id="admin-tree-toggle" class="mobile-tree-toggle" type="button" aria-controls="admin-sidebar" aria-expanded="true" aria-label="收起目录树" title="收起目录树">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
                 <span>目录</span>
               </button>
               <nav id="breadcrumbs" aria-label="目录路径" tabindex="0"></nav>
@@ -313,6 +304,9 @@
             <button id="copy-webdav-url" type="button">复制地址</button>
           </div>
         </div>
+        <div class="list-heading tokens-heading" aria-hidden="true">
+          <span>凭证与配额</span><span>操作</span>
+        </div>
         <ul id="tokens-list" class="links-list tokens-list"></ul>
         <div id="tokens-empty" class="empty-inline-state" hidden>
           <p>暂无 API 凭证。</p>
@@ -347,11 +341,12 @@
     </dl>
   </dialog>
   <dialog id="settings-dialog" aria-labelledby="settings-title">
-    <form id="settings-form">
+    <form id="settings-form" novalidate>
       <h2 id="settings-title">站点设置</h2>
       <label>站点名称<input name="title" required maxlength="60"></label>
       <label>站点描述<input name="description" maxlength="200"></label>
       <label>单文件上传上限（MiB）<input name="maxUploadMiB" type="number" min="1" max="20" required></label>
+      <p id="settings-form-error" class="ui-modal-error" hidden></p>
       <div class="row dialog-actions"><button type="button" data-close>取消</button><button class="primary">保存</button></div>
     </form>
   </dialog>
@@ -373,11 +368,12 @@
         <input id="share-image-host" type="checkbox">
         <span>开启图床权限（仅管理员与授权凭证可上传；公开后访客仅可浏览下载）</span>
       </label>
+      <p id="share-form-error" class="ui-modal-error" hidden></p>
       <div class="row dialog-actions"><button type="button" data-close>取消</button><button id="save-share" class="primary">保存并复制</button></div>
     </form>
   </dialog>
   <dialog id="token-dialog" aria-labelledby="token-dialog-title">
-    <form id="token-form">
+    <form id="token-form" novalidate>
       <h2 id="token-dialog-title">新建 API 凭证</h2>
       <label>凭证名称<input name="name" required maxlength="60" placeholder="例如：博客 PicGo"></label>
       <label>上传 API 权限
@@ -414,6 +410,7 @@
       </label>
       <p id="referer-effective-preview" class="referer-preview-box"></p>
       <p id="referer-hint" class="image-api-dialog-note">提示：启用白名单后将固定拒绝空 Referer；子目录只能收缩上级白名单，不能扩大。单独启用但留空表示禁止所有外部网站嵌入。</p>
+      <p id="referer-form-error" class="ui-modal-error" hidden></p>
       <div class="row dialog-actions"><button type="button" data-close>取消</button><button id="save-referer" class="primary">保存</button></div>
     </form>
   </dialog>

@@ -372,8 +372,10 @@ const messages = new Map([
   ["完成",["Done","완료","完了"]],
   ["已生成新凭证密钥（仅展示一次，请立即复制保存）",["New API token secret generated (shown once — copy now)","새 API 토큰 키가 생성되었습니다 (1회만 표시 — 지금 복사하세요)","新しい API トークンが生成されました（1回のみ表示・今すぐコピー）"]],
   ["已替换凭证密钥（仅展示一次，旧密钥已失效）",["API token rotated (shown once — previous secret revoked)","API 토큰이 재발급되었습니다 (1회만 표시 — 이전 키 무효화됨)","API トークンが再発行されました（1回のみ表示・旧キーは無効）"]],
+  ["凭证与配额",["Token & quota","토큰 및 할당량","トークン・上限"]],
   ["凭证密钥",["Token secret","토큰 키","トークンキー"]],
   ["凭证名称",["Token name","토큰 이름","トークン名"]],
+  ["请输入凭证名称",["Please enter a token name.","토큰 이름을 입력하세요.","トークン名を入力してください。"]],
   ["例如：博客 PicGo",["e.g. Blog PicGo","예: 블로그 PicGo","例: ブログ用 PicGo"]],
   ["默认目标目录（可选）",["Default folder (optional)","기본 폴더 (선택)","既定フォルダー（任意）"]],
   ["不绑定默认目录（调用时按路径或目录 ID 指定）",["Any folder (specify path or folder ID on upload)","지정 안 함 (요청 시 경로 또는 폴더 ID 지정)","指定なし（リクエスト時にパスまたは ID で指定）"]],
@@ -484,6 +486,8 @@ const messages = new Map([
   ["共 {count} 项",["{count} items","{count}개 항목","{count} 件"]],
   ["接口不存在",["Endpoint not found.","API 엔드포인트를 찾을 수 없습니다.","API エンドポイントが見つかりません。"]],
   ["地址不存在",["Route not found.","주소를 찾을 수 없습니다.","アドレスが存在しません。"]],
+  ["收起目录树",["Collapse folder tree","폴더 트리 접기","フォルダーツリーを折りたたむ"]],
+  ["展开目录树",["Expand folder tree","폴더 트리 펼치기","フォルダーツリーを展開"]],
 ]);
 
 function preferredLanguage() {

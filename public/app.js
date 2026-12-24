@@ -1,5 +1,4 @@
 import { createMediaPreview } from "./media-preview.js";
-import "./notifications.js";
 import { previewType } from "./media-types.js";
 import { clearCoverCache, observeCovers } from "./media-covers.js";
 import { fileIcon } from "./file-icons.js";
@@ -8,7 +7,7 @@ import { formatEntryDate, entryExtension, formatEntryKind, formatEntrySize, popu
 import { bindViewSwitch } from "./view-switch.js";
 import { createUploadFeedback, droppedItems, pastedFiles, selectedDirectoryItems, uploadDirectories, uploadFile } from "./uploads.js";
 import { bindImageApiBar, bindWebpToggle, compressImageForUpload, copyLinkText, directImageAddress, formatImageLinks, isHostableImageFile } from "./image-bed.js";
-import { bindFilterDrawer, bindNoteDrawer, choiceDialog, confirmAction, createCloseIcon, createMoreIcon, createToastManager, editTagsDialog, promptInput } from "./ui-feedback.js";
+import { bindFilterDrawer, bindNoteDrawer, bindSidebarTreeToggle, choiceDialog, confirmAction, createCloseIcon, createMoreIcon, createToastManager, editTagsDialog, enhanceSelects, promptInput, setAlertBox, setFieldInvalid, syncHeaderHeight } from "./ui-feedback.js";
 
 const $ = (id) => document.getElementById(id);
 const uploadForm = $("upload-form");
@@ -18,6 +17,8 @@ const setAdminNoteOpen = bindNoteDrawer($("admin-note-toggle"), $("admin-note-pa
 bindFilterDrawer($("admin-filter-toggle"), $("admin-toolbar-filters"));
 const searchForm = $("search");
 localizeDrive();
+enhanceSelects();
+syncHeaderHeight();
 const toasts = createToastManager(translate);
 const MiB = 1024 * 1024;
 const pageSize = 50;
@@ -54,15 +55,14 @@ let filesLoaded = false;
 let activeActionMenu = null;
 let recentImageResults = [];
 
-const adminSidebar = document.querySelector("#manager .sidebar");
-const adminTreeToggle = $("admin-tree-toggle");
-const adminTreeClose = $("admin-tree-close");
-function setAdminSidebarOpen(open) {
-  adminSidebar?.classList.toggle("is-mobile-open", open);
-  adminTreeToggle?.setAttribute("aria-expanded", String(open));
-}
-adminTreeToggle?.addEventListener("click", () => setAdminSidebarOpen(!adminSidebar?.classList.contains("is-mobile-open")));
-adminTreeClose?.addEventListener("click", () => setAdminSidebarOpen(false));
+const setAdminSidebarOpen = bindSidebarTreeToggle({
+  layout: $("manager"),
+  sidebar: $("admin-sidebar"),
+  toggle: $("admin-tree-toggle"),
+  closeBtn: $("admin-tree-close"),
+  storageKey: "cloud-drive-admin-tree-collapsed",
+  translate
+});
 
 function restoreActionMenu(entry) {
   if (!entry) return;
@@ -160,24 +160,16 @@ bindViewSwitch($("entry-view-switch"), "cloud-drive-entry-view", "list", (view) 
   syncAdminListColumns();
 });
 
-function notice(message = "", error = false, item = null) {
+function notice(message = "", level = false) {
+  const isError = level === true || level === "error";
   if ($("manager").hidden) {
-    $("notice").textContent = message;
-    $("notice").classList.toggle("error", error);
+    setAlertBox($("notice"), message, { error: isError, toggleHidden: false });
+    $("notice").classList.toggle("error", Boolean(message && isError));
     return null;
   }
   if (message) {
-    const list = $("notices");
-    const entry = item ?? document.createElement("li");
-    entry.className = error ? "notice error" : "notice";
-    entry.textContent = message;
-    if (!item) {
-      list.prepend(entry);
-      if (list.childElementCount > 30) list.lastElementChild.remove();
-      list.scrollTop = 0;
-    }
-    toasts.show(message, { error });
-    return entry;
+    const resolvedLevel = typeof level === "string" ? level : (level ? "error" : "success");
+    return toasts.show(message, { level: resolvedLevel });
   }
   return null;
 }
@@ -250,7 +242,6 @@ function loggedOut() {
   selectedBatchMap.clear();
   recentImageResults = [];
   renderImageResults();
-  setBranchExpanded($("root-toggle"), $("folder-tree"), "", true);
   resetFilters();
   stopCovers?.disconnect();
   stopCovers = undefined;
@@ -262,7 +253,8 @@ function loggedOut() {
   setAdminNoteOpen(false);
   $("entries").replaceChildren();
   $("folder-tree").replaceChildren();
-  $("notices").replaceChildren();
+  const wasActiveSession = !$("manager").hidden || !$("session-loading").hidden;
+  if (wasActiveSession) setFieldInvalid($("token"), false);
   $("links-list").replaceChildren();
   $("tokens-list").replaceChildren();
   $("token-secret-banner").hidden = true;
@@ -411,15 +403,24 @@ function updateRefererPreview() {
   previewEl.classList.remove("is-danger");
   if (!inherit && Array.isArray(effective) && effective.length === 0) {
     previewEl.classList.add("is-danger");
-    previewEl.textContent = translate("警告：当前输入与上级白名单无交集，保存后将禁止所有外部网站嵌入（且拒绝空 Referer）。");
+    setAlertBox(previewEl, translate("警告：当前输入与上级白名单无交集，保存后将禁止所有外部网站嵌入（且拒绝空 Referer）。"), { error: true, toggleHidden: false });
     return;
   }
+  previewEl.classList.remove("is-danger");
   previewEl.textContent = translate("保存后实际生效白名单：{list}", { list: formatAllowlistText(effective) });
+}
+
+function clearFormValidation(form, errorEl) {
+  setAlertBox(errorEl, "");
+  for (const field of form?.querySelectorAll("[aria-invalid]") ?? []) {
+    setFieldInvalid(field, false);
+  }
 }
 
 function editRefererAllowlist(folder) {
   const target = folderIndex.get(folder.id) ?? folder;
   refererFolder = target;
+  clearFormValidation($("referer-form"), $("referer-form-error"));
   const inherited = effectiveFolderAllowlist(target.id, false);
   localizeValue($("referer-dialog-title"), () => translate("防盗链白名单") + " · " + target.name);
   localizeValue($("referer-inherited-info"), () => translate("上级生效白名单：{list}", { list: formatAllowlistText(inherited) }));
@@ -522,7 +523,6 @@ async function openFolder(folder) {
   if (location.hash === "#links" || location.hash === "#tokens") location.hash = "";
   const path = folderPath(folder.id);
   folders = path.length ? path : [folder];
-  setBranchExpanded($("root-toggle"), $("folder-tree"), "", true);
   resetFilters();
   setAdminSidebarOpen(false);
   await refresh();
@@ -597,8 +597,6 @@ async function loadFolderTree() {
 
 function selectTreeFolder() {
   const active = currentFolder();
-  if (active) $("go-root").removeAttribute("aria-current");
-  else $("go-root").setAttribute("aria-current", "location");
   const openParents = new Set(folders.slice(0, -1).map(({ id }) => id));
   for (const entry of $("folder-tree").querySelectorAll(".tree-folder")) {
     if (entry.dataset.folderId === active) entry.setAttribute("aria-current", "location");
@@ -615,11 +613,15 @@ function itemPath(item) {
   return "/api/entries/" + item.id;
 }
 
-function moveTarget(element, parent, label) {
+function moveTarget(element, parent, label, { ignoreClosest = "" } = {}) {
   const canDrop = (event) => draggedItem && event.dataTransfer.types.includes(entryDragType) &&
-    draggedItem.id !== parent && draggedItem.parent_id !== parent;
+    draggedItem.id !== parent && draggedItem.parent_id !== parent &&
+    (!ignoreClosest || !event.target.closest(ignoreClosest));
   element.addEventListener("dragover", (event) => {
-    if (!canDrop(event)) return;
+    if (!canDrop(event)) {
+      element.classList.remove("move-target");
+      return;
+    }
     event.preventDefault();
     event.dataTransfer.dropEffect = "move";
     element.classList.add("move-target");
@@ -712,8 +714,8 @@ function renameInline(item, title) {
       close();
     } catch (error) {
       lastFailedValue = candidate;
-      errorLine.textContent = error.message;
-      errorLine.hidden = false;
+      setAlertBox(errorLine, error.message, { error: true });
+      setFieldInvalid(input, true);
       notice(error.message, true);
     } finally {
       input.readOnly = false;
@@ -721,7 +723,8 @@ function renameInline(item, title) {
   }
   input.addEventListener("input", () => {
     lastFailedValue = null;
-    errorLine.hidden = true;
+    setAlertBox(errorLine, "");
+    setFieldInvalid(input, false);
   });
   input.addEventListener("blur", save);
   input.addEventListener("keydown", (event) => {
@@ -821,6 +824,7 @@ async function copyShare(item) {
 
 function editShare(item) {
   shareItem = item;
+  clearFormValidation($("share-form"), $("share-form-error"));
   const inbox = item.kind === "folder";
   localizeValue($("share-title"), () => translate(inbox ? "公开文件夹" : "分享") + " · " + item.name);
   const access = () => !inbox
@@ -847,7 +851,7 @@ async function revokeShare(item) {
   if (!confirmed) return;
   await update(item, { share: false });
   if (location.hash === "#links") await refreshLinks();
-  notice(translate("已撤销「{name}」的链接", { name: item.name }));
+  notice(translate("已撤销「{name}」的链接", { name: item.name }), "info");
 }
 
 async function jumpToShareItem(item) {
@@ -961,7 +965,7 @@ $("links-purge-expired")?.addEventListener("click", action(async () => {
     await api(itemPath(item), { method: "PATCH", json: { share: false } });
     cleared += 1;
   }
-  notice(translate("已清理 {count} 条过期链接", { count: cleared }));
+  notice(translate("已清理 {count} 条过期链接", { count: cleared }), "info");
   await Promise.all([loadFolderTree(), refreshLinks()]);
 }));
 
@@ -994,8 +998,7 @@ function populateTokenFolderOptions(scope, selectedId = "", deletedName = "") {
 function openTokenDialog(record = null) {
   editingTokenId = record?.id ?? null;
   const form = $("token-form");
-  const errorEl = $("token-form-error");
-  if (errorEl) errorEl.hidden = true;
+  clearFormValidation(form, $("token-form-error"));
   localizeValue($("token-dialog-title"), () => translate(record ? "编辑 API 凭证" : "新建 API 凭证"));
   form.elements.namedItem("name").value = record?.name ?? "";
   const scope = record?.scope ?? "image";
@@ -1077,49 +1080,57 @@ async function refreshTokens() {
     info.append(head, meta);
 
     const actions = document.createElement("div");
-    actions.className = "row links-actions";
-    actions.append(
-      localizedButton("编辑", () => openTokenDialog(item)),
-      localizedButton("替换密钥", async () => {
+    actions.className = "row actions links-actions";
+    actions.append(localizedButton("编辑", () => openTokenDialog(item)));
+    const details = document.createElement("details");
+    const summary = document.createElement("summary");
+    summary.append(createMoreIcon(16));
+    localizeValue(summary, () => translate("更多操作"), "@aria-label");
+    const menu = document.createElement("div");
+    menu.className = "action-panel";
+    const rotateBtn = localizedButton("替换密钥", async () => {
+      const ok = await confirmAction({
+        title: "替换密钥",
+        message: translate("替换「{name}」的密钥？旧密钥将立即失效。", { name: item.name }),
+        confirmLabel: translate("替换密钥"),
+        danger: true
+      }, translate);
+      if (!ok) return;
+      const { token: newSecret } = await api(`/api/tokens/${item.id}/rotate`, { method: "POST" });
+      showTokenSecret(newSecret, "已替换凭证密钥（仅展示一次，旧密钥已失效）");
+      await refreshTokens();
+    });
+    const toggleBtn = localizedButton(item.status === "active" ? "作废" : "启用", async () => {
+      const nextStatus = item.status === "active" ? "revoked" : "active";
+      if (nextStatus === "revoked") {
         const ok = await confirmAction({
-          title: "替换密钥",
-          message: translate("替换「{name}」的密钥？旧密钥将立即失效。", { name: item.name }),
-          confirmLabel: translate("替换密钥"),
+          title: "确定作废凭证？",
+          message: translate("作废后使用该凭证的客户端（如 PicGo / Rclone）将立即被拒绝访问（可随时重新启用）。"),
+          confirmLabel: translate("作废"),
           danger: true
         }, translate);
         if (!ok) return;
-        const { token: newSecret } = await api(`/api/tokens/${item.id}/rotate`, { method: "POST" });
-        showTokenSecret(newSecret, "已替换凭证密钥（仅展示一次，旧密钥已失效）");
-        await refreshTokens();
-      }),
-      localizedButton(item.status === "active" ? "作废" : "启用", async () => {
-        const nextStatus = item.status === "active" ? "revoked" : "active";
-        if (nextStatus === "revoked") {
-          const ok = await confirmAction({
-            title: "确定作废凭证？",
-            message: translate("作废后使用该凭证的客户端（如 PicGo / Rclone）将立即被拒绝访问（可随时重新启用）。"),
-            confirmLabel: translate("作废"),
-            danger: true
-          }, translate);
-          if (!ok) return;
-        }
-        await api(`/api/tokens/${item.id}`, { method: "PATCH", json: { status: nextStatus } });
-        await refreshTokens();
-        notice(translate(nextStatus === "revoked" ? "已作废凭证「{name}」" : "已启用凭证「{name}」", { name: item.name }));
-      }),
-      localizedButton("删除", async () => {
-        const ok = await confirmAction({
-          title: "确定永久删除？",
-          message: translate("永久删除凭证「{name}」及其统计记录？", { name: item.name }),
-          confirmLabel: translate("永久删除"),
-          danger: true
-        }, translate);
-        if (!ok) return;
-        await api(`/api/tokens/${item.id}`, { method: "DELETE" });
-        await refreshTokens();
-      })
-    );
-    actions.lastElementChild.className = "danger";
+      }
+      await api(`/api/tokens/${item.id}`, { method: "PATCH", json: { status: nextStatus } });
+      await refreshTokens();
+      notice(translate(nextStatus === "revoked" ? "已作废凭证「{name}」" : "已启用凭证「{name}」", { name: item.name }), nextStatus === "revoked" ? "info" : "success");
+    });
+    const deleteBtn = localizedButton("删除", async () => {
+      const ok = await confirmAction({
+        title: "确定永久删除？",
+        message: translate("永久删除凭证「{name}」及其统计记录？", { name: item.name }),
+        confirmLabel: translate("永久删除"),
+        danger: true
+      }, translate);
+      if (!ok) return;
+      await api(`/api/tokens/${item.id}`, { method: "DELETE" });
+      await refreshTokens();
+    });
+    deleteBtn.className = "danger";
+    menu.append(rotateBtn, toggleBtn, deleteBtn);
+    details.append(summary, menu);
+    attachFloatingActionMenu(details, summary, menu);
+    actions.append(details);
     row.append(info, actions);
     return row;
   }));
@@ -1166,7 +1177,7 @@ async function remove(item, refreshAfter = true) {
   let message = translate("已从云盘移除 {count} 项", { count: removed });
   if (originalConfirmed) message += translate("，已确认清除 {count} 条原始消息", { count: originalConfirmed });
   if (originalUnconfirmed) message += translate("，{count} 条原始消息未确认删除，请到原位置检查", { count: originalUnconfirmed });
-  notice(message, originalUnconfirmed > 0);
+  notice(message, originalUnconfirmed > 0 ? "warning" : "success");
   if (refreshAfter) {
     if (item.kind === "folder") await loadFolderTree();
     await refresh();
@@ -1215,6 +1226,7 @@ async function runBatch(items, label, progressKey, operation) {
   const progressToast = toasts.show(
     translate(progressKey, { done: 0, total: items.length }),
     {
+      level: "info",
       duration: 0,
       actionLabel: translate("取消"),
       onAction: () => {
@@ -1240,7 +1252,10 @@ async function runBatch(items, label, progressKey, operation) {
     const summaryLine = cancelled
       ? translate("已取消剩余任务（已完成 {done}/{total} 项）", { done: completed, total: items.length })
       : translate(label, { done: completed, total: items.length });
-    notice([summaryLine, ...failures].join("\n"), failures.length > 0);
+    const batchLevel = failures.length > 0 && completed === 0
+      ? "error"
+      : (failures.length > 0 || cancelled ? "warning" : "success");
+    notice([summaryLine, ...failures].join("\n"), batchLevel);
     if (completed && items.some(item => item.kind === "folder")) await loadFolderTree();
     await refresh();
   } finally {
@@ -1254,7 +1269,7 @@ function openMoveDialog(items) {
   moveTargets = items;
   const blocked = new Set(items.filter(item => item.kind === "folder").map(item => item.id));
   const targets = [...folderIndex.values()].filter(folder => !folderPath(folder.id).some(item => blocked.has(item.id)));
-  $("batch-destination").replaceChildren(new Option(translate("根目录"), ""), ...targets.map(folder =>
+  $("batch-destination").replaceChildren(new Option("/", ""), ...targets.map(folder =>
     new Option("/" + folderPath(folder.id).map(item => item.name).join("/"), folder.id)));
   localizeValue($("batch-move-title"), () => items.length === 1 ? translate("移动到…") + " · " + items[0].name : translate("批量移动"));
   $("batch-move-dialog").showModal();
@@ -1443,7 +1458,7 @@ function renderItem(item, entries) {
             if (!ok) return;
           }
           await update(item, { image_blocked: next });
-          notice(translate(next ? "已阻断「{name}」的外链访问" : "已恢复「{name}」的外链访问", { name: item.name }));
+          notice(translate(next ? "已阻断「{name}」的外链访问" : "已恢复「{name}」的外链访问", { name: item.name }), next ? "info" : "success");
         }),
         localizedButton("重置短码", async () => {
           const ok = await confirmAction({
@@ -1480,7 +1495,7 @@ function renderItem(item, entries) {
         if (!ok) return;
       }
       await update(item, { image_host: next });
-      notice(translate(next ? "已开启「{name}」的图床权限" : "已关闭「{name}」的图床权限", { name: item.name }));
+      notice(translate(next ? "已开启「{name}」的图床权限" : "已关闭「{name}」的图床权限", { name: item.name }), next ? "success" : "info");
     }));
   }
   if (item.share_code) {
@@ -1571,24 +1586,33 @@ async function refresh(focus = null, folderTree = null) {
     return refresh();
   }
   const crumbs = $("breadcrumbs");
-  const root = localizedButton("根目录", goRoot);
-  moveTarget(root, null, translate("根目录"));
-  crumbs.replaceChildren(root);
-  for (const [index, folder] of folders.entries()) {
-    const crumb = button(folder.name, async () => {
-      folders = folders.slice(0, index + 1);
-      resetFilters();
-      await refresh();
-    });
-    moveTarget(crumb, folder.id, folder.name);
-    crumbs.append(" / ", crumb);
+  const atRoot = folders.length === 0 && !query && !tag;
+  crumbs.hidden = atRoot;
+  if (atRoot) {
+    crumbs.replaceChildren();
+  } else {
+    const root = button("/", goRoot);
+    root.setAttribute("aria-label", "/");
+    moveTarget(root, null, "/");
+    crumbs.replaceChildren(root);
+    for (const [index, folder] of folders.entries()) {
+      if (index > 0) crumbs.append(" / ");
+      const crumb = button(folder.name, async () => {
+        folders = folders.slice(0, index + 1);
+        resetFilters();
+        await refresh();
+      });
+      moveTarget(crumb, folder.id, folder.name);
+      crumbs.append(crumb);
+    }
+    if (query || tag) {
+      if (folders.length > 0) crumbs.append(" / ");
+      const label = document.createTextNode("");
+      localizeValue(label, () => translate("全局搜索"), "data");
+      crumbs.append(label);
+    }
+    crumbs.scrollLeft = crumbs.scrollWidth;
   }
-  if (query || tag) {
-    const label = document.createTextNode("");
-    localizeValue(label, () => " / " + translate("全局搜索"), "data");
-    crumbs.append(label);
-  }
-  crumbs.scrollLeft = crumbs.scrollWidth;
   const entries = $("entries");
   stopCovers?.disconnect();
   closeActiveActionMenu();
@@ -1651,7 +1675,7 @@ function setUploadBusy(busy) {
 async function uploadItems(items, parent = currentFolder()) {
   if (!token) return;
   if (uploading) {
-    notice(translate("正在上传其他文件，请等待当前批次完成。"));
+    notice(translate("正在上传其他文件，请等待当前批次完成。"), "warning");
     return;
   }
   const inImageHost = isImageHostFolder(parent);
@@ -1664,7 +1688,7 @@ async function uploadItems(items, parent = currentFolder()) {
   let completed = 0;
   let created = 0;
   let index = 0;
-  const feedback = createUploadFeedback($("upload-progress"), translate, {
+  const feedback = createUploadFeedback(null, translate, {
     onCancel: () => uploadAbort?.abort()
   });
   const ensurePath = uploadDirectories(parent, async (name, target) => {
@@ -1723,8 +1747,11 @@ async function uploadItems(items, parent = currentFolder()) {
     }
     const summary = [translate("已上传 {done}/{total} 个文件", { done: completed, total })];
     if (created) summary.push(translate("已创建 {count} 个文件夹", { count: created }));
-    notice([...summary, ...failures].join("\n"), failures.length > 0);
-    feedback.finish([...summary, ...failures.slice(0, 1)].join("\n"), failures.length > 0);
+    const uploadLevel = failures.length > 0 && completed === 0 && created === 0
+      ? "error"
+      : (failures.length > 0 || uploadAbort?.signal.aborted ? "warning" : "success");
+    notice([...summary, ...failures].join("\n"), uploadLevel);
+    feedback.finish();
     try {
       if (created) await loadFolderTree();
       if (completed || created) await refresh();
@@ -1822,7 +1849,7 @@ $("batch-move-form").addEventListener("submit", action(async event => {
   const source = moveTargets ?? batchItems();
   moveTargets = null;
   const items = source.filter(item => (item.parent_id ?? null) !== parent);
-  if (!items.length) return notice(translate("所选项目已在目标目录。"));
+  if (!items.length) return notice(translate("所选项目已在目标目录。"), "warning");
   await runBatch(items, "已移动 {done}/{total} 项", "正在移动 {done}/{total} 项…", item => api(itemPath(item), { method: "PATCH", json: { parent } }));
 }));
 
@@ -1844,19 +1871,37 @@ $("toggle-token-visibility")?.addEventListener("click", () => {
   localizeValue(btn, () => translate(showing ? "显示密钥" : "隐藏密钥"), "title");
 });
 
-$("login").addEventListener("submit", action(async (event) => {
+$("login").addEventListener("submit", async (event) => {
   event.preventDefault();
   const loginButton = event.submitter ?? $("login").querySelector("button:not(.password-toggle)");
   if (loginButton.disabled) return;
-  token = $("token").value.trim();
+  const tokenInput = $("token");
+  token = tokenInput.value.trim();
+  if (!token) {
+    setFieldInvalid(tokenInput, true);
+    notice(translate("请输入管理员密钥"), true);
+    tokenInput.focus();
+    return;
+  }
+  if (token.length < 8) {
+    setFieldInvalid(tokenInput, true);
+    notice(translate("管理员密钥至少 8 个字符。"), true);
+    tokenInput.focus();
+    return;
+  }
+  setFieldInvalid(tokenInput, false);
   notice();
   loginButton.disabled = true;
   try {
     await loggedIn();
+  } catch (error) {
+    setFieldInvalid(tokenInput, true);
+    notice(error.message, true);
+    tokenInput.focus();
   } finally {
     loginButton.disabled = false;
   }
-}));
+});
 $("logout").addEventListener("click", () => { loggedOut(); notice(); });
 $("manage-files").addEventListener("click", () => { location.hash = ""; });
 $("manage-links").addEventListener("click", () => { location.hash = "links"; });
@@ -1887,24 +1932,54 @@ $("close-token-secret").addEventListener("click", async () => {
 $("token-form").elements.namedItem("scope").addEventListener("change", (event) => {
   populateTokenFolderOptions(event.target.value, $("token-form").elements.namedItem("default_folder_id").value);
 });
-$("token-form").addEventListener("submit", action(async (event) => {
+$("token-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const form = event.target;
-  const scope = form.elements.namedItem("scope").value;
-  const webdav = form.elements.namedItem("webdav_access").value;
+  const nameField = form.elements.namedItem("name");
+  const scopeField = form.elements.namedItem("scope");
+  const webdavField = form.elements.namedItem("webdav_access");
+  const countField = form.elements.namedItem("daily_max_count");
+  const mibField = form.elements.namedItem("daily_max_mib");
   const errorEl = $("token-form-error");
-  if (scope === "none" && webdav === "none") {
-    if (errorEl) {
-      errorEl.textContent = translate("请至少启用一项上传 API 或 WebDAV 权限。");
-      errorEl.hidden = false;
-    }
+  clearFormValidation(form, errorEl);
+
+  const tokenName = nameField.value.trim();
+  if (!tokenName) {
+    setFieldInvalid(nameField, true);
+    setAlertBox(errorEl, translate("请输入凭证名称"), { error: true });
+    nameField.focus();
     return;
   }
-  if (errorEl) errorEl.hidden = true;
-  const countRaw = form.elements.namedItem("daily_max_count").value.trim();
-  const mibRaw = form.elements.namedItem("daily_max_mib").value.trim();
+  const scope = scopeField.value;
+  const webdav = webdavField.value;
+  if (scope === "none" && webdav === "none") {
+    setFieldInvalid(scopeField, true);
+    setFieldInvalid(webdavField, true);
+    setAlertBox(errorEl, translate("请至少启用一项上传 API 或 WebDAV 权限。"), { error: true });
+    return;
+  }
+  const countRaw = countField.value.trim();
+  if (countRaw) {
+    const countNum = Number(countRaw);
+    if (!Number.isInteger(countNum) || countNum < 1 || countNum > 1000000) {
+      setFieldInvalid(countField, true);
+      setAlertBox(errorEl, translate("每日上传次数上限须为 1–1000000 的整数或留空"), { error: true });
+      countField.focus();
+      return;
+    }
+  }
+  const mibRaw = mibField.value.trim();
+  if (mibRaw) {
+    const mibNum = Number(mibRaw);
+    if (!Number.isFinite(mibNum) || mibNum < 1 || mibNum > 1048576) {
+      setFieldInvalid(mibField, true);
+      setAlertBox(errorEl, translate("每日上传流量上限无效"), { error: true });
+      mibField.focus();
+      return;
+    }
+  }
   const payload = {
-    name: form.elements.namedItem("name").value.trim(),
+    name: tokenName,
     scope,
     webdav_access: webdav,
     default_folder_id: form.elements.namedItem("default_folder_id").value || null,
@@ -1922,10 +1997,13 @@ $("token-form").addEventListener("submit", action(async (event) => {
     }
     $("token-dialog").close();
     await refreshTokens();
+  } catch (error) {
+    setAlertBox(errorEl, error.message, { error: true });
+    if (error.message.includes("默认目录")) setFieldInvalid(form.elements.namedItem("default_folder_id"), true);
   } finally {
     $("save-token").disabled = false;
   }
-}));
+});
 $("admin-referer-btn").addEventListener("click", () => {
   const folder = folderIndex.get(currentFolder());
   if (folder) editRefererAllowlist(folder);
@@ -1940,9 +2018,11 @@ $("referer-inherit").addEventListener("change", (event) => {
   updateRefererPreview();
 });
 $("referer-allowlist-input").addEventListener("input", updateRefererPreview);
-$("referer-form").addEventListener("submit", action(async (event) => {
+$("referer-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   if (!refererFolder) return;
+  const errorEl = $("referer-form-error");
+  clearFormValidation(event.target, errorEl);
   const inherit = $("referer-inherit").checked;
   const raw = $("referer-allowlist-input").value;
   const allowlist = inherit ? null : raw.split(/[\s,，;]+/).map((s) => s.trim()).filter(Boolean);
@@ -1951,10 +2031,13 @@ $("referer-form").addEventListener("submit", action(async (event) => {
     await update(refererFolder, { referer_allowlist: allowlist });
     $("referer-dialog").close();
     notice(translate("已保存「{name}」的防盗链白名单", { name: refererFolder.name }));
+  } catch (error) {
+    setAlertBox(errorEl, error.message, { error: true });
+    setFieldInvalid($("referer-allowlist-input"), true);
   } finally {
     $("save-referer").disabled = false;
   }
-}));
+});
 $("share-image-host").addEventListener("change", () => {
   if (shareItem?.kind === "folder") {
     localizeValue($("share-description"), () => {
@@ -1967,9 +2050,11 @@ $("share-image-host").addEventListener("change", () => {
 });
 $("links-previous").addEventListener("click", action(async () => { linksPage -= 1; await refreshLinks(); }));
 $("links-next").addEventListener("click", action(async () => { linksPage += 1; await refreshLinks(); }));
-$("share-form").addEventListener("submit", action(async (event) => {
+$("share-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const item = shareItem;
+  const errorEl = $("share-form-error");
+  clearFormValidation(event.target, errorEl);
   const nextImageHost = item.kind === "folder" ? $("share-image-host").checked : undefined;
   if (item.kind === "folder" && item.image_host && !nextImageHost && item.share_code && !shareExpired(item)) {
     const ok = await confirmAction({
@@ -1990,10 +2075,12 @@ $("share-form").addEventListener("submit", action(async (event) => {
     $("share-dialog").close();
     if (location.hash === "#links") await refreshLinks();
     await copyShare({ ...item, ...link });
+  } catch (error) {
+    setAlertBox(errorEl, error.message, { error: true });
   } finally {
     $("save-share").disabled = false;
   }
-}));
+});
 $("toggle-image-host").addEventListener("click", action(async () => {
   const folder = folderIndex.get(currentFolder());
   if (!folder) return;
@@ -2008,7 +2095,7 @@ $("toggle-image-host").addEventListener("click", action(async () => {
     if (!ok) return;
   }
   await update(folder, { image_host: next });
-  notice(translate(next ? "已开启「{name}」的图床权限" : "已关闭「{name}」的图床权限", { name: folder.name }));
+  notice(translate(next ? "已开启「{name}」的图床权限" : "已关闭「{name}」的图床权限", { name: folder.name }), next ? "success" : "info");
 }));
 $("admin-pick-images").addEventListener("click", () => $("admin-image-input").click());
 $("admin-image-input").addEventListener("change", action(async (event) => {
@@ -2016,12 +2103,13 @@ $("admin-image-input").addEventListener("change", action(async (event) => {
   event.target.value = "";
   await upload(files);
 }));
-$("go-root").addEventListener("click", action(goRoot));
-$("root-toggle").addEventListener("click", () => {
-  const branch = $("folder-tree");
-  setBranchExpanded($("root-toggle"), branch, "", branch.hidden);
-});
-moveTarget($("go-root").parentElement, null, translate("根目录"));
+const directoryScroll = $("directory-scroll");
+directoryScroll?.addEventListener("click", action(async (event) => {
+  if ((event.target === directoryScroll || event.target === $("folder-tree")) && currentFolder()) {
+    await goRoot();
+  }
+}));
+if (directoryScroll) moveTarget(directoryScroll, null, "/", { ignoreClosest: ".tree-row" });
 document.addEventListener("click", (event) => {
   if (activeActionMenu && !activeActionMenu.details.contains(event.target)) {
     closeActiveActionMenu();
@@ -2153,6 +2241,7 @@ $("manager").addEventListener("drop", action(async (event) => {
 }));
 $("settings").addEventListener("click", () => {
   const form = $("settings-form");
+  clearFormValidation(form, $("settings-form-error"));
   for (const name of ["title", "description", "maxUploadMiB"]) form.elements.namedItem(name).value = config[name];
   $("settings-dialog").showModal();
 });
@@ -2160,15 +2249,39 @@ $("open-help").addEventListener("click", () => $("help-dialog").showModal());
 $("help-dialog").addEventListener("click", (event) => {
   if (event.target === $("help-dialog")) $("help-dialog").close();
 });
-$("settings-form").addEventListener("submit", action(async (event) => {
+$("settings-form").addEventListener("submit", async (event) => {
   event.preventDefault();
-  const form = new FormData(event.target);
-  const settings = Object.fromEntries(form);
-  settings.maxUploadMiB = Number(settings.maxUploadMiB);
-  applyConfig(await api("/api/config", { method: "PUT", json: settings }));
-  $("settings-dialog").close();
-  notice(translate("设置已保存。其他地区可能稍后更新。"));
-}));
+  const form = event.target;
+  const errorEl = $("settings-form-error");
+  clearFormValidation(form, errorEl);
+  const titleInput = form.elements.namedItem("title");
+  const maxInput = form.elements.namedItem("maxUploadMiB");
+  const title = titleInput.value.trim();
+  const maxUploadMiB = Number(maxInput.value);
+  if (!title || !Number.isInteger(maxUploadMiB) || maxUploadMiB < 1 || maxUploadMiB > 20) {
+    if (!title) setFieldInvalid(titleInput, true);
+    if (!Number.isInteger(maxUploadMiB) || maxUploadMiB < 1 || maxUploadMiB > 20) setFieldInvalid(maxInput, true);
+    setAlertBox(errorEl, translate("请填写站点名称，上传限制须为 1–20 MiB"), { error: true });
+    (!title ? titleInput : maxInput).focus();
+    return;
+  }
+  const submitBtn = form.querySelector("button.primary");
+  if (submitBtn) submitBtn.disabled = true;
+  try {
+    const payload = {
+      title,
+      description: form.elements.namedItem("description").value.trim(),
+      maxUploadMiB
+    };
+    applyConfig(await api("/api/config", { method: "PUT", json: payload }));
+    $("settings-dialog").close();
+    notice(translate("设置已保存。其他地区可能稍后更新。"));
+  } catch (error) {
+    setAlertBox(errorEl, error.message, { error: true });
+  } finally {
+    if (submitBtn) submitBtn.disabled = false;
+  }
+});
 for (const close of document.querySelectorAll("[data-close]")) {
   close.addEventListener("click", () => close.closest("dialog").close());
 }
