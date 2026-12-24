@@ -8,7 +8,7 @@ import { formatEntryDate, formatEntryKind, formatEntrySize, populateDisplayName,
 import { clearLocalizedValue, localizeDrive, localizeValue, translate } from "./drive-i18n.js";
 import { bindViewSwitch } from "./view-switch.js";
 import { createUploadFeedback, droppedItems, pastedFiles, selectedDirectoryItems, uploadDirectories, uploadFile } from "./uploads.js";
-import { createToastManager, promptInput } from "./ui-feedback.js";
+import { bindFilterDrawer, bindNoteDrawer, createToastManager, promptInput } from "./ui-feedback.js";
 
 const $ = (id) => document.getElementById(id);
 localizeDrive();
@@ -18,6 +18,8 @@ const form = $("inbox-form");
 const sortSelect = $("inbox-search").elements.sort;
 const note = $("inbox-note");
 const sendNote = $("inbox-send-note");
+const setInboxNoteOpen = bindNoteDrawer($("inbox-note-toggle"), $("inbox-note-panel"), note);
+bindFilterDrawer($("inbox-filter-toggle"), $("inbox-toolbar-filters"));
 const panel = $("inbox-panel");
 const input = $("inbox-files");
 const submit = $("inbox-submit");
@@ -511,6 +513,8 @@ async function loadFolder(target = folderCode, offsetPage = 0, historyMode, filt
   hasMore = data.hasMore;
   showMore(hasMore);
   form.hidden = isImageHost;
+  submit.hidden = isImageHost;
+  if (isImageHost) setInboxNoteOpen(false);
   $("inbox-search").hidden = false;
   setSidebarOpen(false);
 }
@@ -670,6 +674,7 @@ form.addEventListener("submit", async event => {
   if (await uploadItems([{ file, path: [] }])) {
     note.value = "";
     updateSendNote();
+    setInboxNoteOpen(false);
   }
 });
 
@@ -806,6 +811,17 @@ async function openSharedFolder() {
   }
 }
 
+async function loadBrandConfig() {
+  try {
+    const response = await fetch("/api/config", { credentials: "omit" });
+    if (!response.ok) return;
+    const { title } = await response.json();
+    const brandHeading = document.querySelector(".brand-title, .brand h1");
+    if (brandHeading && title) localizeValue(brandHeading, () => title === "云盘" ? translate("云盘") : title);
+  } catch {}
+}
+
+void loadBrandConfig();
 retry.addEventListener("click", openSharedFolder);
 if (folderCode) {
   void openSharedFolder();

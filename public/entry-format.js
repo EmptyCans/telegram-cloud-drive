@@ -103,15 +103,15 @@ function syncListDisplayNames(container, heading, list, isList) {
     }
     return;
   }
-  let listMaxWidth = 240;
+let listMaxWidth = 480;
   if (isList) {
     const headName = heading.firstElementChild;
     if (headName && getComputedStyle(heading).display === "grid") {
       const col2 = headName.getBoundingClientRect().width - 60;
-      if (col2 > 40) listMaxWidth = Math.min(240, Math.floor(col2));
+      if (col2 > 40) listMaxWidth = Math.floor(col2);
     } else {
       const firstParent = wraps[0].closest(".entry-title-wrap, .inbox-tile > .inbox-info");
-      if (firstParent?.clientWidth > 40) listMaxWidth = Math.min(240, firstParent.clientWidth);
+      if (firstParent?.clientWidth > 40) listMaxWidth = firstParent.clientWidth;
     }
   }
   const sampleButton = wraps[0].closest(".entry-title, .inbox-name") ?? wraps[0];

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light dark">
+  <meta name="color-scheme" content="light">
   <meta name="referrer" content="same-origin">
   <title>云盘</title>
   <link rel="icon" type="image/svg+xml" href="/logo.svg">
@@ -28,6 +28,23 @@
         <img class="brand-mark" src="/logo.svg" alt="" width="38" height="38">
         <div><h1 id="title">云盘</h1><p id="description" hidden></p></div>
       </a>
+      <nav id="account-actions" class="account-nav" aria-label="网盘管理" hidden>
+        <div class="account-nav-tabs">
+          <button id="manage-files" type="button" aria-label="文件管理" title="文件管理" aria-current="page"><span class="account-btn-label">文件</span></button>
+          <button id="manage-links" type="button" aria-label="链接管理" title="链接管理"><span class="account-btn-label">链接</span></button>
+          <button id="manage-tokens" type="button" aria-label="API 凭证" title="API 凭证"><span class="account-btn-label">凭证</span></button>
+        </div>
+        <div class="account-nav-utils">
+          <button id="settings" type="button" aria-label="设置" title="设置"><span class="icon icon-settings" aria-hidden="true"></span><span class="account-btn-label">设置</span></button>
+          <button id="open-help" type="button" aria-label="使用帮助" title="使用帮助">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 0 1 5 .5c0 1.5-2.5 2-2.5 3.5"/><path d="M12 17h.01"/>
+            </svg>
+            <span class="account-btn-label">帮助</span>
+          </button>
+          <button id="logout" type="button" aria-label="退出登录" title="退出登录"><span class="icon icon-logout" aria-hidden="true"></span><span class="account-btn-label">退出</span></button>
+        </div>
+      </nav>
       <div class="row header-actions">
         <a class="github-project" href="https://github.com/innboom/telegram-cloud-drive" target="_blank" rel="noopener noreferrer" aria-label="在 GitHub 查看项目" title="在 GitHub 查看项目"></a>
         <details class="notification-menu">
@@ -96,72 +113,65 @@
             <ul id="folder-tree" class="folder-tree"></ul>
           </div>
         </nav>
-        <nav id="account-actions" class="account-nav" aria-label="网盘管理" hidden>
-          <button id="manage-links" type="button" aria-label="链接管理" title="链接管理"><span class="icon icon-link" aria-hidden="true"></span><span class="account-btn-label">链接</span></button>
-          <button id="manage-tokens" type="button" aria-label="API 凭证" title="API 凭证">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <circle cx="7.5" cy="15.5" r="4.5"/><path d="m10.8 12.2 8.7-8.7M17 6l2.5 2.5M14.5 8.5l2 2"/>
-            </svg>
-            <span class="account-btn-label">凭证</span>
-          </button>
-          <button id="settings" type="button" aria-label="设置" title="设置"><span class="icon icon-settings" aria-hidden="true"></span><span class="account-btn-label">设置</span></button>
-          <button id="open-help" type="button" aria-label="使用帮助" title="使用帮助">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 0 1 5 .5c0 1.5-2.5 2-2.5 3.5"/><path d="M12 17h.01"/>
-            </svg>
-            <span class="account-btn-label">帮助</span>
-          </button>
-          <button id="logout" type="button" aria-label="退出登录" title="退出登录"><span class="icon icon-logout" aria-hidden="true"></span><span class="account-btn-label">退出</span></button>
-        </nav>
       </div>
       <div id="file-view" class="workspace">
-        <form id="search" class="row" role="search">
-          <button id="admin-tree-toggle" class="mobile-tree-toggle" type="button" aria-expanded="false">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h7l2 2h9v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
-            <span>目录</span>
-          </button>
-          <nav id="breadcrumbs" aria-label="目录路径" tabindex="0"></nav>
-          <div id="entry-view-switch" class="view-switch" role="group" aria-label="文件视图">
-            <button type="button" data-view="list" aria-pressed="true">列表</button>
-            <button type="button" data-view="grid" aria-pressed="false">网格</button>
+        <form id="search" role="search">
+          <div class="workspace-head">
+            <div class="workspace-head-main">
+              <button id="admin-tree-toggle" class="mobile-tree-toggle" type="button" aria-expanded="false">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h7l2 2h9v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+                <span>目录</span>
+              </button>
+              <nav id="breadcrumbs" aria-label="目录路径" tabindex="0"></nav>
+              <button id="toggle-image-host" type="button" aria-pressed="false" hidden>设为图床</button>
+            </div>
+            <div class="row workspace-head-actions">
+              <div id="entry-view-switch" class="view-switch" role="group" aria-label="文件视图">
+                <button type="button" data-view="list" aria-pressed="true">列表</button>
+                <button type="button" data-view="grid" aria-pressed="false">网格</button>
+              </div>
+              <button id="batch-toggle" type="button" aria-pressed="false">批量操作</button>
+              <button id="new-folder" class="mkdir-button" type="button" aria-label="新建文件夹" title="新建文件夹">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/>
+                  <path d="M12 10v6M9 13h6"/>
+                </svg>
+              </button>
+              <button id="choose-files" class="primary" type="button">上传文件</button>
+            </div>
           </div>
-          <label class="search-field"><span class="icon icon-search" aria-hidden="true"></span><input name="q" type="search" placeholder="全盘搜索文件或目录" aria-label="全盘搜索名称"></label>
-          <div class="row toolbar-filters">
-            <select name="sort" aria-label="排序">
-              <option value="created-desc">创建时间 · 最新</option>
-              <option value="created-asc">创建时间 · 最早</option>
-              <option value="name-asc">名称 · 升序</option>
-              <option value="name-desc">名称 · 降序</option>
-              <option value="size-desc">大小 · 从大到小</option>
-              <option value="size-asc">大小 · 从小到大</option>
-              <option value="views-desc">访问数 · 从多到少</option>
-              <option value="views-asc">访问数 · 从少到多</option>
-            </select>
-            <select id="file-type" name="type" aria-label="文件类型">
-              <option value="">全部类型</option>
-              <option value="folder">文件夹</option>
-              <option value="image">图片</option>
-              <option value="video">视频</option>
-              <option value="audio">音频</option>
-              <option value="pdf">PDF</option>
-              <option value="document">文档</option>
-              <option value="sheet">表格</option>
-              <option value="slides">演示文稿</option>
-              <option value="archive">压缩包</option>
-              <option value="code">代码和网页</option>
-              <option value="app">安装包</option>
-            </select>
-            <input name="tag" type="search" placeholder="筛选标签" aria-label="筛选标签">
+          <div class="row workspace-filters">
+            <label class="search-field"><span class="icon icon-search" aria-hidden="true"></span><input name="q" type="search" placeholder="全盘搜索文件或目录" aria-label="全盘搜索名称"></label>
+            <button id="admin-filter-toggle" class="mobile-filter-toggle" type="button" aria-expanded="false" aria-controls="admin-toolbar-filters">筛选</button>
+            <div id="admin-toolbar-filters" class="row toolbar-filters">
+              <select name="sort" aria-label="排序">
+                <option value="created-desc">创建时间 · 最新</option>
+                <option value="created-asc">创建时间 · 最早</option>
+                <option value="name-asc">名称 · 升序</option>
+                <option value="name-desc">名称 · 降序</option>
+                <option value="size-desc">大小 · 从大到小</option>
+                <option value="size-asc">大小 · 从小到大</option>
+                <option value="views-desc">访问数 · 从多到少</option>
+                <option value="views-asc">访问数 · 从少到多</option>
+              </select>
+              <select id="file-type" name="type" aria-label="文件类型">
+                <option value="">全部类型</option>
+                <option value="folder">文件夹</option>
+                <option value="image">图片</option>
+                <option value="video">视频</option>
+                <option value="audio">音频</option>
+                <option value="pdf">PDF</option>
+                <option value="document">文档</option>
+                <option value="sheet">表格</option>
+                <option value="slides">演示文稿</option>
+                <option value="archive">压缩包</option>
+                <option value="code">代码和网页</option>
+                <option value="app">安装包</option>
+              </select>
+              <input name="tag" type="search" placeholder="筛选标签" aria-label="筛选标签">
+            </div>
           </div>
-          <button id="toggle-image-host" type="button" aria-pressed="false" hidden>设为图床</button>
-          <button id="batch-toggle" type="button" aria-pressed="false">批量操作</button>
           <button type="submit" hidden></button>
-          <button id="new-folder" class="mkdir-button" type="button" aria-label="新建文件夹" title="新建文件夹">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/>
-              <path d="M12 10v6M9 13h6"/>
-            </svg>
-          </button>
         </form>
         <div id="search-active-banner" class="row search-active-banner" hidden>
           <span id="search-active-text"></span>
@@ -240,12 +250,12 @@
           <input id="directory-input" type="file" webkitdirectory multiple hidden>
           <div class="row upload-primary-bar">
             <div id="upload-options" class="row upload-actions-group">
-              <button id="choose-files" class="primary" type="button">上传文件</button>
               <button id="choose-directory" type="button">上传文件夹</button>
+              <button id="admin-note-toggle" type="button" aria-expanded="false" aria-controls="admin-note-panel">文本便签</button>
             </div>
             <span id="admin-upload-limit" class="upload-limit-hint"></span>
           </div>
-          <div class="upload-note">
+          <div id="admin-note-panel" class="upload-note" hidden>
             <textarea id="upload-note" rows="1" placeholder="输入文字保存为 .txt 文件" aria-label="输入文字保存为 .txt 文件"></textarea>
             <button id="send-note" type="submit" disabled>保存文本</button>
           </div>
@@ -267,6 +277,9 @@
             <option value="expired">仅过期</option>
             <option value="image">仅图床</option>
           </select>
+        </div>
+        <div class="list-heading links-heading" aria-hidden="true">
+          <span>分享路径与状态</span><span>操作</span>
         </div>
         <ul id="links-list" class="links-list"></ul>
         <p id="links-empty" hidden>暂无公开链接。</p>
@@ -290,11 +303,19 @@
             <button id="close-token-secret" type="button">关闭</button>
           </div>
         </div>
-        <p id="webdav-endpoint-info" class="image-api-dialog-note"></p>
+        <div id="webdav-bar" class="webdav-endpoint-bar">
+          <div class="webdav-endpoint-copy">
+            <strong class="webdav-label">WebDAV 挂载端点</strong>
+            <p class="webdav-hint">用户名任意（如 drive），密码填凭证或管理员密钥</p>
+          </div>
+          <div class="row webdav-endpoint-actions">
+            <code id="webdav-endpoint-url" class="image-api-url">/dav</code>
+            <button id="copy-webdav-url" type="button">复制地址</button>
+          </div>
+        </div>
         <ul id="tokens-list" class="links-list tokens-list"></ul>
         <div id="tokens-empty" class="empty-inline-state" hidden>
           <p>暂无 API 凭证。</p>
-          <button id="tokens-empty-create" class="primary" type="button">新建凭证</button>
         </div>
       </section>
     </section>

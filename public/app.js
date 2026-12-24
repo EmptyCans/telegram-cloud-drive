@@ -8,12 +8,14 @@ import { formatEntryDate, entryExtension, formatEntryKind, formatEntrySize, popu
 import { bindViewSwitch } from "./view-switch.js";
 import { createUploadFeedback, droppedItems, pastedFiles, selectedDirectoryItems, uploadDirectories, uploadFile } from "./uploads.js";
 import { bindImageApiBar, bindWebpToggle, compressImageForUpload, copyLinkText, directImageAddress, formatImageLinks, isHostableImageFile } from "./image-bed.js";
-import { choiceDialog, confirmAction, createToastManager, editTagsDialog, promptInput } from "./ui-feedback.js";
+import { bindFilterDrawer, bindNoteDrawer, choiceDialog, confirmAction, createCloseIcon, createMoreIcon, createToastManager, editTagsDialog, promptInput } from "./ui-feedback.js";
 
 const $ = (id) => document.getElementById(id);
 const uploadForm = $("upload-form");
 const uploadNote = $("upload-note");
 const sendNote = $("send-note");
+const setAdminNoteOpen = bindNoteDrawer($("admin-note-toggle"), $("admin-note-panel"), uploadNote);
+bindFilterDrawer($("admin-filter-toggle"), $("admin-toolbar-filters"));
 const searchForm = $("search");
 localizeDrive();
 const toasts = createToastManager(translate);
@@ -96,6 +98,47 @@ function positionFloatingActionMenu(entry) {
     : Math.max(8, summaryRect.top - menuRect.height - 6);
   menu.style.left = `${Math.round(left)}px`;
   menu.style.top = `${Math.round(top)}px`;
+}
+
+/**
+ * Attaches shared floating positioning, Esc/keyboard arrow navigation, and close behavior to row menus.
+ */
+function attachFloatingActionMenu(details, summary, menu) {
+  const actionEntry = { details, summary, menu };
+  details.addEventListener("toggle", () => {
+    if (details.open) {
+      if (activeActionMenu && activeActionMenu !== actionEntry) closeActiveActionMenu();
+      activeActionMenu = actionEntry;
+      positionFloatingActionMenu(actionEntry);
+      queueMicrotask(() => {
+        if (details.open) menu.querySelector(":is(button, a):not(:disabled)")?.focus({ preventScroll: true });
+      });
+    } else {
+      restoreActionMenu(actionEntry);
+    }
+  });
+  menu.addEventListener("keydown", (event) => {
+    const itemsList = [...menu.querySelectorAll(":is(button, a):not(:disabled)")];
+    if (!itemsList.length) return;
+    const idx = itemsList.indexOf(document.activeElement);
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      itemsList[(idx + 1) % itemsList.length].focus();
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      itemsList[(idx - 1 + itemsList.length) % itemsList.length].focus();
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      itemsList[0].focus();
+    } else if (event.key === "End") {
+      event.preventDefault();
+      itemsList.at(-1).focus();
+    }
+  });
+  menu.addEventListener("click", () => {
+    const stillInMenu = menu.contains(document.activeElement);
+    closeActiveActionMenu(stillInMenu);
+  });
 }
 
 const dropZone = $("drop-zone");
@@ -215,6 +258,8 @@ function loggedOut() {
   hideAdminTooltip();
   $("admin-image-bar").hidden = true;
   $("toggle-image-host").hidden = true;
+  $("choose-files").hidden = false;
+  setAdminNoteOpen(false);
   $("entries").replaceChildren();
   $("folder-tree").replaceChildren();
   $("notices").replaceChildren();
@@ -239,6 +284,16 @@ function loggedOut() {
   $("login").hidden = false;
 }
 
+function syncWorkspaceNav(view) {
+  const tabs = [["manage-files", "files"], ["manage-links", "links"], ["manage-tokens", "tokens"]];
+  for (const [id, name] of tabs) {
+    const el = $(id);
+    if (!el) continue;
+    if (view === name) el.setAttribute("aria-current", "page");
+    else el.removeAttribute("aria-current");
+  }
+}
+
 async function loggedIn(optimistic = false) {
   const view = location.hash === "#links" ? "links" : location.hash === "#tokens" ? "tokens" : "files";
   function revealManager() {
@@ -249,6 +304,7 @@ async function loggedIn(optimistic = false) {
     $("file-view").hidden = view !== "files";
     $("links-view").hidden = view !== "links";
     $("tokens-view").hidden = view !== "tokens";
+    syncWorkspaceNav(view);
     $("manager").hidden = $("account-actions").hidden = false;
   }
   if (optimistic) {
@@ -397,6 +453,7 @@ function updateImageHostToolbar() {
   if (!activeId || query || tag) {
     toggle.hidden = true;
     bar.hidden = true;
+    $("choose-files").hidden = false;
     return;
   }
   const folder = folderIndex.get(activeId);
@@ -408,6 +465,7 @@ function updateImageHostToolbar() {
   toggle.setAttribute("aria-pressed", String(enabled));
   localizeValue(toggle, () => translate(inherited ? "随上级图床" : direct ? "关闭图床" : "设为图床"));
   bar.hidden = !enabled;
+  $("choose-files").hidden = enabled;
   if (enabled && folder) {
     const apiInfo = folderImageApiInfo(folder);
     updateAdminApiBar(apiInfo);
@@ -616,7 +674,7 @@ function renameInline(item, title) {
   const cancelBtn = document.createElement("button");
   cancelBtn.type = "button";
   cancelBtn.className = "rename-cancel";
-  cancelBtn.textContent = "×";
+  cancelBtn.append(createCloseIcon(13));
   localizeValue(cancelBtn, () => translate("取消"), "@aria-label");
   editor.append(cancelBtn);
 
@@ -835,21 +893,35 @@ function renderFilteredLinks() {
     ) + " · " + shareStatus(item));
     text.append(name, status);
     const actions = document.createElement("div");
-    actions.className = "row links-actions";
+    actions.className = "row actions links-actions";
+    if (!shareExpired(item)) {
+      actions.append(localizedButton("复制链接", () => copyShare(item)));
+    }
+    const details = document.createElement("details");
+    const summary = document.createElement("summary");
+    summary.append(createMoreIcon(16));
+    localizeValue(summary, () => translate("更多操作"), "@aria-label");
+    const menu = document.createElement("div");
+    menu.className = "action-panel";
     if (!shareExpired(item)) {
       const open = document.createElement("a");
       open.href = shareAddress(item);
       open.target = "_blank";
       open.rel = "noopener noreferrer";
       localizeValue(open, () => translate("打开分享"));
-      actions.append(open, localizedButton("复制链接", () => copyShare(item)));
+      menu.append(open);
       if (item.kind === "folder" && item.image_host) {
-        actions.append(localizedButton("复制 API", () =>
+        menu.append(localizedButton("复制 API", () =>
           copyLinkText(`${location.origin}/api/image/${item.id}`, (msg) => notice(msg), "已复制图床 API 地址")
         ));
       }
     }
-    actions.append(localizedButton("修改有效期", () => editShare(item)), localizedButton("撤销", () => revokeShare(item)));
+    const revokeBtn = localizedButton("撤销", () => revokeShare(item));
+    revokeBtn.className = "danger";
+    menu.append(localizedButton("修改有效期", () => editShare(item)), revokeBtn);
+    details.append(summary, menu);
+    attachFloatingActionMenu(details, summary, menu);
+    actions.append(details);
     row.append(text, actions);
     return row;
   }));
@@ -939,9 +1011,8 @@ function openTokenDialog(record = null) {
 
 async function refreshTokens() {
   const sequence = ++tokensListing;
-  localizeValue($("webdav-endpoint-info"), () => translate("WebDAV 挂载地址：{url}（用户名任意如 drive，密码填凭证密钥或管理员密钥；绑定默认目录时仅可访问该目录）", {
-    url: `${location.origin}/dav`
-  }));
+  const endpointEl = $("webdav-endpoint-url");
+  if (endpointEl) endpointEl.textContent = `${location.origin}/dav`;
   const { tokens, today_utc: todayUtc } = await api("/api/tokens");
   if (sequence !== tokensListing) return;
   tokenRecords = tokens;
@@ -1061,6 +1132,7 @@ async function showWorkspaceView() {
   $("file-view").hidden = view !== "files";
   $("links-view").hidden = view !== "links";
   $("tokens-view").hidden = view !== "tokens";
+  syncWorkspaceNav(view);
   if (view === "links") {
     linksPage = 0;
     await Promise.all([loadFolderTree(), refreshLinks()]);
@@ -1326,7 +1398,7 @@ function renderItem(item, entries) {
   actions.className = "row actions";
   const details = document.createElement("details");
   const summary = document.createElement("summary");
-  summary.textContent = "•••";
+  summary.append(createMoreIcon(16));
   localizeValue(summary, () => translate("更多操作"), "@aria-label");
   const menu = document.createElement("div");
   menu.className = "action-panel";
@@ -1446,41 +1518,7 @@ function renderItem(item, entries) {
   zone.className = "entry-name-zone";
   zone.setAttribute("aria-hidden", "true");
   menu.lastElementChild.className = "danger";
-  const actionEntry = { details, summary, menu };
-  details.addEventListener("toggle", () => {
-    if (details.open) {
-      if (activeActionMenu && activeActionMenu !== actionEntry) closeActiveActionMenu();
-      activeActionMenu = actionEntry;
-      positionFloatingActionMenu(actionEntry);
-      queueMicrotask(() => {
-        if (details.open) menu.querySelector("button:not(:disabled)")?.focus({ preventScroll: true });
-      });
-    } else {
-      restoreActionMenu(actionEntry);
-    }
-  });
-  menu.addEventListener("keydown", (event) => {
-    const itemsList = [...menu.querySelectorAll("button:not(:disabled)")];
-    if (!itemsList.length) return;
-    const idx = itemsList.indexOf(document.activeElement);
-    if (event.key === "ArrowDown") {
-      event.preventDefault();
-      itemsList[(idx + 1) % itemsList.length].focus();
-    } else if (event.key === "ArrowUp") {
-      event.preventDefault();
-      itemsList[(idx - 1 + itemsList.length) % itemsList.length].focus();
-    } else if (event.key === "Home") {
-      event.preventDefault();
-      itemsList[0].focus();
-    } else if (event.key === "End") {
-      event.preventDefault();
-      itemsList.at(-1).focus();
-    }
-  });
-  menu.addEventListener("click", () => {
-    const stillInMenu = menu.contains(document.activeElement);
-    closeActiveActionMenu(stillInMenu);
-  });
+  attachFloatingActionMenu(details, summary, menu);
   actions.append(details);
   li.append(zone, tile, name, actions);
   li.classList.add("entry-openable");
@@ -1713,6 +1751,7 @@ uploadForm.addEventListener("submit", action(async event => {
   if (await upload([file])) {
     uploadNote.value = "";
     updateSendNote();
+    setAdminNoteOpen(false);
   }
 }));
 
@@ -1819,13 +1858,17 @@ $("login").addEventListener("submit", action(async (event) => {
   }
 }));
 $("logout").addEventListener("click", () => { loggedOut(); notice(); });
+$("manage-files").addEventListener("click", () => { location.hash = ""; });
 $("manage-links").addEventListener("click", () => { location.hash = "links"; });
 $("manage-tokens").addEventListener("click", () => { location.hash = "tokens"; });
 $("back-to-files").addEventListener("click", () => { location.hash = ""; });
 $("back-from-tokens").addEventListener("click", () => { location.hash = ""; });
 window.addEventListener("hashchange", action(showWorkspaceView));
 $("create-token").addEventListener("click", () => openTokenDialog(null));
-$("tokens-empty-create")?.addEventListener("click", () => openTokenDialog(null));
+$("copy-webdav-url")?.addEventListener("click", () => {
+  const davUrl = $("webdav-endpoint-url")?.textContent || `${location.origin}/dav`;
+  void copyLinkText(davUrl, (msg) => notice(msg), "已复制 WebDAV 地址");
+});
 $("copy-token-secret").addEventListener("click", () => {
   const secret = $("token-secret-value").value;
   if (secret) void copyLinkText(secret, (msg) => notice(msg), "已复制凭证密钥");

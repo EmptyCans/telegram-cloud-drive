@@ -203,8 +203,8 @@ loadPreview().catch((error) => {
   if (!embedded) {
     errorActions.replaceChildren();
     if (error.adminLink) addActionLink(errorActions, "/admin", "管理后台");
-    addActionLink(errorActions, "/", "返回首页");
-    errorActions.hidden = false;
+    if (topbar.hidden) addActionLink(errorActions, "/", "返回首页");
+    errorActions.hidden = errorActions.childElementCount === 0;
   }
   showStatusContainer(true);
 });

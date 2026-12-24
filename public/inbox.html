@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light dark">
+  <meta name="color-scheme" content="light">
   <meta name="referrer" content="same-origin">
   <title>公开文件夹</title>
   <link rel="icon" type="image/svg+xml" href="/logo.svg">
@@ -80,49 +80,59 @@
         <div id="inbox-folder-loading" class="inbox-folder-loading" role="status" hidden>
           <span>正在打开文件夹…</span>
         </div>
-        <form id="inbox-search" class="row inbox-toolbar" role="search" hidden>
-          <button id="inbox-tree-toggle" class="mobile-tree-toggle" type="button" aria-controls="inbox-sidebar" aria-expanded="false" hidden>
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h7l2 2h9v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
-            <span>目录</span>
-          </button>
-          <nav class="inbox-breadcrumbs" aria-label="目录路径">
-            <ol id="inbox-path"><li class="inbox-title-item"><h1 id="inbox-title" aria-current="location">公开文件夹</h1><small id="inbox-mode-badge" class="sharing-badge is-image-host" hidden>公开图床</small></li></ol>
-          </nav>
-          <div id="inbox-view-switch" class="view-switch" role="group" aria-label="文件视图">
-            <button type="button" data-view="list" aria-pressed="false">列表</button>
-            <button type="button" data-view="grid" aria-pressed="true">网格</button>
+        <form id="inbox-search" class="inbox-toolbar" role="search" hidden>
+          <div class="workspace-head">
+            <div class="workspace-head-main">
+              <button id="inbox-tree-toggle" class="mobile-tree-toggle" type="button" aria-controls="inbox-sidebar" aria-expanded="false" hidden>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h7l2 2h9v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+                <span>目录</span>
+              </button>
+              <nav class="inbox-breadcrumbs" aria-label="目录路径">
+                <ol id="inbox-path"><li class="inbox-title-item"><h1 id="inbox-title" aria-current="location">公开文件夹</h1><small id="inbox-mode-badge" class="sharing-badge is-image-host" hidden>公开图床</small></li></ol>
+              </nav>
+            </div>
+            <div class="row workspace-head-actions">
+              <div id="inbox-view-switch" class="view-switch" role="group" aria-label="文件视图">
+                <button type="button" data-view="list" aria-pressed="false">列表</button>
+                <button type="button" data-view="grid" aria-pressed="true">网格</button>
+              </div>
+              <button id="inbox-mkdir" class="mkdir-button" type="button" aria-label="新建文件夹" title="新建文件夹">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/>
+                  <path d="M12 10v6M9 13h6"/>
+                </svg>
+              </button>
+              <button id="inbox-submit" class="primary" type="button" hidden>上传文件</button>
+            </div>
           </div>
-          <label class="search-field"><span class="icon icon-search" aria-hidden="true"></span><input id="inbox-query" type="search" placeholder="搜索当前目录" aria-label="搜索当前目录" maxlength="120"></label>
-          <div class="row toolbar-filters">
-            <select name="sort" aria-label="排序">
-              <option value="created-desc">创建时间 · 最新</option>
-              <option value="created-asc">创建时间 · 最早</option>
-              <option value="name-asc">名称 · 升序</option>
-              <option value="name-desc">名称 · 降序</option>
-              <option value="size-desc">大小 · 从大到小</option>
-              <option value="size-asc">大小 · 从小到大</option>
-            </select>
-            <select id="inbox-type" name="type" aria-label="文件类型">
-              <option value="">全部类型</option>
-              <option value="folder">文件夹</option>
-              <option value="image">图片</option>
-              <option value="video">视频</option>
-              <option value="audio">音频</option>
-              <option value="pdf">PDF</option>
-              <option value="document">文档</option>
-              <option value="sheet">表格</option>
-              <option value="slides">演示文稿</option>
-              <option value="archive">压缩包</option>
-              <option value="code">代码和网页</option>
-              <option value="app">安装包</option>
-            </select>
+          <div class="row workspace-filters">
+            <label class="search-field"><span class="icon icon-search" aria-hidden="true"></span><input id="inbox-query" type="search" placeholder="搜索当前目录" aria-label="搜索当前目录" maxlength="120"></label>
+            <button id="inbox-filter-toggle" class="mobile-filter-toggle" type="button" aria-expanded="false" aria-controls="inbox-toolbar-filters">筛选</button>
+            <div id="inbox-toolbar-filters" class="row toolbar-filters">
+              <select name="sort" aria-label="排序">
+                <option value="created-desc">创建时间 · 最新</option>
+                <option value="created-asc">创建时间 · 最早</option>
+                <option value="name-asc">名称 · 升序</option>
+                <option value="name-desc">名称 · 降序</option>
+                <option value="size-desc">大小 · 从大到小</option>
+                <option value="size-asc">大小 · 从小到大</option>
+              </select>
+              <select id="inbox-type" name="type" aria-label="文件类型">
+                <option value="">全部类型</option>
+                <option value="folder">文件夹</option>
+                <option value="image">图片</option>
+                <option value="video">视频</option>
+                <option value="audio">音频</option>
+                <option value="pdf">PDF</option>
+                <option value="document">文档</option>
+                <option value="sheet">表格</option>
+                <option value="slides">演示文稿</option>
+                <option value="archive">压缩包</option>
+                <option value="code">代码和网页</option>
+                <option value="app">安装包</option>
+              </select>
+            </div>
           </div>
-          <button id="inbox-mkdir" class="mkdir-button" type="button" aria-label="新建文件夹" title="新建文件夹">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/>
-              <path d="M12 10v6M9 13h6"/>
-            </svg>
-          </button>
         </form>
         <p id="inbox-image-host-notice" class="inbox-readonly-note" hidden>此图床目录对访客仅开放浏览与下载，禁止上传或提取外链。</p>
         <div id="inbox-status-banner" class="inbox-inline-status" hidden>
@@ -148,12 +158,12 @@
           <input id="inbox-directory" type="file" webkitdirectory multiple hidden>
           <div class="row upload-primary-bar">
             <div id="inbox-upload-options" class="row upload-actions-group">
-              <button id="inbox-submit" class="primary" type="button">上传文件</button>
               <button id="inbox-choose-directory" type="button">上传文件夹</button>
+              <button id="inbox-note-toggle" type="button" aria-expanded="false" aria-controls="inbox-note-panel">文本便签</button>
             </div>
             <span id="inbox-upload-limit" class="upload-limit-hint" hidden></span>
           </div>
-          <div class="upload-note">
+          <div id="inbox-note-panel" class="upload-note" hidden>
             <textarea id="inbox-note" rows="1" placeholder="输入文字保存为 .txt 文件" aria-label="输入文字保存为 .txt 文件"></textarea>
             <button id="inbox-send-note" type="submit" disabled>保存文本</button>
           </div>

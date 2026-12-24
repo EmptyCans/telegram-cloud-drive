@@ -375,7 +375,7 @@ export function editTagsDialog({
         const remove = document.createElement("button");
         remove.type = "button";
         remove.setAttribute("aria-label", translate("删除"));
-        remove.textContent = "×";
+        remove.append(createCloseIcon(12));
         remove.addEventListener("click", () => {
           current.splice(index, 1);
           showError("");
@@ -461,4 +461,70 @@ export async function copyTextSafely(text, notify, labelKey, translate) {
       confirmLabel: translate("完成")
     }, translate);
   }
+}
+
+/**
+ * Toggles an expandable inline drawer panel cleanly with ARIA state.
+ */
+export function bindNoteDrawer(toggle, panel, textarea) {
+  if (!toggle || !panel) return () => {};
+  const setOpen = (open) => {
+    panel.hidden = !open;
+    toggle.setAttribute("aria-expanded", String(open));
+    if (open && textarea) queueMicrotask(() => textarea.focus());
+  };
+  toggle.addEventListener("click", () => setOpen(panel.hidden));
+  return setOpen;
+}
+
+/**
+ * Toggles a mobile secondary filter container via class state while leaving desktop visible.
+ */
+export function bindFilterDrawer(toggle, container) {
+  if (!toggle || !container) return () => {};
+  const setOpen = (open) => {
+    container.classList.toggle("is-filter-open", open);
+    toggle.setAttribute("aria-expanded", String(open));
+  };
+  toggle.addEventListener("click", () => setOpen(!container.classList.contains("is-filter-open")));
+  return setOpen;
+}
+
+/**
+ * Creates a uniform-stroke close SVG icon (replaces text glyphs).
+ */
+export function createCloseIcon(size = 13) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("width", String(size));
+  svg.setAttribute("height", String(size));
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "2");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  path.setAttribute("d", "M18 6 6 18M6 6l12 12");
+  svg.append(path);
+  return svg;
+}
+
+/**
+ * Creates a uniform horizontal overflow dots SVG icon (replaces text glyphs).
+ */
+export function createMoreIcon(size = 16) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("width", String(size));
+  svg.setAttribute("height", String(size));
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "currentColor");
+  svg.setAttribute("aria-hidden", "true");
+  for (const cx of [5, 12, 19]) {
+    const dot = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+    dot.setAttribute("cx", String(cx));
+    dot.setAttribute("cy", "12");
+    dot.setAttribute("r", "1.75");
+    svg.append(dot);
+  }
+  return svg;
 }

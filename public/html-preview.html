@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light dark">
+  <meta name="color-scheme" content="light">
   <meta name="referrer" content="same-origin">
   <title>文件预览</title>
   <link rel="icon" type="image/svg+xml" href="/logo.svg">
@@ -18,15 +18,23 @@
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      padding: 10px clamp(14px, 3vw, 28px);
+      padding: 10px clamp(16px, 3vw, 32px);
       border-bottom: 1px solid var(--border);
       background: var(--surface);
     }
+    .preview-topbar-lead {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+    .preview-topbar-lead .brand-mark { width: 32px; height: 32px; border-radius: 8px; }
     .preview-topbar-title {
       min-width: 0;
       margin: 0;
-      font-size: 15px;
-      font-weight: 650;
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: -0.015em;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
@@ -35,10 +43,10 @@
     .preview-topbar-actions a {
       display: inline-flex;
       align-items: center;
-      min-height: 36px;
-      padding: 6px 12px;
+      min-height: 34px;
+      padding: 5px 12px;
       border: 1px solid var(--border);
-      border-radius: 9px;
+      border-radius: 8px;
       background: var(--surface);
       color: var(--text);
       font-size: 13px;
@@ -46,7 +54,8 @@
       text-decoration: none;
     }
     .preview-topbar-actions a:hover { border-color: var(--hover-border); background: var(--hover); }
-    .preview-topbar-actions a.primary-link { color: #ffffff; background: var(--primary-gradient); border-color: transparent; }
+    .preview-topbar-actions a.primary-link { color: #ffffff; background: var(--primary); border-color: var(--primary); }
+    .preview-topbar-actions a.primary-link:hover { background: var(--primary-hover); border-color: var(--primary-hover); }
     .preview-status-wrap:not([hidden]) {
       display: grid;
       place-content: center;
@@ -108,7 +117,12 @@
 </head>
 <body>
   <header id="preview-topbar" class="preview-topbar" hidden>
-    <h1 id="preview-file-title" class="preview-topbar-title">文件预览</h1>
+    <div class="preview-topbar-lead">
+      <a class="brand-link" href="/" aria-label="返回首页">
+        <img class="brand-mark" src="/logo.svg" alt="" width="32" height="32">
+      </a>
+      <h1 id="preview-file-title" class="preview-topbar-title">文件预览</h1>
+    </div>
     <div class="preview-topbar-actions">
       <a id="preview-file-download" class="primary-link" href="#" hidden>下载原文件</a>
       <a href="/">返回首页</a>
