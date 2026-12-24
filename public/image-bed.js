@@ -1,5 +1,6 @@
 import { previewType } from "./media-types.js";
 import { localizeValue, translate } from "./drive-i18n.js";
+import { copyTextSafely } from "./ui-feedback.js";
 
 const hostableImages = new Set(["image/jpeg", "image/png", "image/gif", "image/webp", "image/avif"]);
 const mimeExtensions = new Map([
@@ -46,12 +47,7 @@ export function formatImageLinks(url, name = "image") {
 }
 
 export async function copyLinkText(text, notify, labelKey = "已复制图片直链") {
-  try {
-    await navigator.clipboard.writeText(text);
-    notify?.(translate(labelKey));
-  } catch {
-    prompt(translate("复制图片外链"), text);
-  }
+  await copyTextSafely(text, notify, labelKey, translate);
 }
 
 async function isAnimatedWebp(file) {
@@ -177,6 +173,9 @@ function ensureApiDialog() {
   curlBlock.append(curlHead, curlPre);
 
   apiDialog.append(header, note, urlBlock, picgoBlock, curlBlock);
+  apiDialog.addEventListener("click", (event) => {
+    if (event.target === apiDialog) apiDialog.close();
+  });
   document.body.append(apiDialog);
 
   apiDialog._update = (notify) => {

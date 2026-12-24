@@ -1,5 +1,5 @@
 import { isDocumentPreview, previewType } from "./media-types.js";
-import { entryExtension, formatEntryKind, formatEntrySize } from "./entry-format.js";
+import { formatEntryKind, formatEntrySize } from "./entry-format.js";
 import { clearLocalizedValue, localizeValue } from "./drive-i18n.js";
 
 export function createMediaPreview(dialog, { load, download, address, openTab, translate }) {
@@ -30,10 +30,7 @@ export function createMediaPreview(dialog, { load, download, address, openTab, t
     const controller = new AbortController();
     request = controller;
     const { item, type } = items[index];
-    const extension = entryExtension(item.name);
-    title.textContent = extension
-      ? item.name.slice(0, -extension.length - 1) + " " + extension.toUpperCase()
-      : item.name;
+    title.textContent = item.name;
     title.title = item.name;
     localizeValue(details, () => [translate(formatEntryKind(item)), Number.isFinite(item.size) ? formatEntrySize(item.size) : ""]
       .filter(Boolean).join(" · "));
@@ -97,9 +94,12 @@ export function createMediaPreview(dialog, { load, download, address, openTab, t
       status.textContent = error.message;
     }
   });
-  dialog.querySelector("[data-preview-download]").addEventListener("click", async () => {
+  const downloadButton = dialog.querySelector("[data-preview-download]");
+  downloadButton.addEventListener("click", async () => {
+    if (downloadButton.disabled) return;
     const selected = items[index];
     const current = request;
+    downloadButton.disabled = true;
     try {
       await download(selected.item);
     } catch (error) {
@@ -107,14 +107,19 @@ export function createMediaPreview(dialog, { load, download, address, openTab, t
         clearLocalizedValue(status);
         status.textContent = error.message;
       }
+    } finally {
+      downloadButton.disabled = false;
     }
+  });
+  dialog.addEventListener("click", (event) => {
+    if (event.target === dialog) dialog.close();
   });
   dialog.addEventListener("close", () => { if (!dialog.open) clear(); });
   document.addEventListener("keydown", (event) => {
     if (!dialog.open || event.altKey || event.ctrlKey || event.metaKey) return;
-    if (["ArrowLeft", "ArrowUp", "ArrowRight", "ArrowDown"].includes(event.key)) {
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
       event.preventDefault();
-      show(index + (["ArrowLeft", "ArrowUp"].includes(event.key) ? -1 : 1));
+      show(index + (event.key === "ArrowLeft" ? -1 : 1));
     }
   });
 

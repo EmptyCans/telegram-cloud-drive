@@ -5,12 +5,14 @@ import { previewType } from "./media-types.js";
 import { observeCovers } from "./media-covers.js";
 import { fileIcon } from "./file-icons.js";
 import { formatEntryDate, formatEntryKind, formatEntrySize, populateDisplayName, bindNameTooltip, bindListActionsSync } from "./entry-format.js";
-import { clearLocalizedValue, language, localizeDrive, localizeValue, translate } from "./drive-i18n.js";
+import { clearLocalizedValue, localizeDrive, localizeValue, translate } from "./drive-i18n.js";
 import { bindViewSwitch } from "./view-switch.js";
 import { createUploadFeedback, droppedItems, pastedFiles, selectedDirectoryItems, uploadDirectories, uploadFile } from "./uploads.js";
+import { createToastManager, promptInput } from "./ui-feedback.js";
 
 const $ = (id) => document.getElementById(id);
 localizeDrive();
+const toasts = createToastManager(translate);
 let folderCode = folderCodeFromPath(location.pathname);
 const form = $("inbox-form");
 const sortSelect = $("inbox-search").elements.sort;
@@ -23,7 +25,17 @@ const directoryInput = $("inbox-directory");
 const chooseDirectory = $("inbox-choose-directory");
 const mkdir = $("inbox-mkdir");
 const status = $("inbox-status");
+const statusBanner = $("inbox-status-banner");
+const statusActions = $("inbox-status-actions");
+const inboxNotices = $("inbox-notices");
 const modeBadge = $("inbox-mode-badge");
+const imageHostNotice = $("inbox-image-host-notice");
+const uploadLimit = $("inbox-upload-limit");
+const sidebar = $("inbox-sidebar");
+const treeToggle = $("inbox-tree-toggle");
+const treeClose = $("inbox-tree-close");
+const emptyWrap = $("inbox-empty-wrap");
+const emptyActions = $("inbox-empty-actions");
 const pageSize = 50;
 let page = 0;
 let visibleEntries = [];
@@ -35,8 +47,49 @@ let query = "";
 let fileType = "";
 let sort = sortSelect.value;
 let navigating = false;
+let loadingMore = false;
 let searchTimer;
 let treeSnapshot;
+let uploadAbort = null;
+
+function setSidebarOpen(open) {
+  sidebar.classList.toggle("is-mobile-open", open);
+  treeToggle?.setAttribute("aria-expanded", String(open));
+}
+treeToggle?.addEventListener("click", () => setSidebarOpen(!sidebar.classList.contains("is-mobile-open")));
+treeClose?.addEventListener("click", () => setSidebarOpen(false));
+
+function setInboxStatus(message = "", { error = false, showHome = false, onRetry = null } = {}) {
+  clearLocalizedValue(status);
+  status.textContent = message;
+  statusBanner.classList.toggle("is-error", error);
+  statusBanner.hidden = !message;
+  statusActions.replaceChildren();
+  if (message) {
+    if (onRetry) {
+      const retryBtn = document.createElement("button");
+      retryBtn.type = "button";
+      localizeValue(retryBtn, () => translate("重试"));
+      retryBtn.addEventListener("click", () => onRetry());
+      statusActions.append(retryBtn);
+    }
+    if (showHome) {
+      const homeLink = document.createElement("a");
+      homeLink.href = "/";
+      homeLink.className = "action-link-btn";
+      localizeValue(homeLink, () => translate("返回首页"));
+      statusActions.append(homeLink);
+    }
+    if (inboxNotices) {
+      const item = document.createElement("li");
+      item.className = error ? "notice error" : "notice";
+      item.textContent = message;
+      inboxNotices.prepend(item);
+      if (inboxNotices.childElementCount > 20) inboxNotices.lastElementChild.remove();
+    }
+    toasts.show(message, { error });
+  }
+}
 
 let covers;
 const more = $("inbox-more");
@@ -48,6 +101,10 @@ const moreObserver = new IntersectionObserver(entries => {
 function showMore(available) {
   moreObserver.unobserve(more);
   more.hidden = !available;
+  if (!available) {
+    clearLocalizedValue(more);
+    more.textContent = "";
+  }
   if (available) moreObserver.observe(more);
 }
 
@@ -84,7 +141,7 @@ async function request(path, options) {
   if (!response.ok) {
     const { error } = await response.json().catch(() => ({}));
     const fallback = response.status === 413 ? "文件超过上传限制。" : "请求失败，请稍后重试。";
-    throw Object.assign(new Error(translate(language === "zh" ? error ?? fallback : fallback)), { status: response.status });
+    throw Object.assign(new Error(translate(error || fallback)), { status: response.status });
   }
   return response;
 }
@@ -339,13 +396,15 @@ function renderFolderTree(data) {
   }
   tree.replaceChildren(branch(null));
   treeSnapshot = snapshot;
-  $("inbox-sidebar").hidden = false;
+  sidebar.hidden = false;
+  if (treeToggle) treeToggle.hidden = false;
 }
 
 async function loadFolder(target = folderCode, offsetPage = 0, historyMode, filters = { query, fileType, sort }, includeTree = offsetPage === 0) {
   const sequence = ++listing;
   showMore(false);
   moreRetry.hidden = true;
+  if (offsetPage === 0) setInboxStatus("");
   const timeout = AbortSignal.timeout(15000);
   let data;
   try {
@@ -391,16 +450,21 @@ async function loadFolder(target = folderCode, offsetPage = 0, historyMode, filt
   }
   folderCode = target;
   page = offsetPage;
-  if (data.maxUploadMiB !== undefined) maxUploadMiB = data.maxUploadMiB;
+  if (data.maxUploadMiB !== undefined) {
+    maxUploadMiB = data.maxUploadMiB;
+    uploadLimit.hidden = false;
+    localizeValue(uploadLimit, () => translate("单文件上限 {limit} MiB", { limit: maxUploadMiB }));
+  }
   if (data.imageHost !== undefined) isImageHost = Boolean(data.imageHost);
   if (data.siteTitle) {
-    const brandHeading = document.querySelector(".brand h1");
+    const brandHeading = document.querySelector(".brand-title, .brand h1");
     if (brandHeading) localizeValue(brandHeading, () => data.siteTitle === "云盘" ? translate("云盘") : data.siteTitle);
   }
   document.title = data.name;
   $("inbox-title").textContent = data.name;
   $("inbox-title").title = data.name;
   modeBadge.hidden = !isImageHost;
+  imageHostNotice.hidden = !isImageHost;
   mkdir.hidden = isImageHost;
   if (data.folders) {
     renderBreadcrumbs(data);
@@ -412,16 +476,43 @@ async function loadFolder(target = folderCode, offsetPage = 0, historyMode, filt
   grid.replaceChildren(...visibleEntries.map(renderEntry));
   syncInboxListColumns();
   covers = observeCovers(grid);
-  $("inbox-empty").hidden = data.entries.length > 0;
+  const empty = data.entries.length === 0;
+  emptyWrap.hidden = !empty;
   localizeValue($("inbox-empty"), () => translate(
     query || fileType
       ? "没有找到匹配的文件或文件夹。"
       : (isImageHost ? "这个图床还没有图片。" : "这个文件夹还没有文件。")
   ));
+  emptyActions.replaceChildren();
+  if (empty) {
+    if (query || fileType) {
+      const resetBtn = document.createElement("button");
+      resetBtn.type = "button";
+      localizeValue(resetBtn, () => translate("清除筛选"));
+      resetBtn.addEventListener("click", () => {
+        $("inbox-query").value = "";
+        $("inbox-type").value = "";
+        applyFilters();
+      });
+      emptyActions.append(resetBtn);
+    } else if (!isImageHost) {
+      const uploadBtn = document.createElement("button");
+      uploadBtn.type = "button";
+      uploadBtn.className = "primary";
+      localizeValue(uploadBtn, () => translate("上传文件"));
+      uploadBtn.addEventListener("click", () => input.click());
+      const mkdirBtn = document.createElement("button");
+      mkdirBtn.type = "button";
+      localizeValue(mkdirBtn, () => translate("新建文件夹"));
+      mkdirBtn.addEventListener("click", () => mkdir.click());
+      emptyActions.append(uploadBtn, mkdirBtn);
+    }
+  }
   hasMore = data.hasMore;
   showMore(hasMore);
   form.hidden = isImageHost;
   $("inbox-search").hidden = false;
+  setSidebarOpen(false);
 }
 
 async function navigateFolder(target, historyMode) {
@@ -434,8 +525,7 @@ async function navigateFolder(target, historyMode) {
     await loadFolder(target, 0, historyMode, { query: "", fileType: "", sort });
   } catch (error) {
     if (historyMode === "pop") history.replaceState(null, "", folderAddress(folderCode));
-    clearLocalizedValue(status);
-    status.textContent = error.message;
+    folderError(error);
   } finally {
     if (expected === listing) {
       navigating = false;
@@ -461,18 +551,24 @@ window.addEventListener("popstate", () => {
 const closeShareMenu = bindShareMenu(panel, $("inbox-copy-share"), status);
 
 function folderError(error) {
-  clearLocalizedValue(status);
-  status.textContent = error.message;
-  if (error.status === 404) {
-    $("inbox-sidebar").hidden = true;
+  const is404 = error.status === 404;
+  setInboxStatus(error.message, {
+    error: true,
+    showHome: is404,
+    onRetry: is404 ? null : () => { void loadFolder().catch(folderError); }
+  });
+  if (is404) {
+    sidebar.hidden = true;
+    if (treeToggle) treeToggle.hidden = true;
     form.hidden = true;
     $("inbox-search").hidden = true;
+    imageHostNotice.hidden = true;
     covers?.disconnect();
     hasMore = false;
     showMore(false);
     moreRetry.hidden = true;
     $("inbox-entries").replaceChildren();
-    $("inbox-empty").hidden = true;
+    emptyWrap.hidden = true;
   }
 }
 
@@ -503,9 +599,11 @@ async function uploadItems(items) {
   if (!canAcceptUploads()) return;
   const uploadFolder = folderCode;
   setUploadBusy(true);
-  const feedback = createUploadFeedback($("inbox-progress"), translate);
-  clearLocalizedValue(status);
-  status.textContent = "";
+  uploadAbort = new AbortController();
+  const feedback = createUploadFeedback($("inbox-progress"), translate, {
+    onCancel: () => uploadAbort?.abort()
+  });
+  setInboxStatus("");
   let completed = 0;
   let index = 0;
   let created = 0;
@@ -519,6 +617,7 @@ async function uploadItems(items) {
     items = await items;
     const total = items.filter(item => item.file).length;
     for (let { file, path } of items) {
+      if (uploadAbort.signal.aborted) break;
       try {
         if (!file) {
           await ensurePath(path);
@@ -530,9 +629,13 @@ async function uploadItems(items) {
         }
         const target = await ensurePath(path);
         const update = feedback.progress(file, position, total);
-        await uploadFile(folderQuery({ name: file.name }, target), file, {}, update, translate);
+        await uploadFile(folderQuery({ name: file.name }, target), file, {}, update, translate, uploadAbort.signal);
         completed += 1;
       } catch (error) {
+        if (error.aborted) {
+          failures.push(translate("上传已取消。"));
+          break;
+        }
         failures.push([...path, ...(file ? [file.name] : [])].join("/") + " · " + error.message);
         if (error.status === 404) {
           if (folderCode === uploadFolder && !navigating) folderError(error);
@@ -542,14 +645,15 @@ async function uploadItems(items) {
     }
     const summary = [translate("已上传 {done}/{total} 个文件", { done: completed, total })];
     if (created) summary.push(translate("已创建 {count} 个文件夹", { count: created }));
-    clearLocalizedValue(status);
-    status.textContent = [...summary, ...failures].join("\n");
+    const message = [...summary, ...failures].join("\n");
+    setInboxStatus(message, { error: failures.length > 0 });
     feedback.finish([...summary, ...failures.slice(0, 1)].join("\n"), failures.length > 0);
     if ((completed || created) && !form.hidden && !navigating) await loadFolder().catch(folderError);
   } catch (error) {
     feedback.finish(error.message, true);
     folderError(error);
   } finally {
+    uploadAbort = null;
     input.value = directoryInput.value = "";
     feedback.close();
     setUploadBusy(false);
@@ -573,15 +677,7 @@ function uploadFiles(files) {
   if (files.length) void uploadItems(files.map(file => ({ file, path: [] })));
 }
 
-const uploadOptions = $("inbox-upload-options");
-const uploadTrigger = uploadOptions.querySelector("summary");
-function openUploadPicker(picker) {
-  uploadOptions.open = false;
-  uploadTrigger.focus();
-  picker.click();
-}
 document.addEventListener("click", event => {
-  if (!uploadOptions.contains(event.target)) uploadOptions.open = false;
   const pathMenu = $("inbox-path").querySelector("details[open]");
   if (pathMenu && (!pathMenu.contains(event.target) || event.target.closest("a"))) pathMenu.open = false;
 });
@@ -591,27 +687,28 @@ $("inbox-path").addEventListener("keydown", event => {
   menu.open = false;
   menu.querySelector("summary").focus();
 });
-uploadOptions.addEventListener("keydown", event => {
-  if (event.key !== "Escape" || !uploadOptions.open) return;
-  uploadOptions.open = false;
-  uploadTrigger.focus();
-});
-submit.addEventListener("click", () => openUploadPicker(input));
+submit.addEventListener("click", () => input.click());
 input.addEventListener("change", () => uploadFiles(Array.from(input.files)));
 chooseDirectory.hidden = !("webkitdirectory" in directoryInput);
-chooseDirectory.addEventListener("click", () => openUploadPicker(directoryInput));
+chooseDirectory.addEventListener("click", () => directoryInput.click());
 directoryInput.addEventListener("change", () => {
   const items = selectedDirectoryItems(directoryInput.files);
   if (items.length) void uploadItems(items);
 });
 mkdir.addEventListener("click", async () => {
   if (navigating) return;
-  const name = prompt(translate("文件夹名称"))?.trim();
+  const name = await promptInput({
+    title: translate("新建文件夹"),
+    label: translate("文件夹名称"),
+    placeholder: translate("文件夹名称"),
+    confirmLabel: translate("新建文件夹"),
+    validate: (val) => val ? "" : translate("目录名称不能为空。")
+  }, translate);
   if (!name) return;
   setUploadBusy(true);
   try {
     await createFolder(name);
-    localizeValue(status, () => translate("已创建文件夹「{name}」", { name }));
+    setInboxStatus(translate("已创建文件夹「{name}」", { name }));
     await loadFolder();
   } catch (error) {
     folderError(error);
@@ -677,8 +774,18 @@ $("inbox-type").addEventListener("change", applyFilters);
 sortSelect.addEventListener("change", applyFilters);
 
 async function loadMore() {
-  if (!hasMore) return;
-  await loadFolder(folderCode, page + 1).catch(folderError);
+  if (!hasMore || loadingMore) return;
+  loadingMore = true;
+  localizeValue(more, () => translate("正在加载更多…"));
+  try {
+    await loadFolder(folderCode, page + 1);
+  } catch (error) {
+    clearLocalizedValue(more);
+    more.textContent = "";
+    folderError(error);
+  } finally {
+    loadingMore = false;
+  }
 }
 moreRetry.addEventListener("click", loadMore);
 

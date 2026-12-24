@@ -11,17 +11,80 @@
   <link rel="modulepreload" href="/drive-i18n.js">
   <link rel="modulepreload" href="/media-types.js">
   <style>
-    p { margin: 16px; }
-    body.embedded-preview { background: var(--list-heading); }
-    .embedded-preview #status:not([hidden]) { display: grid; place-content: center; min-height: 100dvh; margin: 0; padding: 16px; text-align: center; }
-    .plain-text-preview { margin: 0; padding: clamp(16px, 4vw, 40px); white-space: pre-wrap; overflow-wrap: anywhere; font: 14px/1.65 monospace; }
-    iframe:not([hidden]) { display: block; width: 100%; height: 100dvh; border: 0; background: white; }
+    body.preview-standalone { display: flex; flex-direction: column; min-height: 100dvh; }
+    body.embedded-preview { background: var(--list-heading); min-height: 100dvh; }
+    .preview-topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px clamp(14px, 3vw, 28px);
+      border-bottom: 1px solid var(--border);
+      background: var(--surface);
+    }
+    .preview-topbar-title {
+      min-width: 0;
+      margin: 0;
+      font-size: 15px;
+      font-weight: 650;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .preview-topbar-actions { display: flex; align-items: center; gap: 8px; flex: none; }
+    .preview-topbar-actions a {
+      display: inline-flex;
+      align-items: center;
+      min-height: 36px;
+      padding: 6px 12px;
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      background: var(--surface);
+      color: var(--text);
+      font-size: 13px;
+      font-weight: 600;
+      text-decoration: none;
+    }
+    .preview-topbar-actions a:hover { border-color: var(--hover-border); background: var(--hover); }
+    .preview-topbar-actions a.primary-link { color: #ffffff; background: var(--primary-gradient); border-color: transparent; }
+    .preview-status-wrap:not([hidden]) {
+      display: grid;
+      place-content: center;
+      justify-items: center;
+      gap: 14px;
+      flex: 1;
+      min-height: 100%;
+      padding: 24px;
+      text-align: center;
+    }
+    .embedded-preview .preview-status-wrap:not([hidden]) { min-height: 100dvh; }
+    .preview-status-wrap p { margin: 0; max-width: 48ch; }
+    .preview-error-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; }
+    .preview-error-actions a {
+      display: inline-flex;
+      align-items: center;
+      min-height: 40px;
+      padding: 7px 14px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--surface);
+      color: var(--accent-strong);
+      font-size: 13.5px;
+      font-weight: 600;
+      text-decoration: none;
+    }
+    .preview-error-actions a:hover { border-color: var(--hover-border); background: var(--hover); }
+    .plain-text-preview { margin: 0; padding: clamp(16px, 4vw, 40px); white-space: pre-wrap; overflow-wrap: anywhere; font: 14px/1.65 ui-monospace, "Cascadia Mono", SFMono-Regular, Consolas, monospace; }
+    iframe:not([hidden]) { display: block; width: 100%; flex: 1; min-height: calc(100dvh - 58px); border: 0; background: white; }
+    .embedded-preview iframe:not([hidden]) { height: 100dvh; min-height: 100dvh; }
     iframe.rendered-document:not([hidden]) { background: Canvas; }
-    .shared-media-player { display: block; width: min(100% - 32px, 960px); max-height: calc(100dvh - 48px); margin: 24px auto; object-fit: contain; }
+    .shared-media-player { display: block; width: min(100% - 32px, 960px); max-height: calc(100dvh - 96px); margin: 20px auto; object-fit: contain; }
     audio.shared-media-player { width: min(100% - 32px, 520px); }
-    img.shared-media-player { width: 100%; height: 100dvh; max-height: none; margin: 0; }
-    video.shared-video-full { width: 100%; height: 100dvh; max-height: none; margin: 0; background: #000; }
-    .workbook-preview { display: flex; flex-direction: column; height: 100dvh; }
+    .embedded-preview img.shared-media-player { width: 100%; height: 100dvh; max-height: none; margin: 0; }
+    .embedded-preview video.shared-video-full { width: 100%; height: 100dvh; max-height: none; margin: 0; background: #000; }
+    video.shared-video-full { background: #000; }
+    .workbook-preview { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+    .embedded-preview .workbook-preview { height: 100dvh; }
     .workbook-toolbar { padding: 12px 16px; border-bottom: 1px solid var(--border); background: var(--surface); }
     .workbook-toolbar span { color: var(--muted); font-size: 13px; }
     .workbook-grid { flex: 1; min-height: 0; overflow: auto; }
@@ -30,8 +93,7 @@
     .workbook-grid th { background: var(--list-heading); color: var(--muted); font-weight: 600; }
     .workbook-sheet { position: relative; width: max-content; }
     .workbook-grid thead th { position: sticky; top: 0; z-index: 2; }
-    .workbook-grid th:first-child { position: sticky; left: 0; min-width: 48px; text-align: right; }
-    .workbook-grid th:first-child { z-index: 2; }
+    .workbook-grid th:first-child { position: sticky; left: 0; min-width: 48px; text-align: right; z-index: 2; }
     .workbook-grid thead th:first-child { z-index: 3; }
     .workbook-picture-layer { position: absolute; z-index: 1; overflow: hidden; pointer-events: none; }
     .workbook-picture-layer figure { position: absolute; margin: 0; container-type: inline-size; }
@@ -45,7 +107,17 @@
   <script type="module" src="/html-preview.js"></script>
 </head>
 <body>
-  <p id="status" role="status"></p>
+  <header id="preview-topbar" class="preview-topbar" hidden>
+    <h1 id="preview-file-title" class="preview-topbar-title">文件预览</h1>
+    <div class="preview-topbar-actions">
+      <a id="preview-file-download" class="primary-link" href="#" hidden>下载原文件</a>
+      <a href="/">返回首页</a>
+    </div>
+  </header>
+  <div id="preview-status-wrap" class="preview-status-wrap">
+    <p id="status" role="status"></p>
+    <div id="preview-error-actions" class="preview-error-actions" hidden></div>
+  </div>
   <iframe title="文件预览" sandbox="allow-scripts" referrerpolicy="no-referrer" hidden></iframe>
 </body>
 </html>

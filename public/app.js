@@ -3,11 +3,12 @@ import "./notifications.js";
 import { previewType } from "./media-types.js";
 import { clearCoverCache, observeCovers } from "./media-covers.js";
 import { fileIcon } from "./file-icons.js";
-import { language, localizeDrive, localizeValue, translate } from "./drive-i18n.js";
+import { clearLocalizedValue, localizeDrive, localizeValue, translate } from "./drive-i18n.js";
 import { formatEntryDate, entryExtension, formatEntryKind, formatEntrySize, populateDisplayName, bindNameTooltip, bindListActionsSync, createScrollLineBox } from "./entry-format.js";
 import { bindViewSwitch } from "./view-switch.js";
 import { createUploadFeedback, droppedItems, pastedFiles, selectedDirectoryItems, uploadDirectories, uploadFile } from "./uploads.js";
 import { bindImageApiBar, bindWebpToggle, compressImageForUpload, copyLinkText, directImageAddress, formatImageLinks, isHostableImageFile } from "./image-bed.js";
+import { choiceDialog, confirmAction, createToastManager, editTagsDialog, promptInput } from "./ui-feedback.js";
 
 const $ = (id) => document.getElementById(id);
 const uploadForm = $("upload-form");
@@ -15,25 +16,7 @@ const uploadNote = $("upload-note");
 const sendNote = $("send-note");
 const searchForm = $("search");
 localizeDrive();
-(function ensureViewsHeaderAndSort() {
-  const heading = $("entries-heading");
-  if (heading && heading.children.length < 6) {
-    const col = document.createElement("span");
-    col.className = "list-column";
-    localizeValue(col, () => translate("访问数"));
-    heading.insertBefore(col, heading.lastElementChild);
-  }
-  const sortSelect = searchForm?.elements?.namedItem("sort");
-  if (sortSelect) {
-    for (const [value, label] of [["views-desc", "访问数 · 从多到少"], ["views-asc", "访问数 · 从少到多"]]) {
-      if (![...sortSelect.options].some((opt) => opt.value === value)) {
-        const option = new Option("", value);
-        localizeValue(option, () => translate(label));
-        sortSelect.add(option);
-      }
-    }
-  }
-})();
+const toasts = createToastManager(translate);
 const MiB = 1024 * 1024;
 const pageSize = 50;
 let token = sessionStorage.getItem("cloud-drive-token") ?? "";
@@ -42,6 +25,7 @@ let folders = [];
 let folderIndex = new Map();
 const expandedFolders = new Set();
 let visibleEntries = [];
+const selectedBatchMap = new Map();
 let batchBusy = false;
 let page = 0;
 let query = "";
@@ -50,6 +34,8 @@ let fileType = "";
 let searchTimer;
 let listing = 0;
 let uploading = false;
+let uploadAbort = null;
+let moveTargets = null;
 
 let stopCovers;
 let draggedItem;
@@ -57,12 +43,24 @@ let uploadTarget;
 let shareItem;
 let linksPage = 0;
 let linksListing = 0;
+let allLoadedLinks = [];
 let tokensListing = 0;
 let tokenRecords = [];
 let editingTokenId = null;
 let refererFolder = null;
 let filesLoaded = false;
 let activeActionMenu = null;
+let recentImageResults = [];
+
+const adminSidebar = document.querySelector("#manager .sidebar");
+const adminTreeToggle = $("admin-tree-toggle");
+const adminTreeClose = $("admin-tree-close");
+function setAdminSidebarOpen(open) {
+  adminSidebar?.classList.toggle("is-mobile-open", open);
+  adminTreeToggle?.setAttribute("aria-expanded", String(open));
+}
+adminTreeToggle?.addEventListener("click", () => setAdminSidebarOpen(!adminSidebar?.classList.contains("is-mobile-open")));
+adminTreeClose?.addEventListener("click", () => setAdminSidebarOpen(false));
 
 function restoreActionMenu(entry) {
   if (!entry) return;
@@ -70,8 +68,6 @@ function restoreActionMenu(entry) {
   menu.classList.remove("action-panel-floating");
   menu.style.left = "";
   menu.style.top = "";
-  if (details.isConnected && menu.parentElement !== details) details.append(menu);
-  else if (!details.isConnected) menu.remove();
   if (activeActionMenu === entry) activeActionMenu = null;
 }
 
@@ -90,7 +86,6 @@ function positionFloatingActionMenu(entry) {
     return;
   }
   menu.classList.add("action-panel-floating");
-  if (menu.parentElement !== document.body) document.body.append(menu);
   const summaryRect = summary.getBoundingClientRect();
   const menuRect = menu.getBoundingClientRect();
   const left = Math.max(8, Math.min(summaryRect.right - menuRect.width, window.innerWidth - menuRect.width - 8));
@@ -102,11 +97,11 @@ function positionFloatingActionMenu(entry) {
   menu.style.left = `${Math.round(left)}px`;
   menu.style.top = `${Math.round(top)}px`;
 }
-const shouldCompressWebp = bindWebpToggle($("admin-webp"));
-const updateAdminApiBar = bindImageApiBar($("admin-api-bar"), (msg) => notice(msg));
+
+const dropZone = $("drop-zone");
 const hideAdminTooltip = bindNameTooltip($("entries"));
 const syncAdminListColumns = bindListActionsSync(
-  $("drop-zone"),
+  dropZone,
   $("entries-heading"),
   $("entries"),
   () => !$("entries").classList.contains("entries-grid"),
@@ -128,16 +123,20 @@ function notice(message = "", error = false, item = null) {
     $("notice").classList.toggle("error", error);
     return null;
   }
-  const list = $("notices");
-  const entry = item ?? document.createElement("li");
-  entry.className = error ? "notice error" : "notice";
-  entry.textContent = message;
-  if (!item) {
-    list.prepend(entry);
-    if (list.childElementCount > 30) list.lastElementChild.remove();
-    list.scrollTop = 0;
+  if (message) {
+    const list = $("notices");
+    const entry = item ?? document.createElement("li");
+    entry.className = error ? "notice error" : "notice";
+    entry.textContent = message;
+    if (!item) {
+      list.prepend(entry);
+      if (list.childElementCount > 30) list.lastElementChild.remove();
+      list.scrollTop = 0;
+    }
+    toasts.show(message, { error });
+    return entry;
   }
-  return entry;
+  return null;
 }
 
 async function api(path, options = {}, responseType = "json") {
@@ -151,7 +150,7 @@ async function api(path, options = {}, responseType = "json") {
   if (!response.ok) {
     const { error, code } = await response.json().catch(() => ({}));
     if (response.status === 401) loggedOut();
-    throw Object.assign(new Error(language === "zh" && error ? error : translate("请求失败，请稍后重试。")), { code });
+    throw Object.assign(new Error(translate(error || "请求失败，请稍后重试。")), { code, status: response.status });
   }
   if (response.status === 204) return;
   return responseType === "blob" ? response.blob() : response.json();
@@ -181,6 +180,10 @@ function localizedButton(source, onClick) {
   return element;
 }
 
+function updateUploadLimitText() {
+  localizeValue($("admin-upload-limit"), () => translate("单文件上限 {limit} MiB", { limit: config.maxUploadMiB }));
+}
+
 function applyConfig(value) {
   config = value;
   const title = () => value.title === "云盘" ? translate("云盘") : value.title;
@@ -188,7 +191,9 @@ function applyConfig(value) {
   $("description").textContent = value.description;
   $("description").hidden = !value.description;
   localizeValue(document.querySelector("title"), title);
+  updateUploadLimitText();
 }
+updateUploadLimitText();
 
 function loggedOut() {
   listing += 1;
@@ -199,6 +204,9 @@ function loggedOut() {
   folders = [];
   folderIndex.clear();
   expandedFolders.clear();
+  selectedBatchMap.clear();
+  recentImageResults = [];
+  renderImageResults();
   setBranchExpanded($("root-toggle"), $("folder-tree"), "", true);
   resetFilters();
   stopCovers?.disconnect();
@@ -221,6 +229,7 @@ function loggedOut() {
   tokenRecords = [];
   editingTokenId = null;
   refererFolder = null;
+  $("session-loading").hidden = true;
   $("share-dialog").close();
   $("settings-dialog").close();
   $("token-dialog").close();
@@ -233,6 +242,7 @@ function loggedOut() {
 async function loggedIn(optimistic = false) {
   const view = location.hash === "#links" ? "links" : location.hash === "#tokens" ? "tokens" : "files";
   function revealManager() {
+    $("session-loading").hidden = true;
     $("token").value = "";
     $("login").hidden = true;
     $("notice").textContent = "";
@@ -241,33 +251,32 @@ async function loggedIn(optimistic = false) {
     $("tokens-view").hidden = view !== "tokens";
     $("manager").hidden = $("account-actions").hidden = false;
   }
-  if (optimistic) revealManager();
-  if (view === "links") {
-    linksPage = 0;
-    await Promise.all([loadFolderTree(), refreshLinks()]);
-  } else if (view === "tokens") {
-    await Promise.all([loadFolderTree(), refreshTokens()]);
-  } else {
-    await refresh(null, loadFolderTree());
+  if (optimistic) {
+    $("login").hidden = true;
+    $("session-loading").hidden = false;
   }
-  sessionStorage.setItem("cloud-drive-token", token);
-  if (!optimistic) revealManager();
+  try {
+    if (view === "links") {
+      linksPage = 0;
+      await Promise.all([loadFolderTree(), refreshLinks()]);
+    } else if (view === "tokens") {
+      await Promise.all([loadFolderTree(), refreshTokens()]);
+    } else {
+      await refresh(null, loadFolderTree());
+    }
+    sessionStorage.setItem("cloud-drive-token", token);
+    revealManager();
+  } catch (error) {
+    $("session-loading").hidden = true;
+    throw error;
+  }
 }
 
 function resetFilters() {
   clearTimeout(searchTimer);
   query = tag = fileType = "";
   page = 0;
-  const sort = searchForm.elements.sort.value;
-  searchForm.reset();
-  searchForm.elements.sort.value = sort;
-}
-
-async function goRoot() {
-  if (location.hash === "#links" || location.hash === "#tokens") location.hash = "";
-  folders = [];
-  resetFilters();
-  await refresh();
+  searchForm.elements.q.value = searchForm.elements.tag.value = searchForm.elements.type.value = "";
 }
 
 function currentFolder() {
@@ -276,37 +285,37 @@ function currentFolder() {
 
 function folderPath(id) {
   const path = [];
-  for (let folder = folderIndex.get(id); folder; folder = folderIndex.get(folder.parent_id)) {
-    path.push(folder);
+  for (let current = folderIndex.get(id); current; current = folderIndex.get(current.parent_id)) {
+    path.unshift(current);
   }
-  return path.reverse();
+  return path;
 }
 
 function isImageHostFolder(id) {
-  if (!id) return false;
-  return folderPath(id).some((folder) => Boolean(folder.image_host));
-}
-
-function isFolderPublic(id) {
-  if (!id) return false;
-  return folderPath(id).some((folder) => Boolean(folder.share_code && !shareExpired(folder)));
+  return folderPath(id).some((folder) => folder.image_host);
 }
 
 function folderImageApiInfo(folder) {
   if (!folder) return null;
-  return { apiUrl: `${location.origin}/api/image/${folder.id}`, isPublic: false, folderName: folder.name };
+  if (!folder.image_host && !isImageHostFolder(folder.parent_id)) return null;
+  return {
+    apiUrl: `${location.origin}/api/image/${folder.id}`,
+    isPublic: Boolean(folder.share_code && !shareExpired(folder)),
+    folderName: folder.name
+  };
 }
 
-function patternMatchesHost(pattern, hostname) {
-  if (pattern.startsWith("*.")) {
-    const suffix = pattern.slice(1);
-    return hostname.endsWith(suffix) && hostname.length > suffix.length;
-  }
-  return hostname === pattern;
+const shouldCompressWebp = bindWebpToggle($("admin-webp"));
+const updateAdminApiBar = bindImageApiBar($("admin-api-bar"), (msg) => notice(msg));
+
+function patternMatchesHost(pattern, host) {
+  if (pattern === host) return true;
+  if (!pattern.startsWith("*.")) return false;
+  const suffix = pattern.slice(1);
+  return host.length > suffix.length && host.endsWith(suffix);
 }
 
 function patternCovers(parentPattern, childPattern) {
-  if (parentPattern === childPattern) return true;
   if (childPattern.startsWith("*.")) {
     if (!parentPattern.startsWith("*.")) return false;
     return childPattern.slice(1).endsWith(parentPattern.slice(1));
@@ -335,6 +344,23 @@ function formatAllowlistText(list) {
   return list.join(", ");
 }
 
+function updateRefererPreview() {
+  const previewEl = $("referer-effective-preview");
+  if (!previewEl || !refererFolder) return;
+  const inherited = effectiveFolderAllowlist(refererFolder.id, false);
+  const inherit = $("referer-inherit").checked;
+  const raw = $("referer-allowlist-input").value;
+  const parsed = raw.split(/[\s,，;]+/).map((s) => s.trim().toLowerCase()).filter(Boolean);
+  const effective = inherit ? inherited : intersectAllowlists(inherited, parsed);
+  previewEl.classList.remove("is-danger");
+  if (!inherit && Array.isArray(effective) && effective.length === 0) {
+    previewEl.classList.add("is-danger");
+    previewEl.textContent = translate("警告：当前输入与上级白名单无交集，保存后将禁止所有外部网站嵌入（且拒绝空 Referer）。");
+    return;
+  }
+  previewEl.textContent = translate("保存后实际生效白名单：{list}", { list: formatAllowlistText(effective) });
+}
+
 function editRefererAllowlist(folder) {
   const target = folderIndex.get(folder.id) ?? folder;
   refererFolder = target;
@@ -343,9 +369,13 @@ function editRefererAllowlist(folder) {
   localizeValue($("referer-inherited-info"), () => translate("上级生效白名单：{list}", { list: formatAllowlistText(inherited) }));
   const inheritCheckbox = $("referer-inherit");
   const input = $("referer-allowlist-input");
-  inheritCheckbox.checked = target.referer_allowlist === null || target.referer_allowlist === undefined;
-  input.value = Array.isArray(target.referer_allowlist) ? target.referer_allowlist.join("\n") : "";
-  input.disabled = inheritCheckbox.checked;
+  const isInheriting = target.referer_allowlist === null || target.referer_allowlist === undefined;
+  inheritCheckbox.checked = isInheriting;
+  input.value = Array.isArray(target.referer_allowlist)
+    ? target.referer_allowlist.join("\n")
+    : (Array.isArray(inherited) ? inherited.join("\n") : "");
+  input.disabled = isInheriting;
+  updateRefererPreview();
   $("referer-dialog").showModal();
 }
 
@@ -389,12 +419,54 @@ function updateImageHostToolbar() {
   }
 }
 
+function renderImageResults() {
+  const panel = $("admin-image-results");
+  const list = $("admin-image-results-list");
+  if (!panel || !list) return;
+  panel.hidden = recentImageResults.length === 0;
+  if (!recentImageResults.length) {
+    list.replaceChildren();
+    return;
+  }
+  localizeValue($("admin-image-results-title"), () => translate("图床外链（{count}）", { count: recentImageResults.length }));
+  list.replaceChildren(...recentImageResults.map((item) => {
+    const li = document.createElement("li");
+    li.className = "row image-result-row";
+    const name = document.createElement("span");
+    name.className = "image-result-name";
+    name.textContent = item.name;
+    const urlInput = document.createElement("input");
+    urlInput.type = "text";
+    urlInput.readOnly = true;
+    urlInput.value = item.url;
+    urlInput.addEventListener("click", () => urlInput.select());
+    const copyUrl = localizedButton("复制直链", () => copyLinkText(item.url, (msg) => notice(msg), "已复制图片直链"));
+    const copyMd = localizedButton("复制 Markdown", () => copyLinkText(item.markdown, (msg) => notice(msg), "已复制 Markdown 外链"));
+    li.append(name, urlInput, copyUrl, copyMd);
+    return li;
+  }));
+}
+
+$("admin-copy-all-urls")?.addEventListener("click", () => {
+  if (!recentImageResults.length) return;
+  void copyLinkText(recentImageResults.map((r) => r.url).join("\n"), (msg) => notice(msg), "已复制全部图片直链");
+});
+$("admin-copy-all-md")?.addEventListener("click", () => {
+  if (!recentImageResults.length) return;
+  void copyLinkText(recentImageResults.map((r) => r.markdown).join("\n"), (msg) => notice(msg), "已复制全部 Markdown");
+});
+$("admin-clear-results")?.addEventListener("click", () => {
+  recentImageResults = [];
+  renderImageResults();
+});
+
 async function openFolder(folder) {
   if (location.hash === "#links" || location.hash === "#tokens") location.hash = "";
   const path = folderPath(folder.id);
   folders = path.length ? path : [folder];
   setBranchExpanded($("root-toggle"), $("folder-tree"), "", true);
   resetFilters();
+  setAdminSidebarOpen(false);
   await refresh();
 }
 
@@ -431,16 +503,20 @@ async function loadFolderTree() {
       const icon = document.createElement("span");
       icon.className = "icon icon-folder";
       icon.setAttribute("aria-hidden", "true");
-      const badge = sharingBadge(folder);
-      localizeValue(badge, () => badge.textContent, "title");
       open.append(icon, name);
-      if (folder.image_host) {
+      const directImg = Boolean(folder.image_host);
+      const inheritedImg = !directImg && isImageHostFolder(folder.parent_id);
+      if (directImg || inheritedImg) {
         const imgBadge = document.createElement("small");
-        imgBadge.className = "sharing-badge is-image-host";
-        localizeValue(imgBadge, () => translate("图床"), "title");
+        imgBadge.className = "sharing-badge is-image-host" + (inheritedImg ? " is-inherited" : "");
+        localizeValue(imgBadge, () => translate(inheritedImg ? "随目录图床" : "图床"), "title");
         open.append(imgBadge);
       }
-      open.append(badge);
+      const badge = sharingBadge(folder);
+      if (badge) {
+        localizeValue(badge, () => badge.textContent, "title");
+        open.append(badge);
+      }
       moveTarget(row, folder.id, folder.name);
       item.append(row);
       if (children.has(folder.id)) {
@@ -521,6 +597,8 @@ function renameInline(item, title) {
   const row = title.closest("li");
   const dot = item.name.lastIndexOf(".");
   const suffix = item.kind === "file" && dot > 0 && dot < item.name.length - 1 ? item.name.slice(dot) : "";
+  const wrap = document.createElement("div");
+  wrap.className = "rename-wrap";
   const editor = document.createElement("div");
   editor.className = "rename-editor";
   const input = document.createElement("input");
@@ -535,29 +613,57 @@ function renameInline(item, title) {
     extension.textContent = suffix;
     editor.append(extension);
   }
+  const cancelBtn = document.createElement("button");
+  cancelBtn.type = "button";
+  cancelBtn.className = "rename-cancel";
+  cancelBtn.textContent = "×";
+  localizeValue(cancelBtn, () => translate("取消"), "@aria-label");
+  editor.append(cancelBtn);
+
+  const errorLine = document.createElement("span");
+  errorLine.className = "rename-error";
+  errorLine.hidden = true;
+  wrap.append(editor, errorLine);
+
+  let lastFailedValue = null;
 
   function close(restoreFocus = false) {
     input.removeEventListener("blur", save);
-    editor.remove();
+    wrap.remove();
     title.hidden = false;
     row.draggable = true;
     if (restoreFocus) title.focus();
   }
 
-  const save = action(async () => {
-    if (input.readOnly || !editor.isConnected) return;
+  cancelBtn.addEventListener("mousedown", (event) => {
+    event.preventDefault();
+    close(true);
+  });
+
+  async function save() {
+    if (input.readOnly || !wrap.isConnected) return;
     const base = input.value.trim();
-    if (!base || base + suffix === item.name) {
+    const candidate = base + suffix;
+    if (!base || candidate === item.name || (lastFailedValue !== null && candidate === lastFailedValue)) {
       close(document.activeElement === input);
       return;
     }
     input.readOnly = true;
     try {
-      await update(item, { name: base + suffix });
+      await update(item, { name: candidate });
       close();
+    } catch (error) {
+      lastFailedValue = candidate;
+      errorLine.textContent = error.message;
+      errorLine.hidden = false;
+      notice(error.message, true);
     } finally {
       input.readOnly = false;
     }
+  }
+  input.addEventListener("input", () => {
+    lastFailedValue = null;
+    errorLine.hidden = true;
   });
   input.addEventListener("blur", save);
   input.addEventListener("keydown", (event) => {
@@ -571,7 +677,7 @@ function renameInline(item, title) {
     }
   });
   title.hidden = true;
-  title.after(editor);
+  title.after(wrap);
   row.draggable = false;
   input.focus();
   input.select();
@@ -626,17 +732,16 @@ function sharingBadge(item) {
   const inherited = !directlyShared && folderPath(item.parent_id).some(
     (folder) => folder.share_code && !shareExpired(folder)
   );
+  if (!directlyShared && !inherited && !hasLink) return null;
   const badge = document.createElement("small");
   badge.className = "sharing-badge";
   if (directlyShared || inherited) {
     badge.classList.add("is-shared");
     if (inherited) badge.classList.add("is-inherited");
     localizeValue(badge, () => inherited ? translate("随目录公开") : item.kind === "file" ? translate("已分享") : translate("公开"));
-  } else if (hasLink) {
+  } else {
     badge.classList.add("is-expired");
     localizeValue(badge, () => translate("已过期"));
-  } else {
-    localizeValue(badge, () => translate("未分享"));
   }
   return badge;
 }
@@ -653,12 +758,7 @@ function shareAddress(item) {
 async function copyShare(item) {
   if (shareExpired(item)) return editShare(item);
   const link = shareAddress(item);
-  try {
-    await navigator.clipboard.writeText(link);
-    notice(translate("已复制公开链接"));
-  } catch {
-    prompt(translate("复制公开链接"), link);
-  }
+  await copyLinkText(link, (msg) => notice(msg), "已复制公开链接");
 }
 
 function editShare(item) {
@@ -680,7 +780,13 @@ function editShare(item) {
 }
 
 async function revokeShare(item) {
-  if (!confirm(translate("撤销「{name}」的公开链接？", { name: item.name }))) return;
+  const confirmed = await confirmAction({
+    title: "确定撤销链接？",
+    message: translate("撤销「{name}」的公开链接？", { name: item.name }),
+    confirmLabel: translate("撤销链接"),
+    danger: true
+  }, translate);
+  if (!confirmed) return;
   await update(item, { share: false });
   if (location.hash === "#links") await refreshLinks();
   notice(translate("已撤销「{name}」的链接", { name: item.name }));
@@ -695,15 +801,28 @@ async function jumpToShareItem(item) {
   await refresh(item.id);
 }
 
-async function refreshLinks() {
-  const sequence = ++linksListing;
-  const { links, hasMore } = await api("/api/links?offset=" + linksPage * pageSize);
-  if (sequence !== linksListing) return;
-  if (!links.length && linksPage > 0) {
-    linksPage -= 1;
-    return refreshLinks();
+function renderFilteredLinks() {
+  const q = ($("links-search")?.value ?? "").trim().toLowerCase();
+  const statusFilter = $("links-status-filter")?.value ?? "all";
+  const expiredCount = allLoadedLinks.filter((item) => shareExpired(item)).length;
+  const purgeBtn = $("links-purge-expired");
+  if (purgeBtn) {
+    purgeBtn.hidden = expiredCount === 0;
+    localizeValue(purgeBtn, () => translate("清理已过期") + (expiredCount ? ` (${expiredCount})` : ""));
   }
-  $("links-list").replaceChildren(...links.map((item) => {
+  const filtered = allLoadedLinks.filter((item) => {
+    const expired = shareExpired(item);
+    if (statusFilter === "active" && expired) return false;
+    if (statusFilter === "expired" && !expired) return false;
+    if (statusFilter === "image" && !(item.kind === "folder" && item.image_host)) return false;
+    if (q) {
+      const fullPath = "/" + [...folderPath(item.parent_id).map(({ name }) => name), item.name].join("/");
+      if (!fullPath.toLowerCase().includes(q)) return false;
+    }
+    return true;
+  });
+
+  $("links-list").replaceChildren(...filtered.map((item) => {
     const row = document.createElement("li");
     const text = document.createElement("div");
     const fullPath = "/" + [...folderPath(item.parent_id).map(({ name }) => name), item.name].join("/");
@@ -734,40 +853,83 @@ async function refreshLinks() {
     row.append(text, actions);
     return row;
   }));
-  $("links-empty").hidden = links.length > 0;
+  $("links-empty").hidden = filtered.length > 0;
+}
+
+async function refreshLinks() {
+  const sequence = ++linksListing;
+  const { links, hasMore } = await api("/api/links?offset=" + linksPage * pageSize);
+  if (sequence !== linksListing) return;
+  if (!links.length && linksPage > 0) {
+    linksPage -= 1;
+    return refreshLinks();
+  }
+  allLoadedLinks = links;
+  renderFilteredLinks();
   $("links-pagination").hidden = !linksPage && !hasMore;
   $("links-previous").disabled = linksPage === 0;
   $("links-next").disabled = !hasMore;
   localizeValue($("links-page"), () => translate("第 {page} 页", { page: linksPage + 1 }));
 }
 
+$("links-search")?.addEventListener("input", renderFilteredLinks);
+$("links-status-filter")?.addEventListener("change", renderFilteredLinks);
+$("links-purge-expired")?.addEventListener("click", action(async () => {
+  const expired = allLoadedLinks.filter((item) => shareExpired(item));
+  if (!expired.length) return;
+  const ok = await confirmAction({
+    title: "清理已过期",
+    message: translate("确定清理 {count} 条已过期链接？", { count: expired.length }),
+    confirmLabel: translate("清理已过期"),
+    danger: true
+  }, translate);
+  if (!ok) return;
+  let cleared = 0;
+  for (const item of expired) {
+    await api(itemPath(item), { method: "PATCH", json: { share: false } });
+    cleared += 1;
+  }
+  notice(translate("已清理 {count} 条过期链接", { count: cleared }));
+  await Promise.all([loadFolderTree(), refreshLinks()]);
+}));
+
 function showTokenSecret(secret, headingKey) {
   localizeValue($("token-secret-title"), () => translate(headingKey));
   $("token-secret-value").value = secret;
-  $("token-secret-banner").hidden = false;
+  const banner = $("token-secret-banner");
+  banner.hidden = false;
+  banner.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  $("copy-token-secret").focus({ preventScroll: true });
 }
 
-function populateTokenFolderOptions(scope, selectedId = "") {
+function populateTokenFolderOptions(scope, selectedId = "", deletedName = "") {
   const select = $("token-form").elements.namedItem("default_folder_id");
   const candidates = [...folderIndex.values()].filter((folder) =>
     scope === "image" ? (folder.image_host || isImageHostFolder(folder.id)) : true
   );
-  select.replaceChildren(
+  const options = [
     new Option(translate("不绑定默认目录（调用时按路径或目录 ID 指定）"), ""),
     ...candidates.map((folder) => new Option("/" + folderPath(folder.id).map((item) => item.name).join("/"), folder.id))
-  );
+  ];
+  if (selectedId && !candidates.some((folder) => folder.id === selectedId)) {
+    const label = (deletedName || selectedId) + translate("（原目录已失效）");
+    options.splice(1, 0, new Option(label, selectedId));
+  }
+  select.replaceChildren(...options);
   select.value = selectedId || "";
 }
 
 function openTokenDialog(record = null) {
   editingTokenId = record?.id ?? null;
   const form = $("token-form");
+  const errorEl = $("token-form-error");
+  if (errorEl) errorEl.hidden = true;
   localizeValue($("token-dialog-title"), () => translate(record ? "编辑 API 凭证" : "新建 API 凭证"));
   form.elements.namedItem("name").value = record?.name ?? "";
   const scope = record?.scope ?? "image";
   form.elements.namedItem("scope").value = scope;
   form.elements.namedItem("webdav_access").value = record?.webdav_access ?? "none";
-  populateTokenFolderOptions(scope, record?.default_folder_id ?? "");
+  populateTokenFolderOptions(scope, record?.default_folder_id ?? "", record?.default_folder_name ?? "");
   form.elements.namedItem("daily_max_count").value = record?.daily_max_count ?? "";
   form.elements.namedItem("daily_max_mib").value = record?.daily_max_bytes
     ? Math.max(1, Math.round(record.daily_max_bytes / MiB))
@@ -809,30 +971,36 @@ async function refreshTokens() {
       head.append(davBadge);
     }
 
-    const folderText = item.default_folder_id
-      ? (item.default_folder_valid
-        ? "/" + folderPath(item.default_folder_id).map((f) => f.name).join("/")
-        : `${item.default_folder_name || item.default_folder_id}（已失效）`)
-      : translate("不限目录");
-    const dailyCountText = item.daily_max_count !== null
-      ? `${item.daily_upload_count}/${item.daily_max_count}`
-      : `${item.daily_upload_count}/不限`;
-    const dailyBytesText = item.daily_max_bytes !== null
-      ? `${formatEntrySize(item.daily_bytes)}/${formatEntrySize(item.daily_max_bytes)}`
-      : `${formatEntrySize(item.daily_bytes)}/不限`;
-    const lastUsedText = item.last_used_at ? formatEntryDate(item.last_used_at) : translate("尚未使用");
-
     const meta = document.createElement("div");
     meta.className = "token-meta";
     const dirSpan = document.createElement("span");
-    dirSpan.textContent = translate("默认目录：{dir}", { dir: folderText });
+    localizeValue(dirSpan, () => {
+      const folderText = item.default_folder_id
+        ? (item.default_folder_valid
+          ? "/" + folderPath(item.default_folder_id).map((f) => f.name).join("/")
+          : `${item.default_folder_name || item.default_folder_id}${translate("（原目录已失效）")}`)
+        : translate("不限目录");
+      return translate("默认目录：{dir}", { dir: folderText });
+    });
     const dailySpan = document.createElement("span");
-    dailySpan.textContent = translate("今日({date})：{count} 次 · {bytes}", { date: todayUtc, count: dailyCountText, bytes: dailyBytesText });
+    localizeValue(dailySpan, () => {
+      const unlimited = translate("不限");
+      const dailyCountText = item.daily_max_count !== null
+        ? `${item.daily_upload_count}/${item.daily_max_count}`
+        : `${item.daily_upload_count}/${unlimited}`;
+      const dailyBytesText = item.daily_max_bytes !== null
+        ? `${formatEntrySize(item.daily_bytes)}/${formatEntrySize(item.daily_max_bytes)}`
+        : `${formatEntrySize(item.daily_bytes)}/${unlimited}`;
+      return translate("今日({date})：{count} 次 · {bytes}", { date: todayUtc, count: dailyCountText, bytes: dailyBytesText });
+    });
     const totalSpan = document.createElement("span");
-    totalSpan.textContent = translate("累计：{count} 次 · {bytes} · 最近：{last}", {
-      count: item.upload_count,
-      bytes: formatEntrySize(item.total_bytes),
-      last: lastUsedText
+    localizeValue(totalSpan, () => {
+      const lastUsedText = item.last_used_at ? formatEntryDate(item.last_used_at) : translate("尚未使用");
+      return translate("累计：{count} 次 · {bytes} · 最近：{last}", {
+        count: item.upload_count,
+        bytes: formatEntrySize(item.total_bytes),
+        last: lastUsedText
+      });
     });
     meta.append(dirSpan, dailySpan, totalSpan);
     info.append(head, meta);
@@ -842,19 +1010,40 @@ async function refreshTokens() {
     actions.append(
       localizedButton("编辑", () => openTokenDialog(item)),
       localizedButton("替换密钥", async () => {
-        if (!confirm(translate("替换「{name}」的密钥？旧密钥将立即失效。", { name: item.name }))) return;
+        const ok = await confirmAction({
+          title: "替换密钥",
+          message: translate("替换「{name}」的密钥？旧密钥将立即失效。", { name: item.name }),
+          confirmLabel: translate("替换密钥"),
+          danger: true
+        }, translate);
+        if (!ok) return;
         const { token: newSecret } = await api(`/api/tokens/${item.id}/rotate`, { method: "POST" });
         showTokenSecret(newSecret, "已替换凭证密钥（仅展示一次，旧密钥已失效）");
         await refreshTokens();
       }),
       localizedButton(item.status === "active" ? "作废" : "启用", async () => {
         const nextStatus = item.status === "active" ? "revoked" : "active";
+        if (nextStatus === "revoked") {
+          const ok = await confirmAction({
+            title: "确定作废凭证？",
+            message: translate("作废后使用该凭证的客户端（如 PicGo / Rclone）将立即被拒绝访问（可随时重新启用）。"),
+            confirmLabel: translate("作废"),
+            danger: true
+          }, translate);
+          if (!ok) return;
+        }
         await api(`/api/tokens/${item.id}`, { method: "PATCH", json: { status: nextStatus } });
         await refreshTokens();
         notice(translate(nextStatus === "revoked" ? "已作废凭证「{name}」" : "已启用凭证「{name}」", { name: item.name }));
       }),
       localizedButton("删除", async () => {
-        if (!confirm(translate("永久删除凭证「{name}」及其统计记录？", { name: item.name }))) return;
+        const ok = await confirmAction({
+          title: "确定永久删除？",
+          message: translate("永久删除凭证「{name}」及其统计记录？", { name: item.name }),
+          confirmLabel: translate("永久删除"),
+          danger: true
+        }, translate);
+        if (!ok) return;
         await api(`/api/tokens/${item.id}`, { method: "DELETE" });
         await refreshTokens();
       })
@@ -890,9 +1079,16 @@ async function remove(item, refreshAfter = true) {
     result = await api(path, options);
   } catch (error) {
     if (error.code !== "LEGACY_DESTINATION") throw error;
-    const same = confirm(translate("部分旧文件未记录原始存储位置。只有这些文件确实存放在当前配置的位置时，才点击确定同步删除。"));
-    if (!same && !confirm(translate("从云盘移除这些旧文件，保留它们的原始消息？"))) return false;
-    result = await api(path + "?legacy=" + (same ? "current" : "skip"), options);
+    const choice = await choiceDialog({
+      title: "部分旧文件未记录原始位置",
+      message: translate("部分旧文件未记录原始存储位置。只有这些文件确实存放在当前配置的位置时，才点击确定同步删除。"),
+      choices: [
+        { label: translate("仅从云盘移除（保留原消息）"), value: "skip", primary: true },
+        { label: translate("同时尝试清理当前频道消息"), value: "current", danger: true }
+      ]
+    }, translate);
+    if (!choice) return false;
+    result = await api(path + "?legacy=" + choice, options);
   }
   const { removed, originalConfirmed, originalUnconfirmed } = result;
   let message = translate("已从云盘移除 {count} 项", { count: removed });
@@ -912,47 +1108,84 @@ function batchChecks() {
 
 function updateBatchControls() {
   const checks = batchChecks();
-  const count = checks.filter(check => check.checked).length;
-  localizeValue($("batch-count"), () => translate("已选 {count} 项", { count }));
-  $("batch-all").checked = count > 0 && count === checks.length;
-  $("batch-all").indeterminate = count > 0 && count < checks.length;
+  const pageChecked = checks.filter(check => check.checked).length;
+  const totalSelected = selectedBatchMap.size;
+  localizeValue($("batch-count"), () => translate("已选 {count} 项", { count: totalSelected }));
+  $("batch-all").checked = checks.length > 0 && pageChecked === checks.length;
+  $("batch-all").indeterminate = pageChecked > 0 && pageChecked < checks.length;
   $("batch-all").disabled = batchBusy || !checks.length;
   $("batch-toggle").disabled = batchBusy;
-  $("batch-delete").disabled = $("batch-move").disabled = batchBusy || !count;
+  $("batch-delete").disabled = $("batch-move").disabled = batchBusy || !totalSelected;
+  $("batch-clear").hidden = totalSelected === 0;
+  $("batch-clear").disabled = batchBusy;
+
+  const selectedImages = [...selectedBatchMap.values()].filter((item) => Boolean(directImageAddress(item)));
+  $("batch-copy-urls").hidden = $("batch-copy-md").hidden = selectedImages.length === 0;
+  $("batch-copy-urls").disabled = $("batch-copy-md").disabled = batchBusy;
   for (const check of checks) check.disabled = batchBusy;
 }
 
 function batchItems() {
-  const ids = new Set(batchChecks().filter(check => check.checked).map(check => check.value));
-  return visibleEntries.filter(item => ids.has(item.id) &&
-    !folderPath(item.parent_id).some(folder => ids.has(folder.id)));
+  const ids = new Set(selectedBatchMap.keys());
+  return [...selectedBatchMap.values()].filter(item =>
+    !folderPath(item.parent_id).some(folder => ids.has(folder.id))
+  );
 }
 
-async function runBatch(items, label, operation) {
+async function runBatch(items, label, progressKey, operation) {
   if (batchBusy || !items.length) return;
   const session = token;
   batchBusy = true;
   updateBatchControls();
   let completed = 0;
+  let cancelled = false;
   const failures = [];
+  const progressToast = toasts.show(
+    translate(progressKey, { done: 0, total: items.length }),
+    {
+      duration: 0,
+      actionLabel: translate("取消"),
+      onAction: () => {
+        cancelled = true;
+        progressToast.update(translate("正在处理…"), { hideAction: true });
+      }
+    }
+  );
   try {
     for (const item of items) {
-      if (!token || token !== session) break;
+      if (!token || token !== session || cancelled) break;
       try {
         if (await operation(item) !== false) completed += 1;
         else failures.push(item.name + " · " + translate("已跳过"));
       } catch (error) {
         failures.push(item.name + " · " + error.message);
       }
+      progressToast.update(translate(progressKey, { done: completed, total: items.length }));
     }
+    progressToast.close();
     if (!token || token !== session) return;
-    notice([translate(label, { done: completed, total: items.length }), ...failures].join("\n"), failures.length > 0);
+    selectedBatchMap.clear();
+    const summaryLine = cancelled
+      ? translate("已取消剩余任务（已完成 {done}/{total} 项）", { done: completed, total: items.length })
+      : translate(label, { done: completed, total: items.length });
+    notice([summaryLine, ...failures].join("\n"), failures.length > 0);
     if (completed && items.some(item => item.kind === "folder")) await loadFolderTree();
     await refresh();
   } finally {
+    progressToast.close();
     batchBusy = false;
     updateBatchControls();
   }
+}
+
+function openMoveDialog(items) {
+  moveTargets = items;
+  const blocked = new Set(items.filter(item => item.kind === "folder").map(item => item.id));
+  const targets = [...folderIndex.values()].filter(folder => !folderPath(folder.id).some(item => blocked.has(item.id)));
+  $("batch-destination").replaceChildren(new Option(translate("根目录"), ""), ...targets.map(folder =>
+    new Option("/" + folderPath(folder.id).map(item => item.name).join("/"), folder.id)));
+  localizeValue($("batch-move-title"), () => items.length === 1 ? translate("移动到…") + " · " + items[0].name : translate("批量移动"));
+  $("batch-move-dialog").showModal();
 }
 
 function renderItem(item, entries) {
@@ -964,11 +1197,16 @@ function renderItem(item, entries) {
   check.type = "checkbox";
   check.className = "batch-check";
   check.value = item.id;
+  check.checked = selectedBatchMap.has(item.id);
   localizeValue(check, () => translate("选择 {name}", { name: item.name }), "@aria-label");
-  check.addEventListener("change", updateBatchControls);
+  check.addEventListener("change", () => {
+    if (check.checked) selectedBatchMap.set(item.id, item);
+    else selectedBatchMap.delete(item.id);
+    updateBatchControls();
+  });
   li.append(check);
   li.addEventListener("click", event => {
-    if ($("batch-toolbar").hidden || event.target === check || event.target.closest(".actions, .rename-editor, .scroll-line-arrow")) return;
+    if ($("batch-toolbar").hidden || event.target === check || event.target.closest(".actions, .rename-wrap, .scroll-line-arrow")) return;
     event.stopImmediatePropagation();
     event.preventDefault();
     if (!batchBusy) check.click();
@@ -1025,7 +1263,8 @@ function renderItem(item, entries) {
   badges.className = "entry-badges scroll-fade-line";
   const statusRow = document.createElement("div");
   statusRow.className = "entry-info-line entry-status-row scroll-fade-line";
-  statusRow.append(sharingBadge(item));
+  const shareBadge = sharingBadge(item);
+  if (shareBadge) statusRow.append(shareBadge);
   const imgBadge = imageHostBadge(item);
   if (imgBadge) statusRow.append(imgBadge);
   const tagsRow = document.createElement("div");
@@ -1101,11 +1340,20 @@ function renderItem(item, entries) {
       actions.append(badge);
     }
     if (directUrl) {
-      actions.append(localizedButton("复制直链", () => copyLinkText(directUrl, (msg) => notice(msg))));
+      const copyBtn = localizedButton("复制直链", () => copyLinkText(directUrl, (msg) => notice(msg)));
+      copyBtn.className = "grid-primary-action";
+      actions.append(copyBtn);
+      const dlBtn = localizedButton("下载", () => download(item));
+      dlBtn.className = "grid-hide-action";
+      actions.append(dlBtn);
+    } else {
+      const dlBtn = localizedButton("下载", () => download(item));
+      dlBtn.className = "grid-primary-action";
+      actions.append(dlBtn);
     }
-    actions.append(localizedButton("下载", () => download(item)));
     menu.append(localizedButton("预览", openPreview));
     if (directUrl) {
+      menu.append(localizedButton("下载", () => download(item)));
       const links = formatImageLinks(directUrl, item.name);
       menu.append(
         localizedButton("复制 Markdown", () => copyLinkText(links.markdown, (msg) => notice(msg), "已复制 Markdown 外链")),
@@ -1113,11 +1361,26 @@ function renderItem(item, entries) {
         localizedButton("复制 BBCode", () => copyLinkText(links.bbcode, (msg) => notice(msg), "已复制 BBCode 外链")),
         localizedButton(item.image_blocked ? "恢复外链" : "阻断外链", async () => {
           const next = !item.image_blocked;
+          if (next) {
+            const ok = await confirmAction({
+              title: "确定阻断外链？",
+              message: translate("阻断后该图片的 /i/ 直链将立即返回 403，外部引用文章中的图片将无法加载（可随时恢复）。"),
+              confirmLabel: translate("阻断外链"),
+              danger: true
+            }, translate);
+            if (!ok) return;
+          }
           await update(item, { image_blocked: next });
           notice(translate(next ? "已阻断「{name}」的外链访问" : "已恢复「{name}」的外链访问", { name: item.name }));
         }),
         localizedButton("重置短码", async () => {
-          if (!confirm(translate("重置「{name}」的图床短码？旧外链将立即失效并清零访问统计。", { name: item.name }))) return;
+          const ok = await confirmAction({
+            title: "重置短码",
+            message: translate("重置「{name}」的图床短码？旧外链将立即失效并清零访问统计。", { name: item.name }),
+            confirmLabel: translate("重置短码"),
+            danger: true
+          }, translate);
+          if (!ok) return;
           const res = await update(item, { reset_image_code: true });
           if (res?.url) await copyLinkText(res.url, (msg) => notice(msg), "已重置图床短码并复制新直链");
         })
@@ -1135,6 +1398,15 @@ function renderItem(item, entries) {
     }
     menu.append(localizedButton(item.image_host ? "关闭图床" : "开启图床", async () => {
       const next = !item.image_host;
+      if (!next && item.share_code && !shareExpired(item)) {
+        const ok = await confirmAction({
+          title: "确认降级为普通公开目录？",
+          message: translate("警告：关闭图床权限后，当前公开链接将允许所有访客向该目录上传文件与新建子目录。"),
+          confirmLabel: translate("确认关闭图床"),
+          danger: true
+        }, translate);
+        if (!ok) return;
+      }
       await update(item, { image_host: next });
       notice(translate(next ? "已开启「{name}」的图床权限" : "已关闭「{name}」的图床权限", { name: item.name }));
     }));
@@ -1147,15 +1419,26 @@ function renderItem(item, entries) {
   }
   menu.append(
     localizedButton("重命名", () => renameInline(item, open)),
+    localizedButton("移动到…", () => openMoveDialog([item])),
     localizedButton("标签", async () => {
-      const value = prompt(translate("用逗号分隔标签"), item.tags.join(", "));
-      if (value !== null) await update(item, { tags: value.split(/[,，]/).map((part) => part.trim()).filter(Boolean) });
+      const nextTags = await editTagsDialog({
+        title: translate("标签") + " · " + item.name,
+        tags: item.tags
+      }, translate);
+      if (nextTags !== null) await update(item, { tags: nextTags });
     }),
     localizedButton("删除", async () => {
       const message = folder
         ? translate("删除此目录及所有子项目，并尝试同步删除原始消息？")
         : translate("删除此文件、撤销分享链接，并尝试同步删除原始消息？");
-      if (!confirm(message)) return;
+      const ok = await confirmAction({
+        title: "确定永久删除？",
+        message,
+        warning: translate("此操作不可撤销。除云盘目录与索引外，相关公开链接与图床直链也会失效，并尝试清理 Telegram 原始消息。"),
+        confirmLabel: translate("永久删除"),
+        danger: true
+      }, translate);
+      if (!ok) return;
       await remove(item);
     })
   );
@@ -1169,21 +1452,68 @@ function renderItem(item, entries) {
       if (activeActionMenu && activeActionMenu !== actionEntry) closeActiveActionMenu();
       activeActionMenu = actionEntry;
       positionFloatingActionMenu(actionEntry);
+      queueMicrotask(() => {
+        if (details.open) menu.querySelector("button:not(:disabled)")?.focus({ preventScroll: true });
+      });
     } else {
       restoreActionMenu(actionEntry);
     }
   });
-  menu.addEventListener("click", () => { closeActiveActionMenu(); });
+  menu.addEventListener("keydown", (event) => {
+    const itemsList = [...menu.querySelectorAll("button:not(:disabled)")];
+    if (!itemsList.length) return;
+    const idx = itemsList.indexOf(document.activeElement);
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      itemsList[(idx + 1) % itemsList.length].focus();
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      itemsList[(idx - 1 + itemsList.length) % itemsList.length].focus();
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      itemsList[0].focus();
+    } else if (event.key === "End") {
+      event.preventDefault();
+      itemsList.at(-1).focus();
+    }
+  });
+  menu.addEventListener("click", () => {
+    const stillInMenu = menu.contains(document.activeElement);
+    closeActiveActionMenu(stillInMenu);
+  });
   actions.append(details);
   li.append(zone, tile, name, actions);
   li.classList.add("entry-openable");
   li.addEventListener("click", (event) => {
-    if (event.target === check || open.hidden || open.contains(event.target) || actions.contains(event.target) || event.target.closest(".rename-editor, .scroll-line-arrow")) return;
+    if (event.target === check || open.hidden || open.contains(event.target) || actions.contains(event.target) || event.target.closest(".rename-wrap, .scroll-line-arrow")) return;
     if (!$("entries").classList.contains("entries-grid") && !event.target.closest(".entry-name-zone, .file-tile, .entry-title-wrap, .entry-badges-box, .entry-badges")) return;
     open.click();
   });
   return li;
 }
+
+function updateSearchBanner() {
+  const banner = $("search-active-banner");
+  const textEl = $("search-active-text");
+  if (!banner || !textEl) return;
+  const active = Boolean(query || tag || fileType);
+  banner.hidden = !active;
+  if (!active) return;
+  const parts = [];
+  if (query) parts.push(query);
+  if (tag) parts.push(`#${tag}`);
+  if (fileType) {
+    const typeSelect = $("file-type");
+    const opt = typeSelect?.selectedOptions?.[0];
+    if (opt) parts.push(opt.textContent);
+  }
+  localizeValue(textEl, () => translate("正在全盘搜索：{term}", { term: parts.join(" · ") }));
+}
+
+$("search-clear-btn")?.addEventListener("click", action(async () => {
+  resetFilters();
+  await refresh();
+}));
 
 async function refresh(focus = null, folderTree = null) {
   const sequence = ++listing;
@@ -1197,6 +1527,7 @@ async function refresh(focus = null, folderTree = null) {
   if (focus) page = Math.floor(result.offset / pageSize);
   selectTreeFolder();
   updateImageHostToolbar();
+  updateSearchBanner();
   if (!result.entries.length && page > 0) {
     page -= 1;
     return refresh();
@@ -1225,6 +1556,9 @@ async function refresh(focus = null, folderTree = null) {
   closeActiveActionMenu();
   hideAdminTooltip();
   visibleEntries = result.entries;
+  const hasViewsColumn = Boolean(currentFolder() && isImageHostFolder(currentFolder())) ||
+    visibleEntries.some((entry) => entry.kind !== "folder" && isImageHostFolder(entry.parent_id) && Boolean(directImageAddress(entry)));
+  dropZone.classList.toggle("has-image-views", hasViewsColumn);
   entries.replaceChildren(...visibleEntries.map(item => renderItem(item, visibleEntries)));
   updateBatchControls();
   syncAdminListColumns();
@@ -1235,8 +1569,24 @@ async function refresh(focus = null, folderTree = null) {
     row?.scrollIntoView({ block: "nearest" });
     row?.querySelector(".entry-title").focus({ preventScroll: true });
   }
-  $("empty").hidden = result.entries.length > 0;
+  const isEmpty = result.entries.length === 0;
+  $("empty").hidden = !isEmpty;
   localizeValue($("empty-message"), () => query || tag || fileType ? translate("没有符合条件的项目。") : translate("这个文件夹还没有文件。"));
+  const emptyActions = $("empty-actions");
+  emptyActions.replaceChildren();
+  if (isEmpty) {
+    if (query || tag || fileType) {
+      emptyActions.append(localizedButton("清除筛选", async () => {
+        resetFilters();
+        await refresh();
+      }));
+    } else {
+      const uploadBtn = localizedButton("上传文件", () => $("file-input").click());
+      uploadBtn.className = "primary";
+      const mkdirBtn = localizedButton("新建文件夹", () => $("new-folder").click());
+      emptyActions.append(uploadBtn, mkdirBtn);
+    }
+  }
   $("pagination").hidden = !page && !result.hasMore;
   $("previous").disabled = page === 0;
   $("next").disabled = !result.hasMore;
@@ -1270,11 +1620,15 @@ async function uploadItems(items, parent = currentFolder()) {
   const subpath = inImageHost && parent === currentFolder() ? $("admin-image-subpath").value.trim() : "";
   const uploadTags = inImageHost && parent === currentFolder() ? $("admin-image-tags").value.trim() : "";
   setUploadBusy(true);
+  uploadAbort = new AbortController();
   const failures = [];
+  const uploadedLinks = [];
   let completed = 0;
   let created = 0;
   let index = 0;
-  const feedback = createUploadFeedback($("upload-progress"), translate);
+  const feedback = createUploadFeedback($("upload-progress"), translate, {
+    onCancel: () => uploadAbort?.abort()
+  });
   const ensurePath = uploadDirectories(parent, async (name, target) => {
     const { id } = await api("/api/folders", { method: "POST", json: { name, parent: target || null } });
     created += 1;
@@ -1285,6 +1639,7 @@ async function uploadItems(items, parent = currentFolder()) {
     if (!items.length) return;
     const total = items.filter(item => item.file).length;
     for (let { file, path } of items) {
+      if (uploadAbort.signal.aborted) break;
       try {
         if (!file) {
           await ensurePath(path);
@@ -1302,14 +1657,31 @@ async function uploadItems(items, parent = currentFolder()) {
         if (!path.length && subpath) params.set("subpath", subpath);
         if (uploadTags) params.set("tags", uploadTags);
         const updateProgress = feedback.progress(file, position, total);
-        const payload = await uploadFile("/api/upload?" + params, file, { Authorization: "Bearer " + token }, updateProgress, language === "zh" ? null : translate);
+        const payload = await uploadFile("/api/upload?" + params, file, { Authorization: "Bearer " + token }, updateProgress, translate, uploadAbort.signal);
         if (payload?.created_folders) created += payload.created_folders;
+        if (payload?.url) {
+          uploadedLinks.push({
+            name: file.name,
+            url: payload.url,
+            markdown: payload.markdown ?? `![${file.name}](${payload.url})`,
+            html: payload.html ?? "",
+            bbcode: payload.bbcode ?? ""
+          });
+        }
         completed += 1;
       } catch (error) {
+        if (error.aborted) {
+          failures.push(translate("上传已取消。"));
+          break;
+        }
         if (error.status === 401) loggedOut();
         failures.push([...path, ...(file ? [file.name] : [])].join("/") + " · " + error.message);
         if (!token) throw error;
       }
+    }
+    if (uploadedLinks.length) {
+      recentImageResults = [...uploadedLinks, ...recentImageResults].slice(0, 50);
+      renderImageResults();
     }
     const summary = [translate("已上传 {done}/{total} 个文件", { done: completed, total })];
     if (created) summary.push(translate("已创建 {count} 个文件夹", { count: created }));
@@ -1326,6 +1698,7 @@ async function uploadItems(items, parent = currentFolder()) {
     feedback.finish(error.message, true);
     throw error;
   } finally {
+    uploadAbort = null;
     feedback.close();
     setUploadBusy(false);
   }
@@ -1349,33 +1722,69 @@ $("batch-toggle").addEventListener("click", () => {
   $("entries").classList.toggle("batch-mode", enabled);
   $("batch-toggle").setAttribute("aria-pressed", String(enabled));
   localizeValue($("batch-toggle"), () => enabled ? translate("退出批量") : translate("批量操作"));
-  for (const check of batchChecks()) check.checked = false;
+  if (!enabled) selectedBatchMap.clear();
+  for (const check of batchChecks()) check.checked = selectedBatchMap.has(check.value);
   updateBatchControls();
   syncAdminListColumns();
 });
 $("batch-all").addEventListener("change", event => {
-  for (const check of batchChecks()) check.checked = event.target.checked;
+  for (const check of batchChecks()) {
+    check.checked = event.target.checked;
+    const item = visibleEntries.find((e) => e.id === check.value);
+    if (check.checked && item) selectedBatchMap.set(item.id, item);
+    else selectedBatchMap.delete(check.value);
+  }
   updateBatchControls();
+});
+$("batch-clear")?.addEventListener("click", () => {
+  selectedBatchMap.clear();
+  for (const check of batchChecks()) check.checked = false;
+  updateBatchControls();
+});
+$("batch-copy-urls")?.addEventListener("click", () => {
+  const urls = [...selectedBatchMap.values()].map(directImageAddress).filter(Boolean);
+  if (!urls.length) return;
+  void copyLinkText(urls.join("\n"), (msg) => notice(msg), "已复制全部图片直链");
+});
+$("batch-copy-md")?.addEventListener("click", () => {
+  const mds = [...selectedBatchMap.values()]
+    .map((item) => {
+      const url = directImageAddress(item);
+      return url ? formatImageLinks(url, item.name).markdown : null;
+    })
+    .filter(Boolean);
+  if (!mds.length) return;
+  void copyLinkText(mds.join("\n"), (msg) => notice(msg), "已复制全部 Markdown");
 });
 $("batch-delete").addEventListener("click", action(async () => {
   const items = batchItems();
-  if (!items.length || !confirm(translate("删除选中的 {count} 项及其子项目，并尝试同步删除原始消息？", { count: items.length }))) return;
-  await runBatch(items, "已删除 {done}/{total} 项", item => remove(item, false));
+  if (!items.length) return;
+  const previewNames = items.slice(0, 5).map((item) => item.name);
+  if (items.length > 5) previewNames.push(`… (+${items.length - 5})`);
+  const ok = await confirmAction({
+    title: "确定删除选中项目？",
+    message: translate("删除选中的 {count} 项及其子项目，并尝试同步删除原始消息？", { count: items.length }),
+    details: previewNames,
+    warning: translate("此操作不可撤销。除云盘目录与索引外，相关公开链接与图床直链也会失效，并尝试清理 Telegram 原始消息。"),
+    confirmLabel: translate("永久删除 {count} 项", { count: items.length }),
+    danger: true
+  }, translate);
+  if (!ok) return;
+  await runBatch(items, "已删除 {done}/{total} 项", "正在删除 {done}/{total} 项…", item => remove(item, false));
 }));
 $("batch-move").addEventListener("click", () => {
-  const blocked = new Set(batchItems().filter(item => item.kind === "folder").map(item => item.id));
-  const targets = [...folderIndex.values()].filter(folder => !folderPath(folder.id).some(item => blocked.has(item.id)));
-  $("batch-destination").replaceChildren(new Option(translate("根目录"), ""), ...targets.map(folder =>
-    new Option("/" + folderPath(folder.id).map(item => item.name).join("/"), folder.id)));
-  $("batch-move-dialog").showModal();
+  const items = batchItems();
+  if (items.length) openMoveDialog(items);
 });
 $("batch-move-form").addEventListener("submit", action(async event => {
   event.preventDefault();
   const parent = $("batch-destination").value || null;
   $("batch-move-dialog").close();
-  const items = batchItems().filter(item => (item.parent_id ?? null) !== parent);
+  const source = moveTargets ?? batchItems();
+  moveTargets = null;
+  const items = source.filter(item => (item.parent_id ?? null) !== parent);
   if (!items.length) return notice(translate("所选项目已在目标目录。"));
-  await runBatch(items, "已移动 {done}/{total} 项", item => api(itemPath(item), { method: "PATCH", json: { parent } }));
+  await runBatch(items, "已移动 {done}/{total} 项", "正在移动 {done}/{total} 项…", item => api(itemPath(item), { method: "PATCH", json: { parent } }));
 }));
 
 document.addEventListener("paste", action(async (event) => {
@@ -1386,9 +1795,19 @@ document.addEventListener("paste", action(async (event) => {
   await upload(files);
 }));
 
+$("toggle-token-visibility")?.addEventListener("click", () => {
+  const input = $("token");
+  const btn = $("toggle-token-visibility");
+  const showing = input.type === "text";
+  input.type = showing ? "password" : "text";
+  btn.setAttribute("aria-pressed", String(!showing));
+  localizeValue(btn, () => translate(showing ? "显示密钥" : "隐藏密钥"), "@aria-label");
+  localizeValue(btn, () => translate(showing ? "显示密钥" : "隐藏密钥"), "title");
+});
+
 $("login").addEventListener("submit", action(async (event) => {
   event.preventDefault();
-  const loginButton = event.submitter ?? $("login").querySelector("button");
+  const loginButton = event.submitter ?? $("login").querySelector("button:not(.password-toggle)");
   if (loginButton.disabled) return;
   token = $("token").value.trim();
   notice();
@@ -1406,11 +1825,19 @@ $("back-to-files").addEventListener("click", () => { location.hash = ""; });
 $("back-from-tokens").addEventListener("click", () => { location.hash = ""; });
 window.addEventListener("hashchange", action(showWorkspaceView));
 $("create-token").addEventListener("click", () => openTokenDialog(null));
+$("tokens-empty-create")?.addEventListener("click", () => openTokenDialog(null));
 $("copy-token-secret").addEventListener("click", () => {
   const secret = $("token-secret-value").value;
   if (secret) void copyLinkText(secret, (msg) => notice(msg), "已复制凭证密钥");
 });
-$("close-token-secret").addEventListener("click", () => {
+$("close-token-secret").addEventListener("click", async () => {
+  const ok = await confirmAction({
+    title: "确定关闭密钥横幅？",
+    message: translate("关闭后系统将无法再次显示明文密钥；如未复制保存，之后只能点击「替换密钥」重新生成。"),
+    confirmLabel: translate("我已保存，关闭"),
+    danger: true
+  }, translate);
+  if (!ok) return;
   $("token-secret-banner").hidden = true;
   $("token-secret-value").value = "";
 });
@@ -1420,12 +1847,23 @@ $("token-form").elements.namedItem("scope").addEventListener("change", (event) =
 $("token-form").addEventListener("submit", action(async (event) => {
   event.preventDefault();
   const form = event.target;
+  const scope = form.elements.namedItem("scope").value;
+  const webdav = form.elements.namedItem("webdav_access").value;
+  const errorEl = $("token-form-error");
+  if (scope === "none" && webdav === "none") {
+    if (errorEl) {
+      errorEl.textContent = translate("请至少启用一项上传 API 或 WebDAV 权限。");
+      errorEl.hidden = false;
+    }
+    return;
+  }
+  if (errorEl) errorEl.hidden = true;
   const countRaw = form.elements.namedItem("daily_max_count").value.trim();
   const mibRaw = form.elements.namedItem("daily_max_mib").value.trim();
   const payload = {
     name: form.elements.namedItem("name").value.trim(),
-    scope: form.elements.namedItem("scope").value,
-    webdav_access: form.elements.namedItem("webdav_access").value,
+    scope,
+    webdav_access: webdav,
     default_folder_id: form.elements.namedItem("default_folder_id").value || null,
     daily_max_count: countRaw ? Number(countRaw) : null,
     daily_max_bytes: mibRaw ? Math.round(Number(mibRaw) * MiB) : null
@@ -1450,8 +1888,15 @@ $("admin-referer-btn").addEventListener("click", () => {
   if (folder) editRefererAllowlist(folder);
 });
 $("referer-inherit").addEventListener("change", (event) => {
-  $("referer-allowlist-input").disabled = event.target.checked;
+  const input = $("referer-allowlist-input");
+  input.disabled = event.target.checked;
+  if (!event.target.checked && !input.value.trim() && refererFolder) {
+    const inherited = effectiveFolderAllowlist(refererFolder.id, false);
+    if (Array.isArray(inherited)) input.value = inherited.join("\n");
+  }
+  updateRefererPreview();
 });
+$("referer-allowlist-input").addEventListener("input", updateRefererPreview);
 $("referer-form").addEventListener("submit", action(async (event) => {
   event.preventDefault();
   if (!refererFolder) return;
@@ -1482,10 +1927,20 @@ $("links-next").addEventListener("click", action(async () => { linksPage += 1; a
 $("share-form").addEventListener("submit", action(async (event) => {
   event.preventDefault();
   const item = shareItem;
+  const nextImageHost = item.kind === "folder" ? $("share-image-host").checked : undefined;
+  if (item.kind === "folder" && item.image_host && !nextImageHost && item.share_code && !shareExpired(item)) {
+    const ok = await confirmAction({
+      title: "确认降级为普通公开目录？",
+      message: translate("警告：关闭图床权限后，当前公开链接将允许所有访客向该目录上传文件与新建子目录。"),
+      confirmLabel: translate("确认关闭图床"),
+      danger: true
+    }, translate);
+    if (!ok) return;
+  }
   const value = $("share-duration").value;
   const changes = { share: true };
   if (value !== "keep") changes.duration = value === "permanent" ? null : Number(value);
-  if (item.kind === "folder") changes.image_host = $("share-image-host").checked;
+  if (item.kind === "folder") changes.image_host = nextImageHost;
   $("save-share").disabled = true;
   try {
     const link = await update(item, changes);
@@ -1500,14 +1955,19 @@ $("toggle-image-host").addEventListener("click", action(async () => {
   const folder = folderIndex.get(currentFolder());
   if (!folder) return;
   const next = !folder.image_host;
+  if (!next && folder.share_code && !shareExpired(folder)) {
+    const ok = await confirmAction({
+      title: "确认降级为普通公开目录？",
+      message: translate("警告：关闭图床权限后，当前公开链接将允许所有访客向该目录上传文件与新建子目录。"),
+      confirmLabel: translate("确认关闭图床"),
+      danger: true
+    }, translate);
+    if (!ok) return;
+  }
   await update(folder, { image_host: next });
   notice(translate(next ? "已开启「{name}」的图床权限" : "已关闭「{name}」的图床权限", { name: folder.name }));
 }));
 $("admin-pick-images").addEventListener("click", () => $("admin-image-input").click());
-$("admin-image-bar").addEventListener("click", (event) => {
-  if (event.target.closest("button, label, input, .image-api-bar, .admin-image-extras")) return;
-  if (!$("admin-pick-images").disabled) $("admin-image-input").click();
-});
 $("admin-image-input").addEventListener("change", action(async (event) => {
   const files = Array.from(event.target.files);
   event.target.value = "";
@@ -1520,7 +1980,7 @@ $("root-toggle").addEventListener("click", () => {
 });
 moveTarget($("go-root").parentElement, null, translate("根目录"));
 document.addEventListener("click", (event) => {
-  if (activeActionMenu && !activeActionMenu.details.contains(event.target) && !activeActionMenu.menu.contains(event.target)) {
+  if (activeActionMenu && !activeActionMenu.details.contains(event.target)) {
     closeActiveActionMenu();
   }
   for (const menu of document.querySelectorAll(".actions details[open]")) {
@@ -1528,11 +1988,34 @@ document.addEventListener("click", (event) => {
   }
 });
 document.addEventListener("keydown", (event) => {
-  if (event.key !== "Escape") return;
-  if (activeActionMenu) closeActiveActionMenu(true);
-  for (const menu of document.querySelectorAll(".actions details[open]")) {
-    if (menu.contains(document.activeElement)) menu.querySelector("summary").focus();
-    menu.open = false;
+  if (event.key === "Escape") {
+    if (activeActionMenu) {
+      closeActiveActionMenu(true);
+      return;
+    }
+    for (const menu of document.querySelectorAll(".actions details[open]")) {
+      if (menu.contains(document.activeElement)) menu.querySelector("summary").focus();
+      menu.open = false;
+      return;
+    }
+    if (!$("manager").hidden && !$("file-view").hidden && !document.querySelector("dialog[open]") && !$("batch-toolbar").hidden) {
+      $("batch-toggle").click();
+    }
+    return;
+  }
+  if ($("manager").hidden || $("file-view").hidden || document.querySelector("dialog[open]")) return;
+  if (event.target.closest("input, textarea, select, [contenteditable]")) return;
+  if (event.key === "/" && !event.ctrlKey && !event.metaKey && !event.altKey) {
+    event.preventDefault();
+    searchForm.elements.q.focus();
+  } else if (event.key === "F2") {
+    const focused = document.activeElement?.closest?.("#entries .entry-title");
+    const row = focused?.closest?.("li[data-entry-id]");
+    const item = row ? visibleEntries.find((e) => e.id === row.dataset.entryId) : null;
+    if (item && focused) {
+      event.preventDefault();
+      renameInline(item, focused);
+    }
   }
 });
 document.addEventListener("scroll", (event) => {
@@ -1567,7 +2050,13 @@ for (const input of searchForm.querySelectorAll('input[type="search"]')) {
 $("file-type").addEventListener("change", () => searchForm.requestSubmit());
 searchForm.elements.sort.addEventListener("change", () => searchForm.requestSubmit());
 $("new-folder").addEventListener("click", action(async () => {
-  const name = prompt(translate("目录名称"));
+  const name = await promptInput({
+    title: translate("新建目录"),
+    label: translate("目录名称"),
+    placeholder: translate("目录名称"),
+    confirmLabel: translate("新建目录"),
+    validate: (val) => val ? "" : translate("目录名称不能为空。")
+  }, translate);
   if (name === null) return;
   await api("/api/folders", { method: "POST", json: { name, parent: currentFolder() || null } });
   resetFilters();
@@ -1576,16 +2065,10 @@ $("new-folder").addEventListener("click", action(async () => {
 }));
 $("previous").addEventListener("click", action(async () => { page -= 1; await refresh(); }));
 $("next").addEventListener("click", action(async () => { page += 1; await refresh(); }));
-const uploadOptions = $("upload-options");
-function openUploadPicker(input) {
-  uploadOptions.open = false;
-  uploadOptions.querySelector("summary").focus();
-  input.click();
-}
-$("choose-files").addEventListener("click", () => openUploadPicker($("file-input")));
 const directoryInput = $("directory-input");
+$("choose-files").addEventListener("click", () => $("file-input").click());
 $("choose-directory").hidden = !("webkitdirectory" in directoryInput);
-$("choose-directory").addEventListener("click", () => openUploadPicker(directoryInput));
+$("choose-directory").addEventListener("click", () => directoryInput.click());
 directoryInput.addEventListener("change", action(async () => {
   const items = selectedDirectoryItems(directoryInput.files);
   directoryInput.value = "";
@@ -1631,6 +2114,9 @@ $("settings").addEventListener("click", () => {
   $("settings-dialog").showModal();
 });
 $("open-help").addEventListener("click", () => $("help-dialog").showModal());
+$("help-dialog").addEventListener("click", (event) => {
+  if (event.target === $("help-dialog")) $("help-dialog").close();
+});
 $("settings-form").addEventListener("submit", action(async (event) => {
   event.preventDefault();
   const form = new FormData(event.target);
@@ -1643,6 +2129,14 @@ $("settings-form").addEventListener("submit", action(async (event) => {
 for (const close of document.querySelectorAll("[data-close]")) {
   close.addEventListener("click", () => close.closest("dialog").close());
 }
-api("/api/config").then(applyConfig).catch((error) => notice(error.message, true));
+async function goRoot() {
+  if (location.hash === "#links" || location.hash === "#tokens") location.hash = "";
+  folders = [];
+  resetFilters();
+  setAdminSidebarOpen(false);
+  await refresh();
+}
+
+api("/api/config").then(applyConfig).catch(() => {});
 if (token) action(() => loggedIn(true))();
 else $("login").hidden = false;

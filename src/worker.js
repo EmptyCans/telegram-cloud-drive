@@ -1444,7 +1444,7 @@ async function publicFolder(request, db, env, url, code, folder) {
 
 async function publicShares(db, url) {
   const offset = Math.max(0, Math.min(1000000, Number.parseInt(url.searchParams.get("offset"), 10) || 0));
-  const { results } = await db.prepare(`SELECT name, kind, mime, share_code, image_host FROM entries AS item
+  const { results } = await db.prepare(`SELECT name, kind, mime, size, created_at, share_code, image_host FROM entries AS item
     WHERE deleted_at IS NULL AND share_code IS NOT NULL AND ${activeShare}
     AND NOT ${hasSharedAncestor("item.parent_id")}
     ORDER BY kind DESC, name COLLATE NOCASE, id LIMIT 51 OFFSET ?`).bind(offset).all();

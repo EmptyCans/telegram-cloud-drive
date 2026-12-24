@@ -11,17 +11,20 @@
   <link rel="modulepreload" href="/drive-i18n.js">
   <link rel="modulepreload" href="/file-icons.js">
   <link rel="modulepreload" href="/media-types.js">
+  <link rel="modulepreload" href="/entry-format.js">
   <link rel="modulepreload" href="/share-menu.js">
+  <link rel="modulepreload" href="/ui-feedback.js">
   <script type="module" src="/home.js"></script>
 </head>
-<body>
+<body class="home-page">
   <header class="site-header">
     <div class="header-inner">
-      <div class="brand">
+      <a class="brand brand-link" href="/" aria-label="返回首页">
         <span class="brand-mark" aria-hidden="true"><span class="icon icon-cloud"></span></span>
         <div><h1 id="title">云盘</h1><p id="description" hidden></p></div>
-      </div>
+      </a>
       <div class="row header-actions">
+        <a class="header-nav-link" href="/admin">管理后台</a>
         <a class="github-project" href="https://github.com/innboom/telegram-cloud-drive" target="_blank" rel="noopener noreferrer" aria-label="在 GitHub 查看项目" title="在 GitHub 查看项目"></a>
         <select data-drive-language aria-label="语言">
           <option value="zh" lang="zh-CN">中文</option>
@@ -34,13 +37,17 @@
   </header>
   <main>
     <section class="workspace inbox-panel public-home" aria-labelledby="public-shares-title">
-      <h2 id="public-shares-title">公开分享</h2>
-      <ul id="public-shares" class="inbox-grid" aria-labelledby="public-shares-title"></ul>
+      <div class="public-home-heading">
+        <h2 id="public-shares-title">公开分享</h2>
+        <span id="public-shares-count" class="sharing-badge" hidden></span>
+      </div>
+      <ul id="public-shares" class="inbox-grid public-shares-grid" aria-labelledby="public-shares-title"></ul>
       <p id="public-shares-status" role="status">正在加载公开分享…</p>
       <p id="public-copy-status" role="status"></p>
       <button id="public-shares-more" type="button" hidden>加载更多</button>
     </section>
   </main>
+  <footer class="drive-footer">Telegram Cloud Drive · MIT 许可证</footer>
   <button class="copy-share-menu" id="public-copy-share" type="button" hidden>复制分享链接</button>
 </body>
 </html>

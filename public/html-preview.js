@@ -1,14 +1,26 @@
 import { isRenderedDocument, isWorkbookPreview, previewType } from "./media-types.js";
-import { localizeDrive, localizeValue, translate } from "./drive-i18n.js";
+import { clearLocalizedValue, localizeDrive, localizeValue, translate } from "./drive-i18n.js";
 
+const statusWrap = document.getElementById("preview-status-wrap");
 const status = document.getElementById("status");
+const errorActions = document.getElementById("preview-error-actions");
+const topbar = document.getElementById("preview-topbar");
+const fileTitle = document.getElementById("preview-file-title");
+const topDownload = document.getElementById("preview-file-download");
 const frame = document.querySelector("iframe");
 localizeDrive();
 const embedded = window.parent !== window;
 const downloadTimeout = AbortSignal.timeout(30000);
 if (embedded) {
   document.body.classList.add("embedded-preview");
-  localizeValue(status, () => translate("正在加载预览…"));
+} else {
+  document.body.classList.add("preview-standalone");
+  topbar.hidden = false;
+}
+localizeValue(status, () => translate("正在加载预览…"));
+
+function showStatusContainer(visible) {
+  statusWrap.hidden = !visible;
 }
 
 function decodePlainText(buffer) {
@@ -26,25 +38,33 @@ function decodePlainText(buffer) {
   }
 }
 
-function downloadFallback(message, url, name) {
+function addActionLink(container, href, labelKey, downloadName = null) {
   const link = document.createElement("a");
-  link.href = url;
-  link.download = name;
-  link.textContent = "下载文件";
-  status.replaceChildren(message, " ", link);
-  status.hidden = false;
+  link.href = href;
+  if (downloadName !== null) link.download = downloadName;
+  localizeValue(link, () => translate(labelKey));
+  container.append(link);
   return link;
+}
+
+function downloadFallback(messageKey, url, name) {
+  localizeValue(status, () => translate(messageKey));
+  errorActions.replaceChildren();
+  addActionLink(errorActions, url, "下载文件", name);
+  if (!embedded) addActionLink(errorActions, "/", "返回首页");
+  errorActions.hidden = false;
+  showStatusContainer(true);
 }
 
 async function loadPreview() {
   const params = new URLSearchParams(location.search);
   const id = params.get("id");
   const code = location.pathname.match(/^\/s\/([a-zA-Z0-9_-]{12}|[a-f0-9]{18})$/)?.[1];
-  if (!code && location.hash) throw new Error("分享链接已失效，请索取新的短链接。");
-  if (!code && !/^[a-f0-9-]{36}$/.test(id ?? "")) throw new Error("文件地址无效。");
+  if (!code && location.hash) throw Object.assign(new Error("分享链接已失效，请索取新的短链接。"), { homeLink: true });
+  if (!code && !/^[a-f0-9-]{36}$/.test(id ?? "")) throw Object.assign(new Error("文件地址无效。"), { homeLink: true });
   const publicAccess = Boolean(code);
   const token = publicAccess ? null : sessionStorage.getItem("cloud-drive-token");
-  if (!publicAccess && !token) throw new Error("请登录云盘后重新打开该文件。");
+  if (!publicAccess && !token) throw Object.assign(new Error("请登录云盘后重新打开该文件。"), { adminLink: true, homeLink: true });
 
   const path = code
     ? "/api/share/" + code + "/download"
@@ -53,15 +73,28 @@ async function loadPreview() {
   const response = await fetch(path, { ...options, priority: "high", signal: downloadTimeout });
   if (!response.ok) {
     const { error } = await response.json().catch(() => ({}));
-    throw new Error(error ?? "无法打开文件，请重试。");
+    throw Object.assign(new Error(error ?? "无法打开文件，请重试。"), { homeLink: true });
   }
   const filename = response.headers.get("Content-Disposition")?.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
-  const name = filename ? decodeURIComponent(filename) : "文件";
+  const name = filename ? decodeURIComponent(filename) : translate("文件");
   document.title = name;
+  if (!embedded) {
+    clearLocalizedValue(fileTitle);
+    fileTitle.textContent = name;
+    if (publicAccess) {
+      topDownload.href = path;
+      topDownload.download = name;
+      topDownload.hidden = false;
+    }
+  }
   const type = previewType({ name, mime: response.headers.get("X-File-Mime") });
   if (!type) {
     await response.body?.cancel();
-    status.textContent = "此格式无法在线预览，请返回网盘下载。";
+    if (publicAccess) {
+      downloadFallback("此格式无法在线预览，请返回网盘下载。", path, name);
+    } else {
+      throw Object.assign(new Error("此格式无法在线预览，请返回网盘下载。"), { homeLink: true });
+    }
     return;
   }
   const kind = type.split("/")[0];
@@ -80,26 +113,32 @@ async function loadPreview() {
       downloadFallback("浏览器无法播放此文件。", path, name);
     });
     player.src = path + "?preview=1";
-    status.hidden = true;
+    showStatusContainer(false);
     document.body.append(player);
     return;
   }
   const blob = await response.blob();
+  const previewObjectUrl = URL.createObjectURL(blob.slice(0, blob.size, type));
+  if (!embedded && topDownload.hidden) {
+    topDownload.href = previewObjectUrl;
+    topDownload.download = name;
+    topDownload.hidden = false;
+  }
   if (type === "text/plain") {
     const text = document.createElement("pre");
     text.className = "plain-text-preview";
     text.textContent = decodePlainText(await blob.arrayBuffer());
     document.body.append(text);
-    status.hidden = true;
+    showStatusContainer(false);
     return;
   }
   if (isWorkbookPreview(type)) {
     try {
       const { renderWorkbook } = await import("/document-renderers.js");
       document.body.append(await renderWorkbook(blob));
-      status.hidden = true;
+      showStatusContainer(false);
     } catch {
-      downloadFallback("无法预览此工作簿。", URL.createObjectURL(blob), name);
+      downloadFallback("无法预览此工作簿。", previewObjectUrl, name);
     }
     return;
   }
@@ -111,15 +150,14 @@ async function loadPreview() {
       frame.classList.add("rendered-document");
       frame.srcdoc = await renderDocument(blob, type);
       frame.hidden = false;
-      status.hidden = true;
+      showStatusContainer(false);
     } catch {
-      downloadFallback("无法预览此文档。", URL.createObjectURL(blob), name);
+      downloadFallback("无法预览此文档。", previewObjectUrl, name);
     }
     return;
   }
   const pdf = type === "application/pdf";
-  if (pdf && await blob.slice(0, 5).text() !== "%PDF-") throw new Error("文件内容不是有效的 PDF，请下载后检查。");
-  const previewUrl = URL.createObjectURL(blob.slice(0, blob.size, type));
+  if (pdf && await blob.slice(0, 5).text() !== "%PDF-") throw Object.assign(new Error("文件内容不是有效的 PDF，请下载后检查。"), { homeLink: true });
   if (kind === "video" || kind === "audio") {
     const player = document.createElement(kind);
     player.className = "shared-media-player";
@@ -130,10 +168,10 @@ async function loadPreview() {
     player.setAttribute("aria-label", name);
     player.addEventListener("error", () => {
       player.hidden = true;
-      downloadFallback("浏览器无法播放此文件。", previewUrl, name);
+      downloadFallback("浏览器无法播放此文件。", previewObjectUrl, name);
     });
-    player.src = previewUrl;
-    status.hidden = true;
+    player.src = previewObjectUrl;
+    showStatusContainer(false);
     document.body.append(player);
     return;
   }
@@ -141,25 +179,32 @@ async function loadPreview() {
     const image = document.createElement("img");
     image.className = "shared-media-player";
     image.alt = name;
-    image.src = previewUrl;
-    status.hidden = true;
+    image.src = previewObjectUrl;
+    showStatusContainer(false);
     document.body.append(image);
     return;
   }
   if (pdf && navigator.pdfViewerEnabled === false) {
-    downloadFallback("此浏览器未启用 PDF 预览。", previewUrl, name);
+    downloadFallback("此浏览器未启用 PDF 预览。", previewObjectUrl, name);
     return;
   }
   // Native PDF viewers require a frame without sandbox restrictions. HTML keeps its sandbox.
   if (pdf) frame.removeAttribute("sandbox");
   if (type === "text/html") frame.sandbox.add("allow-pointer-lock");
-  frame.src = previewUrl;
+  frame.src = previewObjectUrl;
   frame.hidden = false;
-  status.hidden = true;
+  showStatusContainer(false);
 }
 
 loadPreview().catch((error) => {
   localizeValue(status, () => downloadTimeout.aborted && ["TimeoutError", "AbortError"].includes(error.name)
     ? translate("预览请求超时，请重新打开或下载原文件。")
-    : error.message);
+    : translate(error.message));
+  if (!embedded) {
+    errorActions.replaceChildren();
+    if (error.adminLink) addActionLink(errorActions, "/admin", "管理后台");
+    addActionLink(errorActions, "/", "返回首页");
+    errorActions.hidden = false;
+  }
+  showStatusContainer(true);
 });

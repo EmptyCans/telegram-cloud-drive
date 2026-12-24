@@ -1,4 +1,5 @@
 import { localizeValue, translate } from "./drive-i18n.js";
+import { copyTextSafely } from "./ui-feedback.js";
 
 export function bindShareMenu(panel, copyShare, status) {
   let shareLink;
@@ -31,12 +32,7 @@ export function bindShareMenu(panel, copyShare, status) {
     const url = shareLink?.href;
     closeShareMenu(true);
     if (!url) return;
-    try {
-      await navigator.clipboard.writeText(url);
-      localizeValue(status, () => translate("已复制公开链接"));
-    } catch {
-      prompt(translate("复制分享链接"), url);
-    }
+    await copyTextSafely(url, () => localizeValue(status, () => translate("已复制公开链接")), "已复制公开链接", translate);
   });
   copyShare.addEventListener("blur", () => closeShareMenu());
   copyShare.addEventListener("keydown", event => {
