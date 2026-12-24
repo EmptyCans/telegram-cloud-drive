@@ -173,16 +173,16 @@ small, p { color: var(--muted); }
 .brand-link:hover .brand-title, .brand-link:hover h1 { color: var(--accent-strong); }
 .brand-title { display: block; font-size: 20px; font-weight: 750; letter-spacing: -0.015em; line-height: 1.25; color: var(--text); }
 .brand p { font-size: 12.5px; margin-top: 2px; overflow-wrap: anywhere; }
-.brand-mark, .file-tile, .empty-mark {
+.file-tile, .empty-mark {
   display: inline-grid; place-items: center; flex: none; color: var(--accent); background: var(--accent-soft); border-radius: 12px;
 }
 .brand-mark {
+  display: block;
+  flex: none;
   width: 38px;
   height: 38px;
-  border-radius: 11px;
-  color: #ffffff;
-  background: linear-gradient(145deg, #4b78f4 0%, #244cc8 100%);
-  box-shadow: 0 3px 10px #2c58e233, inset 0 1px 0 #ffffff45;
+  border-radius: 9px;
+  box-shadow: 0 3px 10px #2c58e233;
 }
 main { flex: 1 0 auto; padding-block: clamp(16px, 2.5vw, 28px); }
 body:has(#login:not([hidden])) main { padding-top: clamp(36px, 9vh, 96px); }
@@ -1753,12 +1753,6 @@ dialog.media-preview {
 .media-stage #preview-content iframe { width: 100%; height: 100%; border: 0; border-radius: 8px; background: var(--surface); }
 
 .icon { display: inline-block; position: relative; width: 17px; height: 17px; flex: none; }
-.icon-cloud {
-  width: 22px;
-  height: 22px;
-  background: currentColor;
-  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M17.5 19H7a5 5 0 0 1-.5-9.97A6.5 6.5 0 0 1 19.2 10.6 4.2 4.2 0 0 1 17.5 19Z'/%3E%3C/svg%3E") center / contain no-repeat;
-}
 .icon-lock {
   width: 20px;
   height: 20px;
