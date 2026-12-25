@@ -3,7 +3,7 @@ import { createMediaPreview } from "./media-preview.js";
 import { previewType } from "./media-types.js";
 import { observeCovers } from "./media-covers.js";
 import { fileIcon } from "./file-icons.js";
-import { formatEntryDate, formatEntryKind, formatEntrySize, populateDisplayName, bindNameTooltip, bindListActionsSync } from "./entry-format.js";
+import { formatEntryDate, formatEntryKind, formatEntrySize, populateDisplayName, bindListActionsSync } from "./entry-format.js";
 import { clearLocalizedValue, localizeDrive, localizeValue, translate } from "./drive-i18n.js";
 import { bindViewSwitch } from "./view-switch.js";
 import { createUploadFeedback, droppedItems, pastedFiles, selectedDirectoryItems, uploadDirectories, uploadFile } from "./uploads.js";
@@ -106,7 +106,6 @@ function showMore(available) {
 }
 
 const viewSwitch = $("inbox-view-switch");
-const hideInboxTooltip = bindNameTooltip($("inbox-entries"));
 const syncInboxListColumns = bindListActionsSync(
   document.querySelector(".inbox-file-list"),
   document.querySelector(".inbox-list-heading"),
@@ -117,7 +116,6 @@ const syncInboxListColumns = bindListActionsSync(
 bindViewSwitch(viewSwitch, "cloud-drive-inbox-view", "grid", (view) => {
   const isList = view === "list";
   $("inbox-entries").classList.toggle("inbox-list", isList);
-  hideInboxTooltip();
   syncInboxListColumns();
 });
 
@@ -133,11 +131,24 @@ function folderQuery(fields, target = folderCode) {
   return "/api/inbox/" + target + "?" + new URLSearchParams(fields);
 }
 
-async function request(path, options) {
-  const response = await fetch(path, { ...options, credentials: "omit" });
+async function request(path, options = {}) {
+  const { timeoutMs = 20000, ...fetchOptions } = options;
+  const signal = fetchOptions.signal !== undefined
+    ? fetchOptions.signal
+    : (timeoutMs > 0 && typeof AbortSignal?.timeout === "function" ? AbortSignal.timeout(timeoutMs) : undefined);
+  let response;
+  try {
+    response = await fetch(path, { ...fetchOptions, ...(signal ? { signal } : {}), credentials: "omit" });
+  } catch (error) {
+    if (error?.name === "TimeoutError") throw Object.assign(new Error(translate("请求超时，请重试。")), { name: "TimeoutError" });
+    if (error?.name === "AbortError") throw error;
+    throw new Error(translate("网络连接失败，请重试。"));
+  }
   if (!response.ok) {
     const { error } = await response.json().catch(() => ({}));
-    const fallback = response.status === 413 ? "文件超过上传限制。" : "请求失败，请稍后重试。";
+    const fallback = response.status === 429
+      ? "请求过于频繁，请稍后重试。"
+      : (response.status === 413 ? "文件超过上传限制。" : "请求失败，请稍后重试。");
     throw Object.assign(new Error(translate(error || fallback)), { status: response.status });
   }
   return response;
@@ -148,7 +159,7 @@ function fileAddress(item) {
 }
 
 async function downloadFile(item) {
-  const blob = await (await request(fileAddress(item))).blob();
+  const blob = await (await request(fileAddress(item), { timeoutMs: 0 })).blob();
   const url = URL.createObjectURL(blob);
   try {
     const link = document.createElement("a");
@@ -194,7 +205,7 @@ function renderEntry(item) {
   art.append(icon);
   const name = document.createElement("span");
   name.className = "inbox-name";
-  name.dataset.tooltip = item.name;
+  name.title = item.name;
   populateDisplayName(name, item.name, isFolder);
   const info = document.createElement("span");
   info.className = "inbox-info";
@@ -469,7 +480,6 @@ async function loadFolder(target = folderCode, offsetPage = 0, historyMode, filt
   }
   visibleEntries = data.entries;
   covers?.disconnect();
-  hideInboxTooltip();
   grid.replaceChildren(...visibleEntries.map(renderEntry));
   syncInboxListColumns();
   covers = observeCovers(grid);

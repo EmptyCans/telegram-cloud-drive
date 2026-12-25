@@ -3,7 +3,7 @@ import { previewType } from "./media-types.js";
 import { clearCoverCache, observeCovers } from "./media-covers.js";
 import { fileIcon } from "./file-icons.js";
 import { clearLocalizedValue, localizeDrive, localizeValue, translate } from "./drive-i18n.js";
-import { formatEntryDate, entryExtension, formatEntryKind, formatEntrySize, populateDisplayName, bindNameTooltip, bindListActionsSync, createScrollLineBox } from "./entry-format.js";
+import { formatEntryDate, entryExtension, formatEntryKind, formatEntrySize, populateDisplayName, bindListActionsSync, createScrollLineBox } from "./entry-format.js";
 import { bindViewSwitch } from "./view-switch.js";
 import { createUploadFeedback, droppedItems, pastedFiles, selectedDirectoryItems, uploadDirectories, uploadFile } from "./uploads.js";
 import { bindImageApiBar, bindWebpToggle, compressImageForUpload, copyLinkText, directImageAddress, formatImageLinks, isHostableImageFile } from "./image-bed.js";
@@ -142,7 +142,6 @@ function attachFloatingActionMenu(details, summary, menu) {
 }
 
 const dropZone = $("drop-zone");
-const hideAdminTooltip = bindNameTooltip($("entries"));
 const syncAdminListColumns = bindListActionsSync(
   dropZone,
   $("entries-heading"),
@@ -156,7 +155,6 @@ bindViewSwitch($("entry-view-switch"), "cloud-drive-entry-view", "list", (view) 
   closeActiveActionMenu();
   $("entries").classList.toggle("entries-grid", grid);
   $("entries-heading").hidden = grid;
-  hideAdminTooltip();
   syncAdminListColumns();
 });
 
@@ -181,11 +179,22 @@ async function api(path, options = {}, responseType = "json") {
     headers.set("Content-Type", "application/json");
     options.body = JSON.stringify(options.json);
   }
-  const response = await fetch(path, { ...options, headers });
+  const signal = options.signal ?? (responseType === "json" && typeof AbortSignal?.timeout === "function" ? AbortSignal.timeout(20000) : undefined);
+  let response;
+  try {
+    response = await fetch(path, { ...options, headers, signal });
+  } catch (error) {
+    if (error?.name === "TimeoutError") throw Object.assign(new Error(translate("请求超时，请重试。")), { name: "TimeoutError" });
+    if (error?.name === "AbortError") throw error;
+    throw new Error(translate("网络连接失败，请重试。"));
+  }
   if (!response.ok) {
     const { error, code } = await response.json().catch(() => ({}));
     if (response.status === 401) loggedOut();
-    throw Object.assign(new Error(translate(error || "请求失败，请稍后重试。")), { code, status: response.status });
+    const fallback = response.status === 429
+      ? "请求过于频繁，请稍后重试。"
+      : (response.status === 413 ? "文件超过上传限制。" : "请求失败，请稍后重试。");
+    throw Object.assign(new Error(translate(error || fallback)), { code, status: response.status });
   }
   if (response.status === 204) return;
   return responseType === "blob" ? response.blob() : response.json();
@@ -246,7 +255,6 @@ function loggedOut() {
   stopCovers?.disconnect();
   stopCovers = undefined;
   closeActiveActionMenu();
-  hideAdminTooltip();
   $("admin-image-bar").hidden = true;
   $("toggle-image-host").hidden = true;
   $("choose-files").hidden = false;
@@ -951,6 +959,8 @@ async function refreshLinks() {
 $("links-search")?.addEventListener("input", renderFilteredLinks);
 $("links-status-filter")?.addEventListener("change", renderFilteredLinks);
 $("links-purge-expired")?.addEventListener("click", action(async () => {
+  const purgeBtn = $("links-purge-expired");
+  if (purgeBtn?.disabled) return;
   const expired = allLoadedLinks.filter((item) => shareExpired(item));
   if (!expired.length) return;
   const ok = await confirmAction({
@@ -960,10 +970,15 @@ $("links-purge-expired")?.addEventListener("click", action(async () => {
     danger: true
   }, translate);
   if (!ok) return;
+  if (purgeBtn) purgeBtn.disabled = true;
   let cleared = 0;
-  for (const item of expired) {
-    await api(itemPath(item), { method: "PATCH", json: { share: false } });
-    cleared += 1;
+  try {
+    for (const item of expired) {
+      await api(itemPath(item), { method: "PATCH", json: { share: false } });
+      cleared += 1;
+    }
+  } finally {
+    if (purgeBtn) purgeBtn.disabled = false;
   }
   notice(translate("已清理 {count} 条过期链接", { count: cleared }), "info");
   await Promise.all([loadFolderTree(), refreshLinks()]);
@@ -1280,6 +1295,26 @@ function renderItem(item, entries) {
   const type = previewType(item);
   const openPreview = () => preview(item, entries);
   const li = document.createElement("li");
+  let scrollGestureActive = false;
+  const clearScrollGesture = () => {
+    window.removeEventListener("mouseup", clearScrollGesture, true);
+    window.removeEventListener("pointerup", clearScrollGesture, true);
+    window.removeEventListener("pointercancel", clearScrollGesture, true);
+    window.removeEventListener("blur", clearScrollGesture);
+    scrollGestureActive = false;
+    if (!li.querySelector(".rename-wrap")) li.draggable = true;
+  };
+  const armScrollGesture = (event) => {
+    if (!event.target?.closest?.(".scroll-line-box, .scroll-fade-line, .scroll-line-arrow")) return;
+    scrollGestureActive = true;
+    li.draggable = false;
+    window.addEventListener("mouseup", clearScrollGesture, { capture: true, once: true });
+    window.addEventListener("pointerup", clearScrollGesture, { capture: true, once: true });
+    window.addEventListener("pointercancel", clearScrollGesture, { capture: true, once: true });
+    window.addEventListener("blur", clearScrollGesture, { once: true });
+  };
+  li.addEventListener("mousedown", armScrollGesture, { capture: true });
+  li.addEventListener("pointerdown", armScrollGesture, { capture: true });
   const check = document.createElement("input");
   check.type = "checkbox";
   check.className = "batch-check";
@@ -1301,7 +1336,7 @@ function renderItem(item, entries) {
   li.dataset.entryId = item.id;
   li.draggable = true;
   li.addEventListener("dragstart", (event) => {
-    if (!$("batch-toolbar").hidden) {
+    if (scrollGestureActive || !$("batch-toolbar").hidden) {
       event.preventDefault();
       return;
     }
@@ -1338,7 +1373,7 @@ function renderItem(item, entries) {
   const open = button("", folder ? () => openFolder(item) : openPreview);
   open.className = "entry-title";
   open.setAttribute("aria-label", item.name);
-  open.dataset.tooltip = item.name;
+  open.title = item.name;
   populateDisplayName(open, item.name, folder);
   const title = document.createElement("div");
   title.className = "entry-title-wrap";
@@ -1361,22 +1396,14 @@ function renderItem(item, entries) {
   const kind = document.createElement("span");
   kind.className = "entry-kind";
   localizeValue(kind, () => translate(formatEntryKind(item)));
-  meta.append(kind);
   const statsRow = document.createElement("div");
   statsRow.className = "entry-info-line entry-stats-row scroll-fade-line";
+  statsRow.append(kind);
   if (!folder) {
     const size = document.createElement("small");
     size.className = "entry-size";
     size.textContent = formatEntrySize(item.size);
     statsRow.append(size);
-  }
-  const dateRow = document.createElement("div");
-  dateRow.className = "entry-info-line entry-date-row scroll-fade-line";
-  if (item.created_at) {
-    const date = document.createElement("time");
-    date.dateTime = item.created_at;
-    localizeValue(date, () => formatEntryDate(item.created_at));
-    dateRow.append(date);
   }
   const directUrl = !folder && isImageHostFolder(item.parent_id) ? directImageAddress(item) : null;
   if (folder && item.referer_allowlist !== null && item.referer_allowlist !== undefined) {
@@ -1401,13 +1428,19 @@ function renderItem(item, entries) {
     views.append(viewsLabel, viewsCount);
     statsRow.append(views);
   }
+  if (item.created_at) {
+    const date = document.createElement("time");
+    date.dateTime = item.created_at;
+    localizeValue(date, () => formatEntryDate(item.created_at));
+    statsRow.append(date);
+  }
   for (const label of item.tags) {
     const chip = document.createElement("small");
     chip.textContent = label;
     chip.className = "tag";
     tagsRow.append(chip);
   }
-  meta.append(createScrollLineBox(statsRow, "entry-stats-box"), createScrollLineBox(dateRow, "entry-date-box"));
+  meta.append(createScrollLineBox(statsRow, "entry-stats-box"));
   name.append(meta);
   const actions = document.createElement("div");
   actions.className = "row actions";
@@ -1420,12 +1453,10 @@ function renderItem(item, entries) {
   details.append(summary, menu);
   if (!folder) {
     const extension = entryExtension(item.name);
-    if (extension) {
-      const badge = document.createElement("span");
-      badge.className = "entry-extension";
-      badge.textContent = badge.title = extension.toUpperCase();
-      actions.append(badge);
-    }
+    const badge = document.createElement("span");
+    badge.className = "entry-extension";
+    badge.textContent = badge.title = (extension || "FILE").toUpperCase();
+    actions.append(badge);
     if (directUrl) {
       const copyBtn = localizedButton("复制直链", () => copyLinkText(directUrl, (msg) => notice(msg)));
       copyBtn.className = "grid-primary-action";
@@ -1474,6 +1505,11 @@ function renderItem(item, entries) {
       );
     }
   } else {
+    const badge = document.createElement("span");
+    badge.className = "entry-extension is-folder";
+    badge.textContent = "DIR";
+    localizeValue(badge, () => translate("文件夹"), "@title");
+    actions.append(badge);
     if (item.image_host || isImageHostFolder(item.parent_id)) {
       const info = folderImageApiInfo(folderIndex.get(item.id) ?? item);
       if (info) {
@@ -1602,6 +1638,7 @@ async function refresh(focus = null, folderTree = null) {
         resetFilters();
         await refresh();
       });
+      crumb.title = folder.name;
       moveTarget(crumb, folder.id, folder.name);
       crumbs.append(crumb);
     }
@@ -1616,7 +1653,6 @@ async function refresh(focus = null, folderTree = null) {
   const entries = $("entries");
   stopCovers?.disconnect();
   closeActiveActionMenu();
-  hideAdminTooltip();
   visibleEntries = result.entries;
   const hasViewsColumn = Boolean(currentFolder() && isImageHostFolder(currentFolder())) ||
     visibleEntries.some((entry) => entry.kind !== "folder" && isImageHostFolder(entry.parent_id) && Boolean(directImageAddress(entry)));
@@ -1629,7 +1665,7 @@ async function refresh(focus = null, folderTree = null) {
     const row = Array.from(entries.children).find((entry) => entry.dataset.entryId === focus);
     row?.classList.add("entry-located");
     row?.scrollIntoView({ block: "nearest" });
-    row?.querySelector(".entry-title").focus({ preventScroll: true });
+    row?.querySelector(".entry-title")?.focus({ preventScroll: true });
   }
   const isEmpty = result.entries.length === 0;
   $("empty").hidden = !isEmpty;
@@ -2154,6 +2190,12 @@ document.addEventListener("scroll", (event) => {
     closeActiveActionMenu();
   }
 }, true);
+window.addEventListener("blur", () => {
+  draggedItem = undefined;
+  showUploadTarget(undefined);
+  document.querySelectorAll(".drag-source").forEach((el) => el.classList.remove("drag-source"));
+  document.querySelectorAll(".move-target").forEach((el) => el.classList.remove("move-target"));
+});
 window.addEventListener("resize", () => {
   if (activeActionMenu) positionFloatingActionMenu(activeActionMenu);
 });

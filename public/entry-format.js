@@ -3,13 +3,17 @@ import { language, localizeValue, translate } from "./drive-i18n.js";
 const MiB = 1024 * 1024;
 const dateFormats = new Map();
 export function formatEntryDate(value) {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
   if (!dateFormats.has(language)) {
     dateFormats.set(language, new Intl.DateTimeFormat(language, { dateStyle: "medium", timeStyle: "short" }));
   }
-  return dateFormats.get(language).format(new Date(value));
+  return dateFormats.get(language).format(date);
 }
 
 export function formatEntrySize(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return "0 KiB";
   return bytes >= MiB ? (bytes / MiB).toFixed(1) + " MiB" : Math.ceil(bytes / 1024) + " KiB";
 }
 
@@ -133,92 +137,6 @@ let listMaxWidth = 480;
   }
 }
 
-let sharedTooltip;
-
-function ensureTooltipElement() {
-  if (sharedTooltip?.isConnected) return sharedTooltip;
-  sharedTooltip = document.createElement("div");
-  sharedTooltip.className = "name-tooltip";
-  sharedTooltip.setAttribute("role", "tooltip");
-  sharedTooltip.hidden = true;
-  document.body.append(sharedTooltip);
-  return sharedTooltip;
-}
-
-export function bindNameTooltip(container) {
-  if (!container) return () => {};
-  let activeTarget = null;
-  let timer = 0;
-
-  function hide() {
-    clearTimeout(timer);
-    timer = 0;
-    activeTarget = null;
-    if (sharedTooltip) sharedTooltip.hidden = true;
-  }
-
-  function show(target) {
-    const text = target?.dataset?.tooltip;
-    if (!text || !target.isConnected) {
-      hide();
-      return;
-    }
-    const rect = target.getBoundingClientRect();
-    if (!rect.width && !rect.height) {
-      hide();
-      return;
-    }
-    const tip = ensureTooltipElement();
-    tip.textContent = text;
-    tip.hidden = false;
-    const tipRect = tip.getBoundingClientRect();
-    const left = Math.max(8, Math.min(rect.left, window.innerWidth - tipRect.width - 8));
-    let top = rect.top - tipRect.height - 6;
-    if (top < 8) top = Math.min(rect.bottom + 6, window.innerHeight - tipRect.height - 8);
-    tip.style.left = `${Math.round(left)}px`;
-    tip.style.top = `${Math.round(top)}px`;
-  }
-
-  container.addEventListener("pointerover", (event) => {
-    if (event.pointerType === "touch") return;
-    const target = event.target.closest("[data-tooltip]");
-    if (!target || !container.contains(target)) return;
-    if (activeTarget === target && sharedTooltip && !sharedTooltip.hidden) return;
-    clearTimeout(timer);
-    activeTarget = target;
-    timer = setTimeout(() => {
-      if (activeTarget === target) show(target);
-    }, 80);
-  });
-
-  container.addEventListener("pointerout", (event) => {
-    if (!activeTarget) return;
-    const next = event.relatedTarget?.closest?.("[data-tooltip]");
-    if (next === activeTarget) return;
-    if (!activeTarget.contains(event.relatedTarget)) hide();
-  });
-
-  container.addEventListener("focusin", (event) => {
-    const target = event.target.closest("[data-tooltip]");
-    if (!target || !container.contains(target) || !target.matches(":focus-visible")) return;
-    clearTimeout(timer);
-    activeTarget = target;
-    show(target);
-  });
-
-  container.addEventListener("focusout", () => hide());
-  container.addEventListener("pointerdown", () => hide());
-  container.addEventListener("pointermove", () => {
-    if (activeTarget && !activeTarget.isConnected) hide();
-  });
-  document.addEventListener("scroll", hide, true);
-  window.addEventListener("resize", hide);
-  document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") hide();
-  });
-  return hide;
-}
-
 function syncGridExtensions(list, isList) {
   const badges = [...list.querySelectorAll(".actions > .entry-extension")];
   if (!badges.length) return;
@@ -313,6 +231,7 @@ export function bindListActionsSync(container, heading, list, isListMode, rowAct
   }
 
   let suppressClickUntil = 0;
+  let activePointerId = null;
 
   function findScrollableLine(target) {
     for (let el = target?.closest?.(".scroll-fade-line"); el; el = el.parentElement?.closest?.(".scroll-fade-line")) {
@@ -353,12 +272,14 @@ export function bindListActionsSync(container, heading, list, isListMode, rowAct
   }, { capture: true });
 
   list.addEventListener("pointerdown", (event) => {
-    if (event.button !== 0) return;
+    if (event.button !== 0 || activePointerId !== null) return;
+    const pointerId = event.pointerId;
     const arrow = event.target?.closest?.(".scroll-line-arrow");
     if (arrow && list.contains(arrow)) {
       const line = arrow.closest(".scroll-line-box")?.querySelector(":scope > .scroll-fade-line");
       if (!line || line.clientWidth === 0 || line.scrollWidth <= line.clientWidth + 1) return;
       event.stopPropagation();
+      activePointerId = pointerId;
       const row = arrow.closest("li");
       const wasDraggable = row ? row.draggable : false;
       if (row && wasDraggable) row.draggable = false;
@@ -368,6 +289,11 @@ export function bindListActionsSync(container, heading, list, isListMode, rowAct
       let holding = false;
       let rafId = 0;
       let lastTs = 0;
+      let captured = false;
+      try {
+        arrow.setPointerCapture(pointerId);
+        captured = true;
+      } catch {}
 
       const stopHold = () => {
         clearTimeout(timer);
@@ -397,50 +323,68 @@ export function bindListActionsSync(container, heading, list, isListMode, rowAct
         rafId = requestAnimationFrame(tick);
       }, 180);
 
-      const onUp = (upEvent) => {
-        window.removeEventListener("pointerup", onUp);
-        window.removeEventListener("pointercancel", onUp);
+      let cleaned = false;
+      const onEnd = (endEvent) => {
+        if (cleaned) return;
+        if (endEvent && endEvent.pointerId !== undefined && endEvent.pointerId !== pointerId) return;
+        cleaned = true;
+        activePointerId = null;
+        window.removeEventListener("pointerup", onEnd);
+        window.removeEventListener("pointercancel", onEnd);
+        window.removeEventListener("blur", onEnd);
+        arrow.removeEventListener("lostpointercapture", onEnd);
         const wasHolding = holding;
         holding = false;
         stopHold();
+        if (captured) {
+          try { arrow.releasePointerCapture(pointerId); } catch {}
+        }
         if (row && wasDraggable) row.draggable = true;
         suppressClickUntil = performance.now() + 120;
-        if (!wasHolding && upEvent.type === "pointerup") {
+        if (!wasHolding && endEvent?.type === "pointerup") {
           const maxScroll = Math.max(0, line.scrollWidth - line.clientWidth);
           line.scrollTo({ left: Math.max(0, Math.min(maxScroll, line.scrollLeft + dir * step)), behavior: "smooth" });
           updateScrollFade(line);
         }
       };
 
-      window.addEventListener("pointerup", onUp);
-      window.addEventListener("pointercancel", onUp);
+      window.addEventListener("pointerup", onEnd);
+      window.addEventListener("pointercancel", onEnd);
+      window.addEventListener("blur", onEnd);
+      arrow.addEventListener("lostpointercapture", onEnd);
       return;
     }
     const line = findScrollableLine(event.target);
     if (!line) return;
+    activePointerId = pointerId;
     const row = line.closest("li");
     const wasDraggable = row ? row.draggable : false;
     if (row && wasDraggable) row.draggable = false;
     if (event.pointerType === "touch") {
-      if (row && wasDraggable) {
-        const restoreTouch = () => {
-          row.draggable = true;
-          window.removeEventListener("pointerup", restoreTouch);
-          window.removeEventListener("pointercancel", restoreTouch);
-        };
-        window.addEventListener("pointerup", restoreTouch, { once: true });
-        window.addEventListener("pointercancel", restoreTouch, { once: true });
-      }
+      let touchCleaned = false;
+      const restoreTouch = (touchEnd) => {
+        if (touchCleaned) return;
+        if (touchEnd && touchEnd.pointerId !== undefined && touchEnd.pointerId !== pointerId) return;
+        touchCleaned = true;
+        activePointerId = null;
+        if (row && wasDraggable) row.draggable = true;
+        window.removeEventListener("pointerup", restoreTouch);
+        window.removeEventListener("pointercancel", restoreTouch);
+        window.removeEventListener("blur", restoreTouch);
+      };
+      window.addEventListener("pointerup", restoreTouch);
+      window.addEventListener("pointercancel", restoreTouch);
+      window.addEventListener("blur", restoreTouch);
       return;
     }
     window.getSelection?.()?.removeAllRanges?.();
-    const pointerId = event.pointerId;
     const startX = event.clientX;
     const startScroll = line.scrollLeft;
     let moved = false;
     let captured = false;
 
     const onMove = (moveEvent) => {
+      if (moveEvent.pointerId !== pointerId) return;
       const dx = moveEvent.clientX - startX;
       if (!moved && Math.abs(dx) <= 4) return;
       if (!moved) {
@@ -456,10 +400,17 @@ export function bindListActionsSync(container, heading, list, isListMode, rowAct
       updateScrollFade(line);
     };
 
-    const onEnd = () => {
+    let cleaned = false;
+    const onEnd = (endEvent) => {
+      if (cleaned) return;
+      if (endEvent && endEvent.pointerId !== undefined && endEvent.pointerId !== pointerId) return;
+      cleaned = true;
+      activePointerId = null;
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onEnd);
       window.removeEventListener("pointercancel", onEnd);
+      window.removeEventListener("blur", onEnd);
+      line.removeEventListener("lostpointercapture", onEnd);
       line.classList.remove("is-scrolling");
       if (captured) {
         try { line.releasePointerCapture(pointerId); } catch {}
@@ -471,6 +422,8 @@ export function bindListActionsSync(container, heading, list, isListMode, rowAct
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onEnd);
     window.addEventListener("pointercancel", onEnd);
+    window.addEventListener("blur", onEnd);
+    line.addEventListener("lostpointercapture", onEnd);
   });
 
   list.addEventListener("wheel", (event) => {
@@ -485,6 +438,33 @@ export function bindListActionsSync(container, heading, list, isListMode, rowAct
       event.preventDefault();
     }
   }, { passive: false });
+  list.addEventListener("mousedown", (event) => {
+    const inScrollBox = event.target?.closest?.(".scroll-line-box, .scroll-fade-line, .scroll-line-arrow");
+    if (!inScrollBox) return;
+    const row = inScrollBox.closest("li[draggable]");
+    if (!row || !row.draggable) return;
+    row.draggable = false;
+    const restore = () => {
+      window.removeEventListener("mouseup", restore, true);
+      window.removeEventListener("pointerup", restore, true);
+      window.removeEventListener("pointercancel", restore, true);
+      window.removeEventListener("blur", restore);
+      if (!row.querySelector(".rename-wrap")) row.draggable = true;
+    };
+    window.addEventListener("mouseup", restore, { capture: true, once: true });
+    window.addEventListener("pointerup", restore, { capture: true, once: true });
+    window.addEventListener("pointercancel", restore, { capture: true, once: true });
+    window.addEventListener("blur", restore, { once: true });
+  }, { capture: true });
+  if (typeof MutationObserver !== "undefined") {
+    const listObserver = new MutationObserver(schedule);
+    listObserver.observe(list, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["class"]
+    });
+  }
   if (typeof ResizeObserver !== "undefined") {
     const observer = new ResizeObserver(schedule);
     observer.observe(container);

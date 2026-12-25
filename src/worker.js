@@ -942,6 +942,7 @@ async function resolveTelegramFilePath(env, fileId, forceRefresh = false) {
 }
 
 async function streamTelegramItem(request, env, item, { inlineType = null, publicCache = false, ctx = null, cacheOrigin = null } = {}) {
+  if (!item.telegram_file_id) throw new HttpError(404, "文件不存在或内容暂不可用");
   if (item.size > downloadLimit) throw new HttpError(413, "文件超过下载大小限制");
   const encodedName = encodeURIComponent(item.name.toWellFormed()).replace(/['()*]/g, (character) =>
     "%" + character.charCodeAt(0).toString(16).toUpperCase());

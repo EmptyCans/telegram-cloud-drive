@@ -15,8 +15,11 @@ export function createMediaPreview(dialog, { load, download, address, openTab, t
   let index = 0;
   let request;
   let url;
+  let loadTimer = 0;
 
   function clear() {
+    clearTimeout(loadTimer);
+    loadTimer = 0;
     request?.abort();
     content.replaceChildren();
     if (url) URL.revokeObjectURL(url);
@@ -48,11 +51,21 @@ export function createMediaPreview(dialog, { load, download, address, openTab, t
       if (isDocumentPreview(type) || /^(audio|video)\//.test(type)) {
         const frame = document.createElement("iframe");
         frame.title = item.name;
+        const onFrameFail = () => {
+          if (controller.signal.aborted) return;
+          clearTimeout(loadTimer);
+          loadTimer = 0;
+          localizeValue(status, () => translate("无法打开预览，请尝试下载原文件。"));
+        };
+        loadTimer = setTimeout(onFrameFail, 25000);
         frame.addEventListener("load", () => {
+          clearTimeout(loadTimer);
+          loadTimer = 0;
           if (controller.signal.aborted) return;
           clearLocalizedValue(status);
           status.textContent = "";
         });
+        frame.addEventListener("error", onFrameFail);
         frame.src = address(item);
         content.append(frame);
         return;

@@ -488,6 +488,10 @@ const messages = new Map([
   ["地址不存在",["Route not found.","주소를 찾을 수 없습니다.","アドレスが存在しません。"]],
   ["收起目录树",["Collapse folder tree","폴더 트리 접기","フォルダーツリーを折りたたむ"]],
   ["展开目录树",["Expand folder tree","폴더 트리 펼치기","フォルダーツリーを展開"]],
+  ["不限目录",["Any folder","폴더 제한 없음","フォルダー指定なし"]],
+  ["无法打开预览，请尝试下载原文件。",["Could not load preview. Download the original file instead.","미리보기를 불러올 수 없습니다. 원본 파일을 다운로드하세요.","プレビューを読み込めませんでした。元のファイルをダウンロードしてください。"]],
+  ["请求超时，请重试。",["Request timed out. Try again.","요청 시간이 초과되었습니다. 다시 시도하세요.","リクエストがタイムアウトしました。再試行してください。"]],
+  ["请求过于频繁，请稍后重试。",["Too many requests. Try again shortly.","요청이 너무 많습니다. 잠시 후 다시 시도하세요.","リクエストが多すぎます。しばらくしてから再試行してください。"]],
 ]);
 
 function preferredLanguage() {
