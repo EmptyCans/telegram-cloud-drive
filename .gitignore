@@ -5,3 +5,10 @@ node_modules/
 .env*
 /public/document-renderers.js
 /public/renderers/
+client/config.toml
+client/data/
+client/*.db
+client/*.db-*
+client/*.session
+client/bin/
+client/*.exe

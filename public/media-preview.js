@@ -1,4 +1,4 @@
-import { isDocumentPreview, previewType } from "./media-types.js";
+import { isClientOnlyFile, isDocumentPreview, previewType } from "./media-types.js";
 import { fileIcon } from "./file-icons.js";
 import { formatEntryKind, formatEntrySize } from "./entry-format.js";
 import { clearLocalizedValue, localizeValue } from "./drive-i18n.js";
@@ -26,6 +26,7 @@ export function createMediaPreview(dialog, { load, download, address, openTab, t
   const previous = dialog.querySelector("[data-previous]");
   const next = dialog.querySelector("[data-next]");
   const openFull = dialog.querySelector("[data-preview-full]");
+  const downloadButton = dialog.querySelector("[data-preview-download]");
   let items = [];
   let index = 0;
   let request;
@@ -108,6 +109,7 @@ export function createMediaPreview(dialog, { load, download, address, openTab, t
     const controller = new AbortController();
     request = controller;
     const { item, type } = items[index];
+    const clientOnly = isClientOnlyFile(item);
     if (fileMark) fileMark.replaceChildren(fileIcon(item.name, type));
     title.textContent = item.name;
     title.title = item.name;
@@ -116,7 +118,11 @@ export function createMediaPreview(dialog, { load, download, address, openTab, t
     counter.textContent = (index + 1) + " / " + items.length;
     previous.disabled = index === 0;
     next.disabled = index === items.length - 1;
-    openFull.hidden = !type;
+    openFull.hidden = clientOnly || !type;
+    if (downloadButton) {
+      downloadButton.hidden = clientOnly;
+      downloadButton.disabled = clientOnly;
+    }
     syncHintsVisibility();
     localizeValue(status, () => translate("正在加载预览…"));
     if (!dialog.open) {
@@ -124,6 +130,10 @@ export function createMediaPreview(dialog, { load, download, address, openTab, t
       dialog.focus({ preventScroll: true });
     } else if ((document.activeElement === previous && previous.disabled) || (document.activeElement === next && next.disabled)) {
       dialog.focus({ preventScroll: true });
+    }
+    if (clientOnly) {
+      localizeValue(status, () => translate("该文件由本地客户端上传，请使用本地客户端下载或打开。"));
+      return;
     }
     if (!type) {
       localizeValue(status, () => translate("浏览器无法预览此文件，请下载后打开。"));
@@ -189,7 +199,6 @@ export function createMediaPreview(dialog, { load, download, address, openTab, t
       status.textContent = error.message;
     }
   });
-  const downloadButton = dialog.querySelector("[data-preview-download]");
   downloadButton.addEventListener("click", async () => {
     if (downloadButton.disabled) return;
     const selected = items[index];

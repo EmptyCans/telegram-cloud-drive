@@ -1,0 +1,346 @@
+package tg
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gotd/td/session"
+	"github.com/gotd/td/telegram"
+	"github.com/gotd/td/telegram/dcs"
+	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
+
+	"github.com/innboom/telegram-cloud-drive/client/internal/config"
+	"github.com/innboom/telegram-cloud-drive/client/internal/store"
+)
+
+type peerCaptured struct {
+	chatID     int64
+	accessHash int64
+	title      string
+}
+
+type cachedDoc struct {
+	location  *tg.InputDocumentFileLocation
+	dcID      int
+	size      int64
+	expiresAt time.Time
+}
+
+type Engine struct {
+	cfg    *config.Config
+	store  *store.Store
+	client *telegram.Client
+
+	runCancel context.CancelFunc
+	runDone   chan struct{}
+	runErr    error
+
+	docMu    sync.RWMutex
+	docCache map[string]cachedDoc
+
+	bindMu    sync.Mutex
+	bindWaits map[int64]chan peerCaptured
+}
+
+func NewEngine(cfg *config.Config, st *store.Store) (*Engine, error) {
+	if err := cfg.ValidateTelegram(); err != nil {
+		return nil, err
+	}
+	return &Engine{
+		cfg:       cfg,
+		store:     st,
+		docCache:  make(map[string]cachedDoc),
+		bindWaits: make(map[int64]chan peerCaptured),
+	}, nil
+}
+
+// ChannelIDFromChatID converts a Bot API channel chat ID (-1001234567890) to raw MTProto channel_id (1234567890).
+func ChannelIDFromChatID(chatID int64) (int64, error) {
+	s := strconv.FormatInt(chatID, 10)
+	if strings.HasPrefix(s, "-100") && len(s) > 4 {
+		id, err := strconv.ParseInt(strings.TrimPrefix(s, "-100"), 10, 64)
+		if err == nil && id > 0 {
+			return id, nil
+		}
+	}
+	if chatID > 0 {
+		return chatID, nil
+	}
+	return 0, fmt.Errorf("无效的 Telegram 频道 ID: %d（期望形如 -1001234567890）", chatID)
+}
+
+func ChatIDFromChannelID(channelID int64) int64 {
+	if channelID < 0 {
+		return channelID
+	}
+	v, err := strconv.ParseInt("-100"+strconv.FormatInt(channelID, 10), 10, 64)
+	if err != nil {
+		return -channelID
+	}
+	return v
+}
+
+func (e *Engine) Start(ctx context.Context) error {
+	effectiveProxy, proxySource := ResolveProxyURL(e.cfg.Proxy.URL)
+	dialFn, err := BuildDialer(effectiveProxy)
+	if err != nil {
+		return err
+	}
+	dispatcher := tg.NewUpdateDispatcher()
+	captureEntities := func(uctx context.Context, entities tg.Entities) {
+		for _, ch := range entities.Channels {
+			if ch == nil || ch.AccessHash == 0 {
+				continue
+			}
+			chatID := ChatIDFromChannelID(ch.ID)
+			if err := e.store.SavePeerAccessHash(uctx, chatID, ch.AccessHash, ch.Title); err != nil {
+				log.Printf("[tg] 保存频道 access_hash 失败: %v", err)
+			}
+			e.notifyBindWaiter(peerCaptured{chatID: chatID, accessHash: ch.AccessHash, title: ch.Title})
+		}
+	}
+	dispatcher.OnNewChannelMessage(func(uctx context.Context, entities tg.Entities, _ *tg.UpdateNewChannelMessage) error {
+		captureEntities(uctx, entities)
+		return nil
+	})
+	dispatcher.OnEditChannelMessage(func(uctx context.Context, entities tg.Entities, _ *tg.UpdateEditChannelMessage) error {
+		captureEntities(uctx, entities)
+		return nil
+	})
+
+	proxyDesc := "直连（未检测到系统/环境变量代理）"
+	if effectiveProxy != "" {
+		proxyDesc = fmt.Sprintf("代理 %s (%s)", effectiveProxy, proxySource)
+	}
+	log.Printf("[tg] 正在连接 Telegram MTProto（%s）...", proxyDesc)
+
+	var lastConnErrMu sync.Mutex
+	var lastConnErr error
+
+	client := telegram.NewClient(e.cfg.Telegram.APIID, e.cfg.Telegram.APIHash, telegram.Options{
+		SessionStorage:   &session.FileStorage{Path: e.cfg.SessionPath()},
+		Resolver:         dcs.Plain(dcs.PlainOptions{Dial: dialFn}),
+		UpdateHandler:    dispatcher,
+		DialTimeout:      10 * time.Second,
+		ExchangeTimeout:  15 * time.Second,
+		FilePoolSize:     2,
+		FileConnRequests: 4,
+		UploadPoolSize:   int64(e.cfg.Telegram.UploadThreads),
+		OnConnDead: func(ev telegram.ConnDeadEvent) {
+			if ev.Err == nil || errors.Is(ev.Err, context.Canceled) {
+				return
+			}
+			lastConnErrMu.Lock()
+			lastConnErr = ev.Err
+			lastConnErrMu.Unlock()
+			log.Printf("[tg] DC %d 连接失败: %v", ev.DC, ev.Err)
+		},
+	})
+	e.client = client
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	e.runCancel = cancel
+	e.runDone = make(chan struct{})
+	ready := make(chan error, 1)
+
+	go func() {
+		defer close(e.runDone)
+		err := client.Run(runCtx, func(innerCtx context.Context) error {
+			status, err := client.Auth().Status(innerCtx)
+			if err != nil {
+				ready <- fmt.Errorf("telegram auth status: %w", err)
+				return err
+			}
+			if !status.Authorized {
+				if _, err := client.Auth().Bot(innerCtx, e.cfg.Telegram.BotToken); err != nil {
+					ready <- fmt.Errorf("telegram bot auth failed: %w", err)
+					return err
+				}
+			}
+			ready <- nil
+			<-innerCtx.Done()
+			return nil
+		})
+		e.runErr = err
+		select {
+		case ready <- err:
+		default:
+		}
+	}()
+
+	connectTimer := time.NewTimer(30 * time.Second)
+	defer connectTimer.Stop()
+
+	select {
+	case err := <-ready:
+		if err != nil {
+			cancel()
+			<-e.runDone
+			return err
+		}
+		return nil
+	case <-connectTimer.C:
+		cancel()
+		<-e.runDone
+		lastConnErrMu.Lock()
+		cause := lastConnErr
+		lastConnErrMu.Unlock()
+		hint := ""
+		if effectiveProxy == "" {
+			hint = "；未检测到系统代理，如网络无法直连 Telegram，请开启系统代理或在 config.toml 的 [proxy] 中填写 socks5://127.0.0.1:端口 或 http://127.0.0.1:端口"
+		}
+		if cause != nil {
+			return fmt.Errorf("连接 Telegram MTProto 超时（30s），最近错误: %w%s", cause, hint)
+		}
+		return fmt.Errorf("连接 Telegram MTProto 超时（30s）%s", hint)
+	case <-ctx.Done():
+		cancel()
+		<-e.runDone
+		return ctx.Err()
+	}
+}
+
+func (e *Engine) Close() error {
+	if e.runCancel != nil {
+		e.runCancel()
+	}
+	if e.runDone != nil {
+		<-e.runDone
+	}
+	if errors.Is(e.runErr, context.Canceled) {
+		return nil
+	}
+	return e.runErr
+}
+
+func (e *Engine) API() *tg.Client {
+	return e.client.API()
+}
+
+func (e *Engine) notifyBindWaiter(p peerCaptured) {
+	e.bindMu.Lock()
+	ch, ok := e.bindWaits[p.chatID]
+	if ok {
+		delete(e.bindWaits, p.chatID)
+	}
+	e.bindMu.Unlock()
+	if ok {
+		select {
+		case ch <- p:
+		default:
+		}
+	}
+}
+
+func (e *Engine) ResolveChannel(ctx context.Context, chatID int64) (*tg.InputChannel, error) {
+	channelID, err := ChannelIDFromChatID(chatID)
+	if err != nil {
+		return nil, err
+	}
+	if hash, ok, err := e.store.GetPeerAccessHash(ctx, chatID); err != nil {
+		return nil, err
+	} else if ok && hash != 0 {
+		return &tg.InputChannel{ChannelID: channelID, AccessHash: hash}, nil
+	}
+
+	// Best-effort probe with AccessHash=0 in case Telegram returns the channel metadata for admin bots.
+	chats, err := e.API().ChannelsGetChannels(ctx, []tg.InputChannelClass{
+		&tg.InputChannel{ChannelID: channelID, AccessHash: 0},
+	})
+	if err == nil && chats != nil {
+		for _, item := range chats.GetChats() {
+			if ch, ok := item.(*tg.Channel); ok && ch.ID == channelID && ch.AccessHash != 0 {
+				_ = e.store.SavePeerAccessHash(ctx, chatID, ch.AccessHash, ch.Title)
+				return &tg.InputChannel{ChannelID: channelID, AccessHash: ch.AccessHash}, nil
+			}
+		}
+	}
+
+	return nil, fmt.Errorf("尚未缓存私有频道 %d 的 access_hash，请先运行 `tcd-client bind-channel` 完成一次频道绑定", chatID)
+}
+
+func (e *Engine) BindChannel(ctx context.Context, chatID int64) (int64, string, error) {
+	channelID, err := ChannelIDFromChatID(chatID)
+	if err != nil {
+		return 0, "", err
+	}
+	// Try fast probe first.
+	if ch, err := e.ResolveChannel(ctx, chatID); err == nil {
+		chats, gerr := e.API().ChannelsGetChannels(ctx, []tg.InputChannelClass{ch})
+		title := ""
+		if gerr == nil && chats != nil {
+			for _, item := range chats.GetChats() {
+				if c, ok := item.(*tg.Channel); ok && c.ID == channelID {
+					title = c.Title
+				}
+			}
+		}
+		return ch.AccessHash, title, nil
+	}
+
+	waiter := make(chan peerCaptured, 1)
+	e.bindMu.Lock()
+	e.bindWaits[chatID] = waiter
+	e.bindMu.Unlock()
+	defer func() {
+		e.bindMu.Lock()
+		delete(e.bindWaits, chatID)
+		e.bindMu.Unlock()
+	}()
+
+	select {
+	case p := <-waiter:
+		return p.accessHash, p.title, nil
+	case <-ctx.Done():
+		return 0, "", ctx.Err()
+	}
+}
+
+func (e *Engine) DeleteMessages(ctx context.Context, chatID int64, messageIDs []int) error {
+	if len(messageIDs) == 0 {
+		return nil
+	}
+	ch, err := e.ResolveChannel(ctx, chatID)
+	if err != nil {
+		return err
+	}
+	for start := 0; start < len(messageIDs); start += 100 {
+		end := start + 100
+		if end > len(messageIDs) {
+			end = len(messageIDs)
+		}
+		batch := messageIDs[start:end]
+		err := withFloodRetry(ctx, func() error {
+			_, err := e.API().ChannelsDeleteMessages(ctx, &tg.ChannelsDeleteMessagesRequest{
+				Channel: ch,
+				ID:      batch,
+			})
+			return err
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func withFloodRetry(ctx context.Context, fn func() error) error {
+	for attempt := 0; attempt < 5; attempt++ {
+		err := fn()
+		if err == nil {
+			return nil
+		}
+		ok, waitErr := tgerr.FloodWait(ctx, err)
+		if !ok {
+			return waitErr
+		}
+	}
+	return fn()
+}

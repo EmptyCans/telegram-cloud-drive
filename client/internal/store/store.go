@@ -1,0 +1,574 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+var ErrNotFound = errors.New("entry not found")
+
+type Entry struct {
+	ID                string          `json:"id"`
+	ParentID          *string         `json:"parent_id"`
+	Kind              string          `json:"kind"`
+	Name              string          `json:"name"`
+	Mime              *string         `json:"mime"`
+	Size              *int64          `json:"size"`
+	TelegramFileID    *string         `json:"telegram_file_id"`
+	TelegramMessageID *string         `json:"telegram_message_id"`
+	TelegramChatID    *string         `json:"telegram_chat_id"`
+	Tags              []string        `json:"tags"`
+	ShareCode         *string         `json:"share_code"`
+	ShareExpiresAt    *string         `json:"share_expires_at"`
+	ImageHost         bool            `json:"image_host"`
+	ImageCode         *string         `json:"image_code"`
+	RefererAllowlist  []string        `json:"referer_allowlist"`
+	ImageBlocked      bool            `json:"image_blocked"`
+	StorageMode       string          `json:"storage_mode"`
+	StorageMeta       json.RawMessage `json:"storage_meta"`
+	SyncSeq           int64           `json:"sync_seq"`
+	CreatedAt         string          `json:"created_at"`
+	DeletedAt         *string         `json:"deleted_at"`
+}
+
+func (e *Entry) FileSize() int64 {
+	if e == nil || e.Size == nil {
+		return 0
+	}
+	return *e.Size
+}
+
+func (e *Entry) MimeType() string {
+	if e == nil || e.Mime == nil || *e.Mime == "" {
+		return "application/octet-stream"
+	}
+	return *e.Mime
+}
+
+func (e *Entry) CreatedTime() time.Time {
+	if e == nil || e.CreatedAt == "" {
+		return time.Now().UTC()
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		if t, err := time.Parse(layout, e.CreatedAt); err == nil {
+			return t
+		}
+	}
+	return time.Now().UTC()
+}
+
+type SyncState struct {
+	LastSeq    int64  `json:"last_seq"`
+	LastID     string `json:"last_id"`
+	HeadSeq    int64  `json:"head_seq"`
+	LastSyncAt string `json:"last_sync_at"`
+}
+
+type Stats struct {
+	Folders      int64 `json:"folders"`
+	Files        int64 `json:"files"`
+	DirectFiles  int64 `json:"direct_files"`
+	MTProtoFiles int64 `json:"mtproto_files"`
+	TotalBytes   int64 `json:"total_bytes"`
+}
+
+type PathResolution struct {
+	Exists        bool
+	IsRoot        bool
+	ParentExists  bool
+	BlockedByFile bool
+	Entry         *Entry
+	ParentID      *string
+	Name          string
+	Segments      []string
+}
+
+type Store struct {
+	db *sql.DB
+}
+
+func Open(dbPath string) (*Store, error) {
+	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)", dbPath)
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	s := &Store{db: db}
+	if err := s.initSchema(context.Background()); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) Close() error {
+	return s.db.Close()
+}
+
+func (s *Store) initSchema(ctx context.Context) error {
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS entries (
+			id TEXT PRIMARY KEY,
+			parent_id TEXT,
+			kind TEXT NOT NULL,
+			name TEXT NOT NULL,
+			mime TEXT,
+			size INTEGER,
+			telegram_file_id TEXT,
+			telegram_message_id TEXT,
+			telegram_chat_id TEXT,
+			tags TEXT NOT NULL DEFAULT '[]',
+			share_code TEXT,
+			share_expires_at TEXT,
+			image_host INTEGER NOT NULL DEFAULT 0,
+			image_code TEXT,
+			referer_allowlist TEXT,
+			image_blocked INTEGER NOT NULL DEFAULT 0,
+			storage_mode TEXT NOT NULL DEFAULT 'direct',
+			storage_meta TEXT,
+			sync_seq INTEGER NOT NULL DEFAULT 1,
+			created_at TEXT NOT NULL,
+			deleted_at TEXT
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_entries_parent_active ON entries(parent_id, kind, name COLLATE NOCASE) WHERE deleted_at IS NULL`,
+		`CREATE INDEX IF NOT EXISTS idx_entries_parent_name_active ON entries(parent_id, name, created_at DESC, id) WHERE deleted_at IS NULL`,
+		`CREATE INDEX IF NOT EXISTS idx_entries_sync_seq ON entries(sync_seq, id)`,
+		`CREATE TABLE IF NOT EXISTS sync_state (
+			key TEXT PRIMARY KEY,
+			last_seq INTEGER NOT NULL DEFAULT 0,
+			last_id TEXT NOT NULL DEFAULT '',
+			head_seq INTEGER NOT NULL DEFAULT 0,
+			last_sync_at TEXT NOT NULL DEFAULT ''
+		)`,
+		`INSERT OR IGNORE INTO sync_state (key, last_seq, last_id, head_seq, last_sync_at) VALUES ('main', 0, '', 0, '')`,
+		`CREATE TABLE IF NOT EXISTS tg_peers (
+			chat_id INTEGER PRIMARY KEY,
+			access_hash INTEGER NOT NULL,
+			title TEXT NOT NULL DEFAULT '',
+			updated_at TEXT NOT NULL
+		)`,
+	}
+	for _, stmt := range stmts {
+		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("init schema: %w", err)
+		}
+	}
+	return nil
+}
+
+func (s *Store) GetSyncState(ctx context.Context) (SyncState, error) {
+	var st SyncState
+	err := s.db.QueryRowContext(ctx,
+		`SELECT last_seq, last_id, head_seq, last_sync_at FROM sync_state WHERE key = 'main'`,
+	).Scan(&st.LastSeq, &st.LastID, &st.HeadSeq, &st.LastSyncAt)
+	return st, err
+}
+
+func (s *Store) ResetSyncState(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM entries`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE sync_state SET last_seq = 0, last_id = '', head_seq = 0, last_sync_at = '' WHERE key = 'main'`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) ApplySyncBatch(ctx context.Context, entries []Entry, nextSeq int64, nextID string, headSeq int64, syncedAt string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	stmt, err := tx.PrepareContext(ctx, `INSERT INTO entries (
+		id, parent_id, kind, name, mime, size,
+		telegram_file_id, telegram_message_id, telegram_chat_id,
+		tags, share_code, share_expires_at,
+		image_host, image_code, referer_allowlist, image_blocked,
+		storage_mode, storage_meta, sync_seq, created_at, deleted_at
+	) VALUES (
+		?, ?, ?, ?, ?, ?,
+		?, ?, ?,
+		?, ?, ?,
+		?, ?, ?, ?,
+		?, ?, ?, ?, ?
+	) ON CONFLICT(id) DO UPDATE SET
+		parent_id = excluded.parent_id,
+		kind = excluded.kind,
+		name = excluded.name,
+		mime = excluded.mime,
+		size = excluded.size,
+		telegram_file_id = excluded.telegram_file_id,
+		telegram_message_id = excluded.telegram_message_id,
+		telegram_chat_id = excluded.telegram_chat_id,
+		tags = excluded.tags,
+		share_code = excluded.share_code,
+		share_expires_at = excluded.share_expires_at,
+		image_host = excluded.image_host,
+		image_code = excluded.image_code,
+		referer_allowlist = excluded.referer_allowlist,
+		image_blocked = excluded.image_blocked,
+		storage_mode = excluded.storage_mode,
+		storage_meta = excluded.storage_meta,
+		sync_seq = excluded.sync_seq,
+		created_at = excluded.created_at,
+		deleted_at = excluded.deleted_at`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+
+	for _, entry := range entries {
+		tagsJSON := "[]"
+		if len(entry.Tags) > 0 {
+			if b, err := json.Marshal(entry.Tags); err == nil {
+				tagsJSON = string(b)
+			}
+		}
+		var allowlist any
+		if entry.RefererAllowlist != nil {
+			if b, err := json.Marshal(entry.RefererAllowlist); err == nil {
+				allowlist = string(b)
+			}
+		}
+		var meta any
+		if len(entry.StorageMeta) > 0 && string(entry.StorageMeta) != "null" {
+			meta = string(entry.StorageMeta)
+		}
+		mode := entry.StorageMode
+		if mode == "" {
+			mode = "direct"
+		}
+		if _, err := stmt.ExecContext(ctx,
+			entry.ID, entry.ParentID, entry.Kind, entry.Name, entry.Mime, entry.Size,
+			entry.TelegramFileID, entry.TelegramMessageID, entry.TelegramChatID,
+			tagsJSON, entry.ShareCode, entry.ShareExpiresAt,
+			boolToInt(entry.ImageHost), entry.ImageCode, allowlist, boolToInt(entry.ImageBlocked),
+			mode, meta, entry.SyncSeq, entry.CreatedAt, entry.DeletedAt,
+		); err != nil {
+			return err
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE sync_state SET last_seq = ?, last_id = ?, head_seq = ?, last_sync_at = ? WHERE key = 'main'`,
+		nextSeq, nextID, headSeq, syncedAt,
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+const entrySelectCols = `id, parent_id, kind, name, mime, size,
+	telegram_file_id, telegram_message_id, telegram_chat_id,
+	tags, share_code, share_expires_at,
+	image_host, image_code, referer_allowlist, image_blocked,
+	storage_mode, storage_meta, sync_seq, created_at, deleted_at`
+
+func scanEntry(scanner interface{ Scan(dest ...any) error }) (*Entry, error) {
+	var e Entry
+	var parentID, mime, tgFileID, tgMsgID, tgChatID, shareCode, shareExpires, imageCode, allowlist, storageMeta, deletedAt sql.NullString
+	var size sql.NullInt64
+	var tagsRaw string
+	var imageHost, imageBlocked int
+	if err := scanner.Scan(
+		&e.ID, &parentID, &e.Kind, &e.Name, &mime, &size,
+		&tgFileID, &tgMsgID, &tgChatID,
+		&tagsRaw, &shareCode, &shareExpires,
+		&imageHost, &imageCode, &allowlist, &imageBlocked,
+		&e.StorageMode, &storageMeta, &e.SyncSeq, &e.CreatedAt, &deletedAt,
+	); err != nil {
+		return nil, err
+	}
+	e.ParentID = nullStrPtr(parentID)
+	e.Mime = nullStrPtr(mime)
+	if size.Valid {
+		v := size.Int64
+		e.Size = &v
+	}
+	e.TelegramFileID = nullStrPtr(tgFileID)
+	e.TelegramMessageID = nullStrPtr(tgMsgID)
+	e.TelegramChatID = nullStrPtr(tgChatID)
+	e.ShareCode = nullStrPtr(shareCode)
+	e.ShareExpiresAt = nullStrPtr(shareExpires)
+	e.ImageHost = imageHost != 0
+	e.ImageCode = nullStrPtr(imageCode)
+	e.ImageBlocked = imageBlocked != 0
+	e.DeletedAt = nullStrPtr(deletedAt)
+	if tagsRaw != "" {
+		_ = json.Unmarshal([]byte(tagsRaw), &e.Tags)
+	}
+	if e.Tags == nil {
+		e.Tags = []string{}
+	}
+	if allowlist.Valid && allowlist.String != "" {
+		var list []string
+		if json.Unmarshal([]byte(allowlist.String), &list) == nil {
+			e.RefererAllowlist = list
+		}
+	}
+	if storageMeta.Valid && storageMeta.String != "" {
+		e.StorageMeta = json.RawMessage(storageMeta.String)
+	}
+	if e.StorageMode == "" {
+		e.StorageMode = "direct"
+	}
+	return &e, nil
+}
+
+func (s *Store) GetByID(ctx context.Context, id string) (*Entry, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT `+entrySelectCols+` FROM entries WHERE id = ? AND deleted_at IS NULL LIMIT 1`, id)
+	e, err := scanEntry(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return e, err
+}
+
+func (s *Store) ListChildren(ctx context.Context, parentID *string) ([]Entry, error) {
+	var rows *sql.Rows
+	var err error
+	if parentID == nil || *parentID == "" {
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT `+entrySelectCols+` FROM entries
+			 WHERE parent_id IS NULL AND deleted_at IS NULL
+			 ORDER BY created_at DESC, id DESC`)
+	} else {
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT `+entrySelectCols+` FROM entries
+			 WHERE parent_id = ? AND deleted_at IS NULL
+			 ORDER BY created_at DESC, id DESC`, *parentID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	seen := make(map[string]struct{})
+	var out []Entry
+	for rows.Next() {
+		e, err := scanEntry(rows)
+		if err != nil {
+			return nil, err
+		}
+		if _, dup := seen[e.Name]; dup {
+			continue
+		}
+		seen[e.Name] = struct{}{}
+		out = append(out, *e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	sortEntries(out)
+	return out, nil
+}
+
+func (s *Store) Search(ctx context.Context, query string, limit int) ([]Entry, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	q := strings.TrimSpace(query)
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+entrySelectCols+` FROM entries
+		 WHERE deleted_at IS NULL AND (? = '' OR instr(lower(name), lower(?)) > 0)
+		 ORDER BY kind DESC, created_at DESC, id ASC LIMIT ?`, q, q, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Entry
+	for rows.Next() {
+		e, err := scanEntry(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *e)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ResolvePath(ctx context.Context, rawPath string) (PathResolution, error) {
+	cleaned := path.Clean("/" + strings.ReplaceAll(rawPath, "\\", "/"))
+	if cleaned == "/" {
+		return PathResolution{Exists: true, IsRoot: true, ParentExists: true}, nil
+	}
+	segments := strings.Split(strings.TrimPrefix(cleaned, "/"), "/")
+	var currentParent *string
+	for i, seg := range segments {
+		row, err := s.findChildByName(ctx, currentParent, seg)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return PathResolution{}, err
+		}
+		isLast := i == len(segments)-1
+		if !isLast {
+			if errors.Is(err, ErrNotFound) {
+				return PathResolution{
+					ParentExists: false,
+					Name:         segments[len(segments)-1],
+					Segments:     segments,
+				}, nil
+			}
+			if row.Kind != "folder" {
+				return PathResolution{
+					ParentExists:  false,
+					BlockedByFile: true,
+					Name:          segments[len(segments)-1],
+					Segments:      segments,
+				}, nil
+			}
+			id := row.ID
+			currentParent = &id
+			continue
+		}
+		if errors.Is(err, ErrNotFound) {
+			return PathResolution{
+				Exists:       false,
+				ParentExists: true,
+				ParentID:     currentParent,
+				Name:         seg,
+				Segments:     segments,
+			}, nil
+		}
+		return PathResolution{
+			Exists:       true,
+			ParentExists: true,
+			Entry:        row,
+			ParentID:     currentParent,
+			Name:         seg,
+			Segments:     segments,
+		}, nil
+	}
+	return PathResolution{Exists: true, IsRoot: true, ParentExists: true}, nil
+}
+
+func (s *Store) findChildByName(ctx context.Context, parentID *string, name string) (*Entry, error) {
+	var row *sql.Row
+	if parentID == nil || *parentID == "" {
+		row = s.db.QueryRowContext(ctx,
+			`SELECT `+entrySelectCols+` FROM entries
+			 WHERE parent_id IS NULL AND name = ? AND deleted_at IS NULL
+			 ORDER BY created_at DESC, id DESC LIMIT 1`, name)
+	} else {
+		row = s.db.QueryRowContext(ctx,
+			`SELECT `+entrySelectCols+` FROM entries
+			 WHERE parent_id = ? AND name = ? AND deleted_at IS NULL
+			 ORDER BY created_at DESC, id DESC LIMIT 1`, *parentID, name)
+	}
+	e, err := scanEntry(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return e, err
+}
+
+func (s *Store) EntryPath(ctx context.Context, id string) (string, error) {
+	var parts []string
+	cur := id
+	for depth := 0; depth < 64 && cur != ""; depth++ {
+		e, err := s.GetByID(ctx, cur)
+		if err != nil {
+			return "", err
+		}
+		parts = append(parts, e.Name)
+		if e.ParentID == nil {
+			break
+		}
+		cur = *e.ParentID
+	}
+	for i, j := 0, len(parts)-1; i < j; i, j = i+1, j-1 {
+		parts[i], parts[j] = parts[j], parts[i]
+	}
+	return "/" + strings.Join(parts, "/"), nil
+}
+
+func (s *Store) Stats(ctx context.Context) (Stats, error) {
+	var st Stats
+	err := s.db.QueryRowContext(ctx, `SELECT
+		COALESCE(SUM(CASE WHEN kind = 'folder' THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN kind = 'file' THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN kind = 'file' AND storage_mode = 'direct' THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN kind = 'file' AND storage_mode != 'direct' THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN kind = 'file' THEN COALESCE(size, 0) ELSE 0 END), 0)
+	FROM entries WHERE deleted_at IS NULL`).Scan(
+		&st.Folders, &st.Files, &st.DirectFiles, &st.MTProtoFiles, &st.TotalBytes,
+	)
+	return st, err
+}
+
+func (s *Store) GetPeerAccessHash(ctx context.Context, chatID int64) (int64, bool, error) {
+	var hash int64
+	err := s.db.QueryRowContext(ctx, `SELECT access_hash FROM tg_peers WHERE chat_id = ?`, chatID).Scan(&hash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return hash, true, nil
+}
+
+func (s *Store) SavePeerAccessHash(ctx context.Context, chatID, accessHash int64, title string) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO tg_peers (chat_id, access_hash, title, updated_at)
+		 VALUES (?, ?, ?, ?)
+		 ON CONFLICT(chat_id) DO UPDATE SET access_hash = excluded.access_hash, title = excluded.title, updated_at = excluded.updated_at`,
+		chatID, accessHash, title, time.Now().UTC().Format(time.RFC3339Nano),
+	)
+	return err
+}
+
+func sortEntries(items []Entry) {
+	// Insertion/simple sort: folders first, then case-insensitive name.
+	for i := 1; i < len(items); i++ {
+		cur := items[i]
+		j := i - 1
+		for j >= 0 && entryLess(cur, items[j]) {
+			items[j+1] = items[j]
+			j--
+		}
+		items[j+1] = cur
+	}
+}
+
+func entryLess(a, b Entry) bool {
+	if a.Kind != b.Kind {
+		return a.Kind == "folder"
+	}
+	la, lb := strings.ToLower(a.Name), strings.ToLower(b.Name)
+	if la != lb {
+		return la < lb
+	}
+	return a.ID < b.ID
+}
+
+func nullStrPtr(ns sql.NullString) *string {
+	if !ns.Valid {
+		return nil
+	}
+	v := ns.String
+	return &v
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}

@@ -1,5 +1,5 @@
 import { fileIcon } from "./file-icons.js";
-import { previewType } from "./media-types.js";
+import { isClientOnlyFile, previewType } from "./media-types.js";
 import { observeCovers } from "./media-covers.js";
 import { createMediaPreview } from "./media-preview.js";
 import { bindListActionsSync, createScrollLineBox, entryExtension, formatEntryDate, formatEntryKind, formatEntrySize, populateDisplayName } from "./entry-format.js";
@@ -65,6 +65,10 @@ async function fetchSharedFile(url, { signal } = {}) {
 }
 
 async function downloadSharedFile(item) {
+  if (isClientOnlyFile(item)) {
+    toasts.show(translate("该文件由本地客户端上传，请使用本地客户端下载或打开。"), { level: "info" });
+    return;
+  }
   try {
     const blob = await (await fetchSharedFile(downloadAddress(item))).blob();
     const url = URL.createObjectURL(blob);
@@ -105,6 +109,7 @@ function updateCountBadge() {
 
 function renderShare(item) {
   const folder = item.kind === "folder";
+  const clientOnly = isClientOnlyFile(item);
   const type = previewType(item);
   const href = "/s/" + item.share_code;
   const openItem = () => {
@@ -124,7 +129,7 @@ function renderShare(item) {
     tile.append(icon);
   } else {
     tile.append(fileIcon(item.name, type));
-    if (type?.startsWith("image/") || type?.startsWith("video/")) {
+    if (!clientOnly && (type?.startsWith("image/") || type?.startsWith("video/"))) {
       tile.dataset.coverType = type;
       tile.dataset.coverSource = downloadAddress(item);
     }
@@ -188,10 +193,14 @@ function renderShare(item) {
 
   const copyShareUrl = () => copyTextSafely(shareAddress(item), (msg) => toasts.show(msg), "已复制公开链接", translate);
 
-  if (!folder) {
+  if (!folder && !clientOnly) {
     const dlBtn = localizedButton("下载", () => void downloadSharedFile(item));
     dlBtn.className = "grid-primary-action";
     actions.append(dlBtn);
+  } else if (!folder && clientOnly) {
+    const infoBtn = localizedButton("客户端打开", () => preview(item, loadedEntries));
+    infoBtn.className = "grid-primary-action";
+    actions.append(infoBtn);
   } else {
     const copyBtn = localizedButton("复制链接", () => void copyShareUrl());
     copyBtn.className = "grid-primary-action";

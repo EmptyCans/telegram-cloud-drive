@@ -1,4 +1,4 @@
-import { previewType } from "./media-types.js";
+import { isClientOnlyFile, previewType } from "./media-types.js";
 import { localizeValue, translate } from "./drive-i18n.js";
 import { copyTextSafely } from "./ui-feedback.js";
 
@@ -26,6 +26,7 @@ export function entryImageType(item) {
 }
 
 export function directImageAddress(item) {
+  if (isClientOnlyFile(item)) return null;
   const type = entryImageType(item);
   if (!type) return null;
   const code = item?.image_code;

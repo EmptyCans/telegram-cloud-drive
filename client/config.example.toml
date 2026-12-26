@@ -1,0 +1,42 @@
+# Telegram Cloud Drive 本地客户端配置示例
+# 复制为 client/config.toml 后填入实际参数（config.toml 已加入 .gitignore）
+
+data_dir = "./data"
+
+[cloud]
+# 云端 Worker 地址（本地联调可填 http://127.0.0.1:8787）
+base_url = "https://your-drive.example.com"
+# 与云端 ADMIN_TOKEN 一致
+admin_token = "replace-with-your-admin-token"
+
+[telegram]
+# 从 https://my.telegram.org 申请（仅客户端直连 MTProto 使用）
+api_id = 0
+api_hash = "replace-with-your-api-hash"
+# 建议使用独立的 Bot B（不要与云端 Worker 的 Bot A 共用同一 Token）
+# 将该 Bot 加入存储频道并授予管理员（发布与删除消息）权限
+bot_token = "123456789:replace-with-bot-b-token"
+# 与云端 TELEGRAM_STORAGE_CHAT_ID 一致，例如 -1001234567890
+storage_chat_id = -1001234567890
+# 上传并发分片线程数（建议 2-4）
+upload_threads = 4
+# 下载预读窗口大小（单位 MiB，建议 4-8）
+download_prefetch_mib = 4
+
+[proxy]
+# 留空（或写 "auto"）自动读取环境变量与 Windows 系统代理；写 "direct" 强制直连
+# 也可手动指定：socks5://127.0.0.1:1080 / http://127.0.0.1:7890 / socks5://user:pass@127.0.0.1:1080
+url = ""
+
+[sync]
+# 守护进程后台增量同步间隔（秒）
+interval_seconds = 30
+# 单页同步条数（1-1000）
+page_size = 500
+
+[server]
+# 本地守护进程监听地址（默认仅监听本机回环，安全起见勿直接暴露公网）
+listen = "127.0.0.1:8788"
+# 可选：为本地 WebDAV（/dav/）设置 Basic Auth 凭据；留空则本机免密访问
+webdav_username = ""
+webdav_password = ""

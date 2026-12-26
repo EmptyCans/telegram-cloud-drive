@@ -1,0 +1,361 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Telegram Cloud Drive · 本地客户端</title>
+  <style>
+    :root {
+      --bg: #f6f7f9;
+      --card: #ffffff;
+      --line: #e5e7eb;
+      --text: #111827;
+      --muted: #6b7280;
+      --accent: #111827;
+      --accent-soft: #f3f4f6;
+      --ok: #15803d;
+      --warn: #b45309;
+      --danger: #b91c1c;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .wrap { max-width: 1040px; margin: 0 auto; padding: 24px 18px 56px; }
+    header {
+      display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between;
+      margin-bottom: 18px;
+    }
+    h1 { font-size: 20px; margin: 0; font-weight: 650; letter-spacing: -0.02em; }
+    .sub { color: var(--muted); font-size: 13px; margin-top: 2px; }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .card {
+      background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+      padding: 14px 16px; margin-bottom: 14px;
+    }
+    .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; }
+    .stat-label { font-size: 12px; color: var(--muted); }
+    .stat-val { font-size: 15px; font-weight: 600; margin-top: 2px; word-break: break-all; }
+    .pill {
+      display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
+      font-size: 12px; font-weight: 500; background: var(--accent-soft); color: var(--text);
+    }
+    .pill.ok { background: #dcfce7; color: var(--ok); }
+    .pill.warn { background: #fef3c7; color: var(--warn); }
+    button, .btn {
+      appearance: none; border: 1px solid var(--line); background: #fff; color: var(--text);
+      border-radius: 8px; padding: 7px 12px; font-size: 13px; cursor: pointer;
+      text-decoration: none; display: inline-flex; align-items: center; gap: 6px;
+    }
+    button:hover, .btn:hover { background: var(--accent-soft); }
+    button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+    button.primary:hover { opacity: 0.9; }
+    button.danger { color: var(--danger); }
+    input[type="search"] {
+      border: 1px solid var(--line); border-radius: 8px; padding: 7px 11px;
+      font-size: 13px; min-width: 220px; background: #fff; color: var(--text);
+    }
+    .crumbs { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 13px; color: var(--muted); margin-bottom: 10px; }
+    .crumbs button { padding: 3px 8px; font-size: 12px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid var(--line); }
+    th { color: var(--muted); font-weight: 500; font-size: 12px; }
+    tr:last-child td { border-bottom: none; }
+    .name-link { background: none; border: none; padding: 0; font-weight: 500; color: var(--text); cursor: pointer; text-align: left; }
+    .name-link:hover { text-decoration: underline; background: none; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+    .drop-active { outline: 2px dashed var(--accent); outline-offset: -4px; }
+    .toast {
+      position: fixed; right: 18px; bottom: 18px; background: #111827; color: #fff;
+      padding: 10px 14px; border-radius: 10px; font-size: 13px; max-width: 360px; display: none;
+    }
+    progress { width: 140px; height: 8px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>Telegram Cloud Drive · 本地客户端</h1>
+        <div class="sub">MTProto 直连 ≤2 GB · 本地 SQLite 镜像 · 本地 WebDAV &amp; Range 流媒体代理</div>
+      </div>
+      <div class="row">
+        <button id="btn-sync">增量同步</button>
+        <button id="btn-mkdir">新建目录</button>
+        <button id="btn-upload" class="primary">上传文件（≤2 GB）</button>
+        <input id="file-input" type="file" multiple hidden>
+      </div>
+    </header>
+
+    <section class="card stats" id="status-bar">
+      <div><div class="stat-label">MTProto 引擎</div><div class="stat-val" id="st-mtproto">加载中…</div></div>
+      <div><div class="stat-label">本地 WebDAV 端点</div><div class="stat-val mono" id="st-dav">-</div></div>
+      <div><div class="stat-label">同步游标</div><div class="stat-val mono" id="st-seq">-</div></div>
+      <div><div class="stat-label">本地镜像统计</div><div class="stat-val" id="st-stats">-</div></div>
+    </section>
+
+    <section class="card" id="transfers-card" hidden>
+      <div class="stat-label" style="margin-bottom:6px">上传任务</div>
+      <div id="transfers-list"></div>
+    </section>
+
+    <section class="card" id="files-card">
+      <div class="row" style="justify-content:space-between; margin-bottom:10px">
+        <div class="crumbs" id="crumbs"></div>
+        <div class="row">
+          <input id="search-input" type="search" placeholder="毫秒级本地搜索文件名…">
+          <button id="btn-copy-dav">复制 WebDAV 地址</button>
+        </div>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>名称</th>
+            <th>模式</th>
+            <th>大小</th>
+            <th style="width:240px">操作</th>
+          </tr>
+        </thead>
+        <tbody id="entry-rows">
+          <tr><td colspan="4" style="color:var(--muted)">正在加载…</td></tr>
+        </tbody>
+      </table>
+    </section>
+  </div>
+  <div class="toast" id="toast"></div>
+
+  <script>
+    let currentParent = "";
+    let currentQuery = "";
+    let webdavUrl = location.origin + "/dav/";
+    let toastTimer = 0;
+
+    const $ = (id) => document.getElementById(id);
+
+    function showToast(msg) {
+      const el = $("toast");
+      el.textContent = msg;
+      el.style.display = "block";
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { el.style.display = "none"; }, 3200);
+    }
+
+    function fmtSize(bytes) {
+      if (!Number.isFinite(bytes)) return "-";
+      const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+      let v = bytes, i = 0;
+      while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+      return (i === 0 ? v : v.toFixed(1)) + " " + units[i];
+    }
+
+    async function api(url, opts = {}) {
+      const res = await fetch(url, opts);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+      return data;
+    }
+
+    async function loadStatus() {
+      const st = await api("/api/status");
+      webdavUrl = st.webdav_url || (location.origin + "/dav/");
+      $("st-dav").textContent = webdavUrl;
+      $("st-mtproto").innerHTML = st.mtproto_ready
+        ? (st.channel_bound ? '<span class="pill ok">已连接 · 频道已绑定</span>' : '<span class="pill warn">已连接 · 需 bind-channel</span>')
+        : '<span class="pill warn">仅云端索引模式</span>';
+      $("st-seq").textContent = `local=${st.sync.last_seq} / head=${st.sync.head_seq}`;
+      $("st-stats").textContent = `${st.stats.folders} 目录 · ${st.stats.files} 文件 (${fmtSize(st.stats.total_bytes)})`;
+    }
+
+    async function loadEntries() {
+      const qs = new URLSearchParams();
+      if (currentQuery) qs.set("q", currentQuery);
+      else if (currentParent) qs.set("parent", currentParent);
+      const data = await api("/api/entries?" + qs.toString());
+
+      const crumbs = $("crumbs");
+      crumbs.innerHTML = "";
+      const rootBtn = document.createElement("button");
+      rootBtn.textContent = "根目录";
+      rootBtn.onclick = () => { currentQuery = ""; $("search-input").value = ""; currentParent = ""; loadEntries(); };
+      crumbs.append(rootBtn);
+      for (const c of (data.breadcrumbs || [])) {
+        const sep = document.createElement("span");
+        sep.textContent = "/";
+        const b = document.createElement("button");
+        b.textContent = c.name;
+        b.onclick = () => { currentQuery = ""; $("search-input").value = ""; currentParent = c.id; loadEntries(); };
+        crumbs.append(sep, b);
+      }
+
+      const tbody = $("entry-rows");
+      tbody.innerHTML = "";
+      if (!data.entries.length) {
+        tbody.innerHTML = '<tr><td colspan="4" style="color:var(--muted)">暂无项目</td></tr>';
+        return;
+      }
+      for (const item of data.entries) {
+        const tr = document.createElement("tr");
+        const isDir = item.kind === "folder";
+        const nameTd = document.createElement("td");
+        const nameBtn = document.createElement("button");
+        nameBtn.className = "name-link";
+        nameBtn.textContent = (isDir ? "📁 " : "📄 ") + item.name;
+        nameBtn.onclick = () => {
+          if (isDir) { currentQuery = ""; $("search-input").value = ""; currentParent = item.id; loadEntries(); }
+          else window.open("/stream/" + encodeURIComponent(item.id), "_blank");
+        };
+        nameTd.append(nameBtn);
+
+        const modeTd = document.createElement("td");
+        modeTd.innerHTML = isDir ? '<span class="pill">目录</span>'
+          : (item.storage_mode === "mtproto" ? '<span class="pill ok">MTProto</span>' : '<span class="pill">Direct</span>');
+
+        const sizeTd = document.createElement("td");
+        sizeTd.className = "mono";
+        sizeTd.textContent = isDir ? "-" : fmtSize(item.size ?? 0);
+
+        const actTd = document.createElement("td");
+        const actRow = document.createElement("div");
+        actRow.className = "row";
+        if (!isDir) {
+          const dl = document.createElement("a");
+          dl.className = "btn";
+          dl.href = "/stream/" + encodeURIComponent(item.id) + "/" + encodeURIComponent(item.name) + "?download=1";
+          dl.textContent = "下载";
+          actRow.append(dl);
+          const isPlayable = /^(video|audio)\//i.test(item.mime || "") ||
+            /\.(mp4|m4v|mov|webm|mkv|avi|ts|flv|wmv|mp3|wav|m4a|aac|ogg|opus|flac)$/i.test(item.name || "");
+          if (isPlayable) {
+            const streamBtn = document.createElement("button");
+            streamBtn.textContent = "复制流地址";
+            streamBtn.onclick = async () => {
+              const url = location.origin + "/stream/" + encodeURIComponent(item.id) + "/" + encodeURIComponent(item.name);
+              await navigator.clipboard.writeText(url);
+              showToast("已复制流媒体地址（可粘贴到 PotPlayer / VLC / Infuse 播放）");
+            };
+            actRow.append(streamBtn);
+          }
+        }
+        const del = document.createElement("button");
+        del.className = "danger";
+        del.textContent = "删除";
+        del.onclick = async () => {
+          if (!confirm("确定删除 " + item.name + "？")) return;
+          try {
+            await api("/api/entries/" + encodeURIComponent(item.id), { method: "DELETE" });
+            showToast("已删除 " + item.name);
+            await Promise.all([loadStatus(), loadEntries()]);
+          } catch (e) { showToast("删除失败: " + e.message); }
+        };
+        actRow.append(del);
+        actTd.append(actRow);
+
+        tr.append(nameTd, modeTd, sizeTd, actTd);
+        tbody.append(tr);
+      }
+    }
+
+    async function uploadFiles(files) {
+      for (const file of files) {
+        const qs = new URLSearchParams({ name: file.name, auto_rename: "1" });
+        if (currentParent) qs.set("parent", currentParent);
+        showToast("正在上传 " + file.name + "…");
+        const poll = setInterval(refreshTransfers, 600);
+        try {
+          await new Promise((resolve, reject) => {
+            const xhr = new XMLHttpRequest();
+            xhr.open("POST", "/api/upload?" + qs.toString());
+            xhr.onload = () => {
+              if (xhr.status >= 200 && xhr.status < 300) resolve();
+              else {
+                let msg = "HTTP " + xhr.status;
+                try { msg = JSON.parse(xhr.responseText).error || msg; } catch {}
+                reject(new Error(msg));
+              }
+            };
+            xhr.onerror = () => reject(new Error("网络错误"));
+            xhr.send(file);
+          });
+          showToast("上传完成: " + file.name);
+        } catch (e) {
+          showToast("上传失败: " + e.message);
+        } finally {
+          clearInterval(poll);
+          await refreshTransfers();
+          await Promise.all([loadStatus(), loadEntries()]);
+        }
+      }
+    }
+
+    async function refreshTransfers() {
+      try {
+        const { transfers } = await api("/api/transfers");
+        const active = transfers.filter(t => t.status === "uploading" || t.status === "registering");
+        $("transfers-card").hidden = active.length === 0;
+        $("transfers-list").innerHTML = active.map(t => {
+          const pct = t.size > 0 ? Math.min(100, Math.round(t.uploaded * 100 / t.size)) : 0;
+          return `<div class="row" style="justify-content:space-between;margin:4px 0">
+            <span>${t.name} (${t.status})</span>
+            <span class="row"><progress max="100" value="${pct}"></progress><span class="mono">${pct}%</span></span>
+          </div>`;
+        }).join("");
+      } catch {}
+    }
+
+    $("btn-sync").onclick = async () => {
+      try {
+        const res = await api("/api/sync", { method: "POST" });
+        showToast(`同步完成：应用 ${res.applied_rows} 条变更 (${res.elapsed_ms}ms)`);
+        await Promise.all([loadStatus(), loadEntries()]);
+      } catch (e) { showToast("同步失败: " + e.message); }
+    };
+    $("btn-mkdir").onclick = async () => {
+      const name = prompt("请输入新目录名称");
+      if (!name) return;
+      try {
+        await api("/api/folders", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ parent: currentParent || null, name })
+        });
+        showToast("已创建目录: " + name);
+        await Promise.all([loadStatus(), loadEntries()]);
+      } catch (e) { showToast("创建失败: " + e.message); }
+    };
+    $("btn-upload").onclick = () => $("file-input").click();
+    $("file-input").onchange = (e) => {
+      const files = Array.from(e.target.files || []);
+      e.target.value = "";
+      if (files.length) uploadFiles(files);
+    };
+    $("btn-copy-dav").onclick = async () => {
+      await navigator.clipboard.writeText(webdavUrl);
+      showToast("已复制本地 WebDAV 地址: " + webdavUrl);
+    };
+    let searchTimer = 0;
+    $("search-input").oninput = (e) => {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => {
+        currentQuery = e.target.value.trim();
+        loadEntries();
+      }, 120);
+    };
+
+    const card = $("files-card");
+    card.addEventListener("dragover", (e) => { e.preventDefault(); card.classList.add("drop-active"); });
+    card.addEventListener("dragleave", () => card.classList.remove("drop-active"));
+    card.addEventListener("drop", (e) => {
+      e.preventDefault();
+      card.classList.remove("drop-active");
+      const files = Array.from(e.dataTransfer?.files || []);
+      if (files.length) uploadFiles(files);
+    });
+
+    Promise.all([loadStatus(), loadEntries()]).catch(e => showToast(e.message));
+  </script>
+</body>
+</html>

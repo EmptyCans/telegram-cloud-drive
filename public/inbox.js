@@ -1,6 +1,6 @@
 import { bindShareMenu } from "./share-menu.js";
 import { createMediaPreview } from "./media-preview.js";
-import { previewType } from "./media-types.js";
+import { isClientOnlyFile, previewType } from "./media-types.js";
 import { observeCovers } from "./media-covers.js";
 import { fileIcon } from "./file-icons.js";
 import { bindListActionsSync, createScrollLineBox, entryExtension, formatEntryDate, formatEntryKind, formatEntrySize, populateDisplayName } from "./entry-format.js";
@@ -204,6 +204,7 @@ function renderEntry(item) {
   const row = document.createElement("li");
   row.className = "entry-openable";
   const isFolder = item.kind === "folder";
+  const clientOnly = isClientOnlyFile(item);
   const type = previewType(item);
   const href = isFolder ? folderAddress(item.folder_code) : previewAddress(item);
 
@@ -216,7 +217,7 @@ function renderEntry(item) {
     tile.append(icon);
   } else {
     tile.append(fileIcon(item.name, type));
-    if (type?.startsWith("image/") || type?.startsWith("video/")) {
+    if (!clientOnly && (type?.startsWith("image/") || type?.startsWith("video/"))) {
       tile.dataset.coverType = type;
       tile.dataset.coverSource = fileAddress(item);
     }
@@ -275,6 +276,10 @@ function renderEntry(item) {
   name.append(meta);
 
   const triggerDownload = async () => {
+    if (clientOnly) {
+      toasts.show(translate("该文件由本地客户端上传，请使用本地客户端下载或打开。"), { level: "info" });
+      return;
+    }
     if (row.getAttribute("aria-busy") === "true") return;
     row.setAttribute("aria-busy", "true");
     toasts.show(translate("正在准备下载…"), { level: "info", duration: 2200 });
@@ -304,10 +309,14 @@ function renderEntry(item) {
   }
   actions.append(badge);
 
-  if (!isFolder) {
+  if (!isFolder && !clientOnly) {
     const dlBtn = localizedButton("下载", () => void triggerDownload());
     dlBtn.className = "grid-primary-action";
     actions.append(dlBtn);
+  } else if (!isFolder && clientOnly) {
+    const infoBtn = localizedButton("客户端打开", () => preview(item, visibleEntries));
+    infoBtn.className = "grid-primary-action";
+    actions.append(infoBtn);
   } else if (!isImageHost) {
     const copyBtn = localizedButton("复制链接", () => void copyShareUrl());
     copyBtn.className = "grid-primary-action";

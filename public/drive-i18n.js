@@ -537,6 +537,12 @@ const messages = new Map([
   ["切换",["Switch","전환","切替"]],
   ["点击隐藏提示",["Click to hide hints","클릭하여 힌트 숨기기","クリックしてヒントを非表示"]],
   ["点击隐藏快捷键提示",["Click to dismiss keyboard shortcuts","클릭하여 단축키 힌트 닫기","クリックしてショートカットヒントを閉じる"]],
+  ["客户端大文件",["Local client file","로컬 클라이언트 파일","ローカルクライアント専用"]],
+  ["客户端打开",["Open in client","클라이언트로 열기","クライアントで開く"]],
+  ["查看说明",["View details","안내 보기","詳細を表示"]],
+  ["该文件由本地客户端上传，请使用本地客户端下载或打开",["Uploaded via the local client. Open or download it in the local client.","로컬 클라이언트로 업로드된 파일입니다. 로컬 클라이언트에서 다운로드하거나 열어주세요.","ローカルクライアントでアップロードされたファイルです。ローカルクライアントから開くかダウンロードしてください。"]],
+  ["该文件由本地客户端上传，请使用本地客户端下载或打开。",["Uploaded via the local client. Open or download it in the local client.","로컬 클라이언트로 업로드된 파일입니다. 로컬 클라이언트에서 다운로드하거나 열어주세요.","ローカルクライアントでアップロードされたファイルです。ローカルクライアントから開くかダウンロードしてください。"]],
+  ["该文件由本地客户端上传，请使用本地客户端的 WebDAV 访问",["Uploaded via the local client. Access it via the local client's WebDAV server.","로컬 클라이언트로 업로드된 파일입니다. 로컬 클라이언트의 WebDAV로 접근하세요.","ローカルクライアントでアップロードされたファイルです。ローカルクライアントの WebDAV からアクセスしてください。"]],
 ]);
 
 function preferredLanguage() {

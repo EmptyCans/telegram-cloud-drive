@@ -1,5 +1,5 @@
 import { createMediaPreview } from "./media-preview.js";
-import { previewType } from "./media-types.js";
+import { isClientOnlyFile, previewType } from "./media-types.js";
 import { clearCoverCache, observeCovers } from "./media-covers.js";
 import { fileIcon } from "./file-icons.js";
 import { clearLocalizedValue, localizeDrive, localizeValue, translate } from "./drive-i18n.js";
@@ -840,6 +840,10 @@ function renameInline(item, title) {
 }
 
 async function download(item) {
+  if (isClientOnlyFile(item)) {
+    notice("该文件由本地客户端上传，请使用本地客户端下载或打开。", true);
+    return;
+  }
   const blob = await api(itemPath(item) + "/download", {}, "blob");
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
@@ -1437,6 +1441,7 @@ function openMoveDialog(items) {
 
 function renderItem(item, entries) {
   const folder = item.kind === "folder";
+  const clientOnly = isClientOnlyFile(item);
   const type = previewType(item);
   const openPreview = () => preview(item, entries);
   const li = document.createElement("li");
@@ -1502,7 +1507,7 @@ function renderItem(item, entries) {
   const tile = document.createElement("span");
   tile.className = "file-tile" + (folder ? " folder-tile" : "");
   tile.setAttribute("aria-hidden", "true");
-  if (!folder && (type?.startsWith("image/") || type?.startsWith("video/"))) {
+  if (!folder && !clientOnly && (type?.startsWith("image/") || type?.startsWith("video/"))) {
     tile.dataset.coverType = type;
     tile.dataset.coverSource = itemPath(item) + (type.startsWith("image/") ? "/preview" : "/download");
   }
@@ -1534,6 +1539,12 @@ function renderItem(item, entries) {
   if (shareBadge) statusRow.append(shareBadge);
   const imgBadge = imageHostBadge(item);
   if (imgBadge) statusRow.append(imgBadge);
+  if (clientOnly) {
+    const clientBadge = document.createElement("small");
+    clientBadge.className = "sharing-badge is-inherited";
+    localizeValue(clientBadge, () => translate("客户端大文件"));
+    statusRow.append(clientBadge);
+  }
   const tagsRow = document.createElement("div");
   tagsRow.className = "entry-info-line entry-tags-row scroll-fade-line";
   badges.append(createScrollLineBox(statusRow, "entry-status-box"), createScrollLineBox(tagsRow, "entry-tags-box"));
@@ -1611,12 +1622,17 @@ function renderItem(item, entries) {
       const copyBtn = localizedButton("复制直链", () => copyLinkText(directUrl, (msg) => notice(msg)));
       copyBtn.className = "grid-primary-action";
       actions.append(copyBtn);
+    } else if (clientOnly) {
+      const detailBtn = localizedButton("客户端打开", openPreview);
+      detailBtn.className = "grid-primary-action";
+      actions.append(detailBtn);
     } else {
       const dlBtn = localizedButton("下载", () => download(item));
       dlBtn.className = "grid-primary-action";
       actions.append(dlBtn);
     }
-    menu.append(localizedButton("预览", openPreview));
+    if (!clientOnly) menu.append(localizedButton("预览", openPreview));
+    else menu.append(localizedButton("查看说明", openPreview));
     if (directUrl) {
       menu.append(localizedButton("下载", () => download(item)));
       const links = formatImageLinks(directUrl, item.name);

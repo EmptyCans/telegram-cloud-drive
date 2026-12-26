@@ -14,6 +14,10 @@ const types = new Map([
 
 const images = new Set(["image/jpeg", "image/png", "image/gif", "image/webp", "image/avif"]);
 
+export function isClientOnlyFile(item) {
+  return Boolean(item && item.kind !== "folder" && item.storage_mode && item.storage_mode !== "direct");
+}
+
 export function previewType(item) {
   const extension = item.name.match(/\.([^.]+)$/)?.[1].toLowerCase();
   const type = types.get(extension);

@@ -1,0 +1,84 @@
+package tg
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"sync/atomic"
+	"testing"
+)
+
+func TestStreamReaderReadSeekAndCache(t *testing.T) {
+	payload := make([]byte, 2000)
+	for i := range payload {
+		payload[i] = byte((i*31 + 7) % 251)
+	}
+	var calls atomic.Int32
+	fetch := func(_ context.Context, offset int64, limit int) ([]byte, error) {
+		calls.Add(1)
+		if offset >= int64(len(payload)) {
+			return nil, nil
+		}
+		end := offset + int64(limit)
+		if end > int64(len(payload)) {
+			end = int64(len(payload))
+		}
+		out := make([]byte, end-offset)
+		copy(out, payload[offset:end])
+		return out, nil
+	}
+
+	sr := NewStreamReader(context.Background(), int64(len(payload)), 512, 4, fetch)
+	defer sr.Close()
+
+	// 1. Seek near the end (like MP4 moov atom probe)
+	pos, err := sr.Seek(-100, io.SeekEnd)
+	if err != nil || pos != 1900 {
+		t.Fatalf("seek end got pos=%d err=%v", pos, err)
+	}
+	tail := make([]byte, 100)
+	if _, err := io.ReadFull(sr, tail); err != nil {
+		t.Fatalf("read tail: %v", err)
+	}
+	if !bytes.Equal(tail, payload[1900:]) {
+		t.Fatal("tail mismatch")
+	}
+
+	// 2. Seek back to 0 and read the whole payload in irregular small chunks
+	if _, err := sr.Seek(0, io.SeekStart); err != nil {
+		t.Fatalf("seek start: %v", err)
+	}
+	var got bytes.Buffer
+	buf := make([]byte, 137)
+	for {
+		n, err := sr.Read(buf)
+		if n > 0 {
+			got.Write(buf[:n])
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("read full: %v", err)
+		}
+	}
+	if !bytes.Equal(got.Bytes(), payload) {
+		t.Fatalf("full payload mismatch: got %d bytes", got.Len())
+	}
+
+	// 3. Re-read from start should hit in-memory LRU cache (4 chunks fit in cache of 4)
+	before := calls.Load()
+	if _, err := sr.Seek(250, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	mid := make([]byte, 400)
+	if _, err := io.ReadFull(sr, mid); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(mid, payload[250:650]) {
+		t.Fatal("mid mismatch")
+	}
+	if calls.Load() != before {
+		t.Fatalf("expected cache hit (calls=%d), got calls=%d", before, calls.Load())
+	}
+}

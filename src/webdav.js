@@ -170,7 +170,7 @@ async function resolveDavTarget(db, jailRootId, segments) {
     const seg = segments[i];
     const row = await db.prepare(
       `SELECT id, parent_id, kind, name, mime, size, telegram_file_id, telegram_message_id, telegram_chat_id,
-              tags, image_host, image_code, referer_allowlist, created_at
+              tags, image_host, image_code, referer_allowlist, storage_mode, storage_meta, created_at
        FROM entries
        WHERE parent_id IS ?1 AND name = ?2 AND deleted_at IS NULL
        ORDER BY created_at DESC, id DESC LIMIT 1`
@@ -249,7 +249,7 @@ async function collectCopyTree(db, sourceEntry, maxDepth) {
     if (entry.kind !== "folder" || depth === "0") return;
     const children = await db.prepare(
       `SELECT id, parent_id, kind, name, mime, size, telegram_file_id, telegram_message_id, telegram_chat_id,
-              tags, image_host, image_code, referer_allowlist, created_at
+              tags, image_host, image_code, referer_allowlist, storage_mode, storage_meta, created_at
        FROM entries WHERE parent_id = ?1 AND deleted_at IS NULL ORDER BY created_at DESC, id DESC`
     ).bind(entry.id).all();
     const seen = new Set();
@@ -348,6 +348,9 @@ export async function handleWebDav(request, workerEnv, ctx, url, deps) {
       return new Response("Method Not Allowed", { status: 405, headers: { "Allow": DAV_ALLOW_COLLECTION, "Cache-Control": "no-store" } });
     }
     const entry = target.entry;
+    if ((entry.storage_mode ?? "direct") !== "direct") {
+      throw new deps.HttpError(422, "该文件由本地客户端上传，请使用本地客户端的 WebDAV 访问");
+    }
     const etag = davEtag(entry);
     const lastModified = formatHttpDate(entry.created_at);
     if (!entry.telegram_file_id || !entry.size) {
@@ -460,14 +463,15 @@ export async function handleWebDav(request, workerEnv, ctx, url, deps) {
     }
 
     const newId = crypto.randomUUID();
-    const [, insertResult] = await db.batch([
+    const [, , insertResult] = await db.batch([
+      deps.bumpSyncSeqStmt(db),
       db.prepare(
-        `UPDATE entries SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), share_code = NULL, share_expires_at = NULL
+        `UPDATE entries SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), share_code = NULL, share_expires_at = NULL, sync_seq = ${deps.currentSyncSeqExpr}
          WHERE parent_id IS ?1 AND name = ?2 AND kind = 'file' AND deleted_at IS NULL`
       ).bind(target.parentId, name),
       db.prepare(
-        `INSERT INTO entries (id, parent_id, kind, name, mime, size, telegram_file_id, telegram_message_id, telegram_chat_id, tags, image_host, image_code)
-         SELECT ?1, ?2, 'file', ?3, ?4, ?5, ?6, ?7, ?8, '[]', 0, ?9
+        `INSERT INTO entries (id, parent_id, kind, name, mime, size, telegram_file_id, telegram_message_id, telegram_chat_id, tags, image_host, image_code, storage_mode, sync_seq)
+         SELECT ?1, ?2, 'file', ?3, ?4, ?5, ?6, ?7, ?8, '[]', 0, ?9, 'direct', ${deps.currentSyncSeqExpr}
          WHERE (?2 IS NULL OR EXISTS (SELECT 1 FROM entries WHERE id = ?2 AND kind = 'folder' AND deleted_at IS NULL))
            AND NOT EXISTS (SELECT 1 FROM entries WHERE parent_id IS ?2 AND name = ?3 AND deleted_at IS NULL)
          RETURNING id`
@@ -482,7 +486,10 @@ export async function handleWebDav(request, workerEnv, ctx, url, deps) {
     if (auth.tokenRow) {
       const recorded = await deps.recordTokenUpload(db, auth.tokenRow, size);
       if (!recorded) {
-        await db.prepare("UPDATE entries SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1").bind(newId).run().catch(() => {});
+        await db.batch([
+          deps.bumpSyncSeqStmt(db),
+          db.prepare(`UPDATE entries SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), sync_seq = ${deps.currentSyncSeqExpr} WHERE id = ?1`).bind(newId)
+        ]).catch(() => {});
         if (messageId) await deps.telegram(workerEnv, "deleteMessage", new URLSearchParams({ chat_id: chatId, message_id: messageId })).catch(() => {});
         throw new deps.HttpError(429, "该上传凭证今日上传额度已满或已被作废");
       }
@@ -552,13 +559,17 @@ export async function handleWebDav(request, workerEnv, ctx, url, deps) {
       if (destTarget.exists) {
         await removeAllDuplicatesAt(db, cleanupEnv, destTarget.parentId, destTarget.name);
       }
-      const moved = await db.prepare(
-        `UPDATE entries SET parent_id = ?1, name = ?2
-         WHERE id = ?3 AND deleted_at IS NULL
-           AND (?1 IS NULL OR EXISTS (SELECT 1 FROM entries WHERE id = ?1 AND kind = 'folder' AND deleted_at IS NULL))
-           AND NOT EXISTS (SELECT 1 FROM entries dup WHERE dup.parent_id IS ?1 AND dup.name = ?2 AND dup.deleted_at IS NULL AND dup.id != ?3)
-         RETURNING id`
-      ).bind(destTarget.parentId, destTarget.name, target.entry.id).first();
+      const [, { results: movedRows }] = await db.batch([
+        deps.bumpSyncSeqStmt(db),
+        db.prepare(
+          `UPDATE entries SET parent_id = ?1, name = ?2, sync_seq = ${deps.currentSyncSeqExpr}
+           WHERE id = ?3 AND deleted_at IS NULL
+             AND (?1 IS NULL OR EXISTS (SELECT 1 FROM entries WHERE id = ?1 AND kind = 'folder' AND deleted_at IS NULL))
+             AND NOT EXISTS (SELECT 1 FROM entries dup WHERE dup.parent_id IS ?1 AND dup.name = ?2 AND dup.deleted_at IS NULL AND dup.id != ?3)
+           RETURNING id`
+        ).bind(destTarget.parentId, destTarget.name, target.entry.id)
+      ]);
+      const moved = movedRows?.[0];
       if (!moved) throw new deps.HttpError(409, "目标位置已存在同名项目或目录已变化");
       return new Response(null, { status: destTarget.exists ? 204 : 201, headers: { "Cache-Control": "no-store" } });
     }
@@ -601,14 +612,15 @@ export async function handleWebDav(request, workerEnv, ctx, url, deps) {
       if (src.kind === "folder") {
         imageHostMap.set(src.id, parentInImageHost || Boolean(src.image_host));
       }
+      const srcMode = src.storage_mode || "direct";
       const copyImageType = deps.imageTypes.has(src.mime) ? src.mime : previewType(src);
-      const nextImageCode = src.kind === "file" && src.size > 0 && parentInImageHost && deps.imageTypes.has(copyImageType)
+      const nextImageCode = src.kind === "file" && srcMode === "direct" && src.size > 0 && parentInImageHost && deps.imageTypes.has(copyImageType)
         ? deps.newShareCode()
         : null;
       stmts.push(
         db.prepare(
-          `INSERT INTO entries (id, parent_id, kind, name, mime, size, telegram_file_id, telegram_message_id, telegram_chat_id, tags, image_host, image_code, referer_allowlist)
-           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)`
+          `INSERT INTO entries (id, parent_id, kind, name, mime, size, telegram_file_id, telegram_message_id, telegram_chat_id, tags, image_host, image_code, referer_allowlist, storage_mode, storage_meta, sync_seq)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ${deps.currentSyncSeqExpr})`
         ).bind(
           newId,
           newParent,
@@ -622,12 +634,14 @@ export async function handleWebDav(request, workerEnv, ctx, url, deps) {
           src.tags ?? "[]",
           src.kind === "folder" ? Number(Boolean(src.image_host)) : 0,
           nextImageCode,
-          src.kind === "folder" ? (src.referer_allowlist ?? null) : null
+          src.kind === "folder" ? (src.referer_allowlist ?? null) : null,
+          srcMode,
+          src.storage_meta ?? null
         )
       );
     }
-    for (let start = 0; start < stmts.length; start += 50) {
-      await db.batch(stmts.slice(start, start + 50));
+    for (let start = 0; start < stmts.length; start += 49) {
+      await db.batch([deps.bumpSyncSeqStmt(db), ...stmts.slice(start, start + 49)]);
     }
     return new Response(null, { status: destTarget.exists ? 204 : 201, headers: { "Cache-Control": "no-store" } });
   }

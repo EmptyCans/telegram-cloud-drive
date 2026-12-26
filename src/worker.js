@@ -6,6 +6,8 @@ const MiB = 1024 * 1024;
 const downloadLimit = 20 * MiB;
 const defaults = { title: "云盘", description: "", maxUploadMiB: 20 };
 const configKey = "site:config";
+const validStorageModes = new Set(["direct", "mtproto"]);
+const currentSyncSeqExpr = "(SELECT value FROM sync_meta WHERE key = 'entries_seq')";
 const imageTypes = new Set(["image/jpeg", "image/png", "image/gif", "image/webp", "image/avif"]);
 const imageExtensions = new Map([
   ["image/jpeg", "jpg"],
@@ -15,7 +17,7 @@ const imageExtensions = new Map([
   ["image/avif", "avif"]
 ]);
 const inlineMediaPrefix = /^(?:video|audio)\//;
-const columns = "id, parent_id, kind, name, mime, size, tags, share_code, share_expires_at, image_host, image_code, referer_allowlist, image_blocked, image_views, image_last_viewed_at, created_at";
+const columns = "id, parent_id, kind, name, mime, size, tags, share_code, share_expires_at, image_host, image_code, referer_allowlist, image_blocked, image_views, image_last_viewed_at, storage_mode, storage_meta, sync_seq, created_at";
 const activeShare = "(share_expires_at IS NULL OR share_expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))";
 const shareDurations = new Set([3600, 86400, 604800, 2592000]);
 const shortSharePath = /^\/s\/([a-zA-Z0-9_-]{12}|[a-f0-9]{18})$/;
@@ -316,7 +318,24 @@ async function getConfig(env, fresh = false) {
   return value;
 }
 
-async function bodyJson(request) {
+function isClientOnlyEntry(item) {
+  return (item?.storage_mode ?? "direct") !== "direct";
+}
+
+function parseJsonColumn(raw) {
+  if (raw === null || raw === undefined || raw === "") return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+function bumpSyncSeqStmt(db) {
+  return db.prepare("UPDATE sync_meta SET value = value + 1 WHERE key = 'entries_seq'");
+}
+
+async function bodyJson(request, maxBytes = 8192) {
   try {
     const reader = request.body?.getReader();
     if (!reader) throw new Error();
@@ -327,7 +346,7 @@ async function bodyJson(request) {
       const { done, value } = await reader.read();
       if (done) break;
       bytes += value.length;
-      if (bytes > 8192) {
+      if (bytes > maxBytes) {
         await reader.cancel();
         throw new Error();
       }
@@ -335,7 +354,7 @@ async function bodyJson(request) {
     }
     return JSON.parse(body + decoder.decode());
   } catch {
-    throw new HttpError(400, "请求必须是有效的 JSON，且不超过 8 KiB");
+    throw new HttpError(400, `请求必须是有效的 JSON，且不超过 ${Math.round(maxBytes / 1024)} KiB`);
   }
 }
 
@@ -411,12 +430,18 @@ async function database(env) {
     code TEXT NOT NULL UNIQUE DEFAULT (lower(hex(randomblob(9)))),
     PRIMARY KEY (folder_code, file_id)
   )`;
+  const syncMetaTable = `CREATE TABLE IF NOT EXISTS sync_meta (
+    key TEXT PRIMARY KEY,
+    value INTEGER NOT NULL
+  )`;
   const [{ results: fields }, , , , tokenTableMeta] = await db.batch([
     db.prepare("PRAGMA table_info(entries)"),
     db.prepare(folderLinksTable),
     db.prepare(apiTokensTable()),
     db.prepare("CREATE INDEX IF NOT EXISTS api_tokens_status ON api_tokens(status, created_at DESC)"),
-    db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'api_tokens'")
+    db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'api_tokens'"),
+    db.prepare(syncMetaTable),
+    db.prepare("INSERT OR IGNORE INTO sync_meta (key, value) VALUES ('entries_seq', 1)")
   ]);
   const tokenSql = tokenTableMeta?.results?.[0]?.sql ?? "";
   if (tokenSql && (!tokenSql.includes("webdav_access") || !tokenSql.includes("'none'"))) {
@@ -437,7 +462,10 @@ async function database(env) {
       ["referer_allowlist", "TEXT"],
       ["image_blocked", "INTEGER NOT NULL DEFAULT 0"],
       ["image_views", "INTEGER NOT NULL DEFAULT 0"],
-      ["image_last_viewed_at", "TEXT"]
+      ["image_last_viewed_at", "TEXT"],
+      ["storage_mode", "TEXT NOT NULL DEFAULT 'direct'"],
+      ["storage_meta", "TEXT"],
+      ["sync_seq", "INTEGER NOT NULL DEFAULT 1"]
     ]) {
       if (fields.some(({ name }) => name === column)) continue;
       try {
@@ -452,6 +480,9 @@ async function database(env) {
       await db.batch(entryIndexes(db));
     }
   }
+  await db.prepare(
+    "UPDATE sync_meta SET value = MAX(value, COALESCE((SELECT MAX(sync_seq) FROM entries), 1)) WHERE key = 'entries_seq'"
+  ).run();
   schemaReady = true;
   return db;
 }
@@ -476,6 +507,9 @@ function entriesTable(table) {
         image_blocked INTEGER NOT NULL DEFAULT 0,
         image_views INTEGER NOT NULL DEFAULT 0,
         image_last_viewed_at TEXT,
+        storage_mode TEXT NOT NULL DEFAULT 'direct',
+        storage_meta TEXT,
+        sync_seq INTEGER NOT NULL DEFAULT 1,
         created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
         deleted_at TEXT
       )`;
@@ -487,7 +521,8 @@ function entryIndexes(db) {
     db.prepare("CREATE INDEX IF NOT EXISTS entries_parent_name_active ON entries(parent_id, name, created_at DESC, id) WHERE deleted_at IS NULL"),
     db.prepare("CREATE INDEX IF NOT EXISTS entries_folders_active ON entries(name COLLATE NOCASE, id) WHERE kind = 'folder' AND deleted_at IS NULL"),
     db.prepare("CREATE UNIQUE INDEX IF NOT EXISTS entries_share_code ON entries(share_code) WHERE share_code IS NOT NULL"),
-    db.prepare("CREATE UNIQUE INDEX IF NOT EXISTS entries_image_code ON entries(image_code) WHERE image_code IS NOT NULL")
+    db.prepare("CREATE UNIQUE INDEX IF NOT EXISTS entries_image_code ON entries(image_code) WHERE image_code IS NOT NULL"),
+    db.prepare("CREATE INDEX IF NOT EXISTS entries_sync_seq ON entries(sync_seq, id)")
   ];
 }
 
@@ -583,22 +618,27 @@ async function addFolderEntryCodes(db, entries, folderCode = null) {
 
 async function ensureImageCodes(db, entries, knownInImageHost = null) {
   const candidates = entries.filter((entry) =>
-    entry.kind === "file" && !entry.image_code && (imageTypes.has(entry.mime) || imageTypes.has(previewType(entry)))
+    entry.kind === "file" && !entry.image_code && !isClientOnlyEntry(entry) &&
+    (imageTypes.has(entry.mime) || imageTypes.has(previewType(entry)))
   );
   if (!candidates.length || knownInImageHost === false) return entries;
   let eligible = candidates;
   if (knownInImageHost === null) {
     const ids = JSON.stringify(candidates.map((entry) => entry.id));
     const { results } = await db.prepare(`SELECT item.id FROM entries item JOIN json_each(?1) ids ON item.id = ids.value
-      WHERE item.parent_id IS NOT NULL AND ${hasImageHostAncestor("item.parent_id")}`).bind(ids).all();
+      WHERE item.parent_id IS NOT NULL AND item.storage_mode = 'direct' AND ${hasImageHostAncestor("item.parent_id")}`).bind(ids).all();
     const allowed = new Set(results.map((row) => row.id));
     eligible = candidates.filter((entry) => allowed.has(entry.id));
   }
   if (!eligible.length) return entries;
-  const batchResults = await db.batch(eligible.map((entry) =>
-    db.prepare("UPDATE entries SET image_code = coalesce(image_code, ?1) WHERE id = ?2 RETURNING id, image_code")
-      .bind(newShareCode(), entry.id)
-  ));
+  const [, ...batchResults] = await db.batch([
+    bumpSyncSeqStmt(db),
+    ...eligible.map((entry) =>
+      db.prepare(`UPDATE entries SET image_code = coalesce(image_code, ?1), sync_seq = ${currentSyncSeqExpr}
+        WHERE id = ?2 AND storage_mode = 'direct' RETURNING id, image_code`)
+        .bind(newShareCode(), entry.id)
+    )
+  ]);
   const assigned = new Map();
   for (const { results } of batchResults) {
     if (results?.[0]?.image_code) assigned.set(results[0].id, results[0].image_code);
@@ -692,6 +732,9 @@ async function list(db, url) {
       image_blocked: Boolean(entry.image_blocked),
       image_views: Number(entry.image_views || 0),
       referer_allowlist: parseAllowlistColumn(entry.referer_allowlist),
+      storage_mode: entry.storage_mode || "direct",
+      storage_meta: parseJsonColumn(entry.storage_meta),
+      sync_seq: Number(entry.sync_seq || 1),
       tags: JSON.parse(entry.tags)
     })),
     hasMore: results.length > 50,
@@ -740,13 +783,14 @@ async function resolveUniqueUploadName(db, parent, desiredName) {
   return buildNumberedName(desiredName, crypto.randomUUID().slice(0, 6));
 }
 
-async function createEntry(db, { parent, kind, name, mime = null, size = null, fileId = null, messageId = null, chatId = null, inboxCode = null, imageHost = false, imageCode = null, tags = [], refererAllowlist = null, origin = null }) {
+async function createEntry(db, { parent, kind, name, mime = null, size = null, fileId = null, messageId = null, chatId = null, inboxCode = null, imageHost = false, imageCode = null, tags = [], refererAllowlist = null, storageMode = "direct", storageMeta = null, origin = null }) {
   name = assertAllowedEntryName(name);
   const id = crypto.randomUUID();
   const allowlistJson = refererAllowlist === null ? null : JSON.stringify(refererAllowlist);
+  const metaJson = storageMeta === null || storageMeta === undefined ? null : (typeof storageMeta === "string" ? storageMeta : JSON.stringify(storageMeta));
   const insert = db.prepare(`INSERT INTO entries
-    (id, parent_id, kind, name, mime, size, telegram_file_id, telegram_message_id, telegram_chat_id, tags, image_host, image_code, referer_allowlist)
-    SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?13, ?11, ?12, ?14
+    (id, parent_id, kind, name, mime, size, telegram_file_id, telegram_message_id, telegram_chat_id, tags, image_host, image_code, referer_allowlist, storage_mode, storage_meta, sync_seq)
+    SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?13, ?11, ?12, ?14, ?15, ?16, ${currentSyncSeqExpr}
     WHERE (?2 IS NULL OR EXISTS (
       SELECT 1 FROM entries WHERE id = ?2 AND kind = 'folder' AND deleted_at IS NULL
       AND (?10 IS NULL OR ${hasSharedAncestor("?2", "?10")})
@@ -754,9 +798,10 @@ async function createEntry(db, { parent, kind, name, mime = null, size = null, f
     AND NOT EXISTS (
       SELECT 1 FROM entries WHERE parent_id IS ?2 AND name = ?4 AND deleted_at IS NULL
     )`)
-    .bind(id, parent, kind, name, mime, size, fileId, messageId, chatId, inboxCode, Number(Boolean(imageHost)), imageCode, JSON.stringify(tags), allowlistJson);
+    .bind(id, parent, kind, name, mime, size, fileId, messageId, chatId, inboxCode, Number(Boolean(imageHost)), imageCode, JSON.stringify(tags), allowlistJson, storageMode, metaJson);
   if (inboxCode && kind === "folder") {
-    const [, { results }] = await db.batch([
+    const [, , { results }] = await db.batch([
+      bumpSyncSeqStmt(db),
       insert,
       db.prepare(`INSERT INTO folder_file_links (folder_code, file_id)
         SELECT ?1, id FROM entries WHERE id = ?2 RETURNING code`).bind(inboxCode, id)
@@ -767,7 +812,7 @@ async function createEntry(db, { parent, kind, name, mime = null, size = null, f
     }
     return json({ id, folder_code: results[0].code }, 201);
   }
-  const result = await insert.run();
+  const [, result] = await db.batch([bumpSyncSeqStmt(db), insert]);
   if (!result.meta.changes) {
     if (await hasSiblingWithName(db, parent, name)) throw new HttpError(409, "同目录下已存在同名项目");
     throw new HttpError(404, inboxCode ? "收件链接已失效" : "目录已不存在");
@@ -777,6 +822,7 @@ async function createEntry(db, { parent, kind, name, mime = null, size = null, f
     parent_id: parent ?? null,
     name,
     tags,
+    storage_mode: storageMode,
     ...(imageCode && origin ? imageLinkPayload(origin, imageCode, name, mime) : imageCode ? { image_code: imageCode } : {})
   }, 201);
 }
@@ -853,7 +899,10 @@ async function saveTelegramFile(db, env, { chunks, size, contentType, name, pare
     const recorded = await recordTokenUpload(db, tokenRow, size);
     if (!recorded) {
       const payload = await created.json();
-      await db.prepare("UPDATE entries SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1").bind(payload.id).run().catch(() => {});
+      await db.batch([
+        bumpSyncSeqStmt(db),
+        db.prepare(`UPDATE entries SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), sync_seq = ${currentSyncSeqExpr} WHERE id = ?1`).bind(payload.id)
+      ]).catch(() => {});
       await telegram(env, "deleteMessage", new URLSearchParams({ chat_id: chatId, message_id: messageId })).catch(() => {});
       throw new HttpError(429, "该上传凭证今日上传额度已满或已被作废");
     }
@@ -955,6 +1004,7 @@ async function resolveTelegramFilePath(env, fileId, forceRefresh = false) {
 }
 
 async function streamTelegramItem(request, env, item, { inlineType = null, publicCache = false, ctx = null, cacheOrigin = null } = {}) {
+  if (isClientOnlyEntry(item)) throw new HttpError(422, "该文件由本地客户端上传，请使用本地客户端下载或打开");
   if (!item.telegram_file_id) throw new HttpError(404, "文件不存在或内容暂不可用");
   if (item.size > downloadLimit) throw new HttpError(413, "文件超过下载大小限制");
   const encodedName = encodeURIComponent(item.name.toWellFormed()).replace(/['()*]/g, (character) =>
@@ -1055,7 +1105,7 @@ async function content(request, db, env, column, id, preview, inboxCode = null, 
   const expiry = column === "share_code" ? `AND ${activeShare}` : "";
   const scope = inboxCode ? `AND ${hasSharedAncestor("item.parent_id", "?2")}` : "";
   const item = await db.prepare(
-    `SELECT id, name, mime, size, telegram_file_id FROM entries AS item
+    `SELECT id, name, mime, size, telegram_file_id, storage_mode FROM entries AS item
      WHERE ${column} = ?1 AND kind = 'file' AND deleted_at IS NULL ${expiry} ${scope}`
   ).bind(...(inboxCode ? [id, inboxCode] : [id])).first();
   if (!item) throw new HttpError(404, "文件不存在或链接已失效");
@@ -1066,9 +1116,9 @@ async function content(request, db, env, column, id, preview, inboxCode = null, 
 
 async function directImage(request, db, env, ctx, code, url) {
   const item = await db.prepare(
-    "SELECT id, parent_id, name, mime, size, telegram_file_id, image_blocked FROM entries WHERE image_code = ?1 AND kind = 'file' AND deleted_at IS NULL LIMIT 1"
+    "SELECT id, parent_id, name, mime, size, telegram_file_id, image_blocked, storage_mode FROM entries WHERE image_code = ?1 AND kind = 'file' AND deleted_at IS NULL LIMIT 1"
   ).bind(code).first();
-  if (!item || !item.parent_id) throw new HttpError(404, "图片不存在或外链已失效");
+  if (!item || !item.parent_id || isClientOnlyEntry(item)) throw new HttpError(404, "图片不存在或外链已失效");
   const type = imageTypes.has(item.mime) ? item.mime : previewType(item);
   if (!imageTypes.has(type)) throw new HttpError(404, "图片不存在或外链已失效");
   const chain = await getFolderChain(db, item.parent_id);
@@ -1125,23 +1175,27 @@ async function moveEntry(db, id, parent) {
       }
     }
   }
-  const moved = await db.prepare(`WITH RECURSIVE ancestors(id, parent_id) AS (
-    SELECT id, parent_id FROM entries WHERE id = ?1 AND kind = 'folder' AND deleted_at IS NULL
-    UNION
-    SELECT entries.id, entries.parent_id FROM entries JOIN ancestors ON entries.id = ancestors.parent_id
-    WHERE entries.deleted_at IS NULL
-  )
-  UPDATE entries SET parent_id = ?1
-  WHERE id = ?2 AND deleted_at IS NULL AND (
-    ?1 IS NULL OR (
-      EXISTS (SELECT 1 FROM ancestors WHERE id = ?1)
-      AND NOT EXISTS (SELECT 1 FROM ancestors WHERE id = ?2)
+  const [, { results: movedRows }] = await db.batch([
+    bumpSyncSeqStmt(db),
+    db.prepare(`WITH RECURSIVE ancestors(id, parent_id) AS (
+      SELECT id, parent_id FROM entries WHERE id = ?1 AND kind = 'folder' AND deleted_at IS NULL
+      UNION
+      SELECT entries.id, entries.parent_id FROM entries JOIN ancestors ON entries.id = ancestors.parent_id
+      WHERE entries.deleted_at IS NULL
     )
-  )
-  AND NOT EXISTS (
-    SELECT 1 FROM entries dup WHERE dup.parent_id IS ?1 AND dup.name = entries.name AND dup.deleted_at IS NULL AND dup.id != entries.id
-  )
-  RETURNING id`).bind(parent, id).first();
+    UPDATE entries SET parent_id = ?1, sync_seq = ${currentSyncSeqExpr}
+    WHERE id = ?2 AND deleted_at IS NULL AND (
+      ?1 IS NULL OR (
+        EXISTS (SELECT 1 FROM ancestors WHERE id = ?1)
+        AND NOT EXISTS (SELECT 1 FROM ancestors WHERE id = ?2)
+      )
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM entries dup WHERE dup.parent_id IS ?1 AND dup.name = entries.name AND dup.deleted_at IS NULL AND dup.id != entries.id
+    )
+    RETURNING id`).bind(parent, id)
+  ]);
+  const moved = movedRows?.[0];
   if (!moved) {
     if (await hasSiblingWithName(db, parent, target.name, id)) {
       throw new HttpError(409, "目标目录已存在同名项目");
@@ -1161,28 +1215,36 @@ async function updateEntry(db, id, body, url) {
     const duration = body.duration;
     if (duration != null && !shareDurations.has(duration)) throw new HttpError(400, "无效的链接有效期");
     const expires = duration ? new Date(Date.now() + duration * 1000).toISOString() : null;
-    const item = await db.prepare(`UPDATE entries
-      SET share_code = CASE WHEN ?1 THEN coalesce(share_code, ?2) ELSE NULL END,
-          share_expires_at = CASE WHEN NOT ?1 THEN NULL WHEN ?3 THEN ?4 ELSE share_expires_at END,
-          image_host = CASE WHEN ?6 AND kind = 'folder' THEN ?7 ELSE image_host END
-      WHERE id = ?5 AND deleted_at IS NULL RETURNING share_code, share_expires_at, image_host`)
-      .bind(
-        Number(body.share),
-        newShareCode(),
-        Number(duration !== undefined),
-        expires,
-        id,
-        Number(body.image_host !== undefined),
-        Number(Boolean(body.image_host))
-      ).first();
+    const [, { results: [item] }] = await db.batch([
+      bumpSyncSeqStmt(db),
+      db.prepare(`UPDATE entries
+        SET share_code = CASE WHEN ?1 THEN coalesce(share_code, ?2) ELSE NULL END,
+            share_expires_at = CASE WHEN NOT ?1 THEN NULL WHEN ?3 THEN ?4 ELSE share_expires_at END,
+            image_host = CASE WHEN ?6 AND kind = 'folder' THEN ?7 ELSE image_host END,
+            sync_seq = ${currentSyncSeqExpr}
+        WHERE id = ?5 AND deleted_at IS NULL RETURNING share_code, share_expires_at, image_host`)
+        .bind(
+          Number(body.share),
+          newShareCode(),
+          Number(duration !== undefined),
+          expires,
+          id,
+          Number(body.image_host !== undefined),
+          Number(Boolean(body.image_host))
+        )
+    ]);
     if (!item) throw new HttpError(404, "项目不存在");
     return json({ ...item, image_host: Boolean(item.image_host) });
   }
   if (body?.image_host !== undefined) {
     if (typeof body.image_host !== "boolean") throw new HttpError(400, "无效的图床设置");
-    const folder = await db.prepare(
-      "UPDATE entries SET image_host = ?1 WHERE id = ?2 AND kind = 'folder' AND deleted_at IS NULL RETURNING image_host"
-    ).bind(Number(body.image_host), id).first();
+    const [, { results: [folder] }] = await db.batch([
+      bumpSyncSeqStmt(db),
+      db.prepare(
+        `UPDATE entries SET image_host = ?1, sync_seq = ${currentSyncSeqExpr}
+         WHERE id = ?2 AND kind = 'folder' AND deleted_at IS NULL RETURNING image_host`
+      ).bind(Number(body.image_host), id)
+    ]);
     if (!folder) throw new HttpError(404, "目录不存在");
     return json({ image_host: Boolean(folder.image_host) });
   }
@@ -1198,24 +1260,33 @@ async function updateEntry(db, id, body, url) {
         throw new HttpError(400, "子目录的白名单只能收缩，不能超出上级目录白名单范围");
       }
     }
-    await db.prepare(
-      "UPDATE entries SET referer_allowlist = ?1 WHERE id = ?2 AND kind = 'folder' AND deleted_at IS NULL"
-    ).bind(allowlist === null ? null : JSON.stringify(allowlist), id).run();
+    await db.batch([
+      bumpSyncSeqStmt(db),
+      db.prepare(
+        `UPDATE entries SET referer_allowlist = ?1, sync_seq = ${currentSyncSeqExpr}
+         WHERE id = ?2 AND kind = 'folder' AND deleted_at IS NULL`
+      ).bind(allowlist === null ? null : JSON.stringify(allowlist), id)
+    ]);
     return json({ referer_allowlist: allowlist });
   }
   if (body?.image_blocked !== undefined) {
     if (typeof body.image_blocked !== "boolean") throw new HttpError(400, "无效的阻断状态");
-    const file = await db.prepare(
-      "UPDATE entries SET image_blocked = ?1 WHERE id = ?2 AND kind = 'file' AND deleted_at IS NULL RETURNING image_blocked"
-    ).bind(Number(body.image_blocked), id).first();
+    const [, { results: [file] }] = await db.batch([
+      bumpSyncSeqStmt(db),
+      db.prepare(
+        `UPDATE entries SET image_blocked = ?1, sync_seq = ${currentSyncSeqExpr}
+         WHERE id = ?2 AND kind = 'file' AND deleted_at IS NULL RETURNING image_blocked`
+      ).bind(Number(body.image_blocked), id)
+    ]);
     if (!file) throw new HttpError(404, "文件不存在");
     return json({ image_blocked: Boolean(file.image_blocked) });
   }
   if (body?.reset_image_code === true) {
     const file = await db.prepare(
-      "SELECT id, parent_id, name, mime FROM entries WHERE id = ?1 AND kind = 'file' AND deleted_at IS NULL"
+      "SELECT id, parent_id, name, mime, storage_mode FROM entries WHERE id = ?1 AND kind = 'file' AND deleted_at IS NULL"
     ).bind(id).first();
     if (!file) throw new HttpError(404, "文件不存在");
+    if (isClientOnlyEntry(file)) throw new HttpError(403, "客户端大文件不支持图床直链");
     const type = imageTypes.has(file.mime) ? file.mime : previewType(file);
     if (!imageTypes.has(type)) throw new HttpError(400, "仅支持为图片文件重置图床短码");
     const chain = await getFolderChain(db, file.parent_id);
@@ -1223,9 +1294,13 @@ async function updateEntry(db, id, body, url) {
       throw new HttpError(403, "仅图床目录内的图片支持重置图床短码");
     }
     const nextCode = newShareCode();
-    await db.prepare(
-      "UPDATE entries SET image_code = ?1, image_blocked = 0, image_views = 0, image_last_viewed_at = NULL WHERE id = ?2"
-    ).bind(nextCode, id).run();
+    await db.batch([
+      bumpSyncSeqStmt(db),
+      db.prepare(
+        `UPDATE entries SET image_code = ?1, image_blocked = 0, image_views = 0, image_last_viewed_at = NULL, sync_seq = ${currentSyncSeqExpr}
+         WHERE id = ?2`
+      ).bind(nextCode, id)
+    ]);
     return json({
       ...imageLinkPayload(url.origin, nextCode, file.name, type),
       image_blocked: false,
@@ -1234,13 +1309,17 @@ async function updateEntry(db, id, body, url) {
   }
   if (body?.name !== undefined) {
     const nextName = assertAllowedEntryName(body.name);
-    const { meta } = await db.prepare(
-      `UPDATE entries SET name = ?1 WHERE id = ?2 AND deleted_at IS NULL
-       AND NOT EXISTS (
-         SELECT 1 FROM entries dup WHERE dup.parent_id IS entries.parent_id AND dup.name = ?1
-           AND dup.deleted_at IS NULL AND dup.id != entries.id
-       )`
-    ).bind(nextName, id).run();
+    const [, { meta }] = await db.batch([
+      bumpSyncSeqStmt(db),
+      db.prepare(
+        `UPDATE entries SET name = ?1, sync_seq = ${currentSyncSeqExpr}
+         WHERE id = ?2 AND deleted_at IS NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM entries dup WHERE dup.parent_id IS entries.parent_id AND dup.name = ?1
+             AND dup.deleted_at IS NULL AND dup.id != entries.id
+         )`
+      ).bind(nextName, id)
+    ]);
     if (!meta.changes) {
       const existing = await db.prepare("SELECT id FROM entries WHERE id = ?1 AND deleted_at IS NULL").bind(id).first();
       if (existing) throw new HttpError(409, "同目录下已存在同名项目");
@@ -1250,8 +1329,11 @@ async function updateEntry(db, id, body, url) {
   }
   if (body?.tags !== undefined) {
     const tags = normalizeTags(body.tags);
-    const { meta } = await db.prepare("UPDATE entries SET tags = ? WHERE id = ? AND deleted_at IS NULL")
-      .bind(JSON.stringify(tags), id).run();
+    const [, { meta }] = await db.batch([
+      bumpSyncSeqStmt(db),
+      db.prepare(`UPDATE entries SET tags = ?, sync_seq = ${currentSyncSeqExpr} WHERE id = ? AND deleted_at IS NULL`)
+        .bind(JSON.stringify(tags), id)
+    ]);
     if (!meta.changes) throw new HttpError(404, "项目不存在");
     return json({ ok: true, tags });
   }
@@ -1321,12 +1403,15 @@ async function removeEntry(db, id, env, legacyMode) {
   )`;
   const legacy = `SELECT 1 FROM entries JOIN descendants USING (id)
     WHERE kind = 'file' AND telegram_chat_id IS NULL AND telegram_message_id IS NOT NULL`;
-  const { results } = await db.prepare(`${tree}
-    UPDATE entries SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), share_code = NULL, share_expires_at = NULL
-    WHERE id IN (SELECT id FROM descendants)
-      AND (? OR NOT EXISTS (${legacy}))
-    RETURNING kind, telegram_chat_id, telegram_message_id, created_at`)
-    .bind(id, Number(legacyMode === "current" || legacyMode === "skip")).all();
+  const [, { results }] = await db.batch([
+    bumpSyncSeqStmt(db),
+    db.prepare(`${tree}
+      UPDATE entries SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), share_code = NULL, share_expires_at = NULL, sync_seq = ${currentSyncSeqExpr}
+      WHERE id IN (SELECT id FROM descendants)
+        AND (? OR NOT EXISTS (${legacy}))
+      RETURNING kind, telegram_chat_id, telegram_message_id, created_at`)
+      .bind(id, Number(legacyMode === "current" || legacyMode === "skip"))
+  ]);
   if (!results.length) {
     if (await db.prepare(`${tree} ${legacy} LIMIT 1`).bind(id).first()) {
       return json({ code: "LEGACY_DESTINATION", error: "部分旧文件未记录原始存储位置" }, 409);
@@ -1342,11 +1427,14 @@ async function removeEntry(db, id, env, legacyMode) {
 async function ensureChildFolder(db, parentId, name) {
   name = assertAllowedEntryName(name);
   const newId = crypto.randomUUID();
-  await db.prepare(`INSERT INTO entries (id, parent_id, kind, name, image_host)
-    SELECT ?1, ?2, 'folder', ?3, 0
-    WHERE (?2 IS NULL OR EXISTS (SELECT 1 FROM entries WHERE id = ?2 AND kind = 'folder' AND deleted_at IS NULL))
-      AND NOT EXISTS (SELECT 1 FROM entries WHERE parent_id IS ?2 AND name = ?3 AND deleted_at IS NULL)`)
-    .bind(newId, parentId, name).run();
+  await db.batch([
+    bumpSyncSeqStmt(db),
+    db.prepare(`INSERT INTO entries (id, parent_id, kind, name, image_host, sync_seq)
+      SELECT ?1, ?2, 'folder', ?3, 0, ${currentSyncSeqExpr}
+      WHERE (?2 IS NULL OR EXISTS (SELECT 1 FROM entries WHERE id = ?2 AND kind = 'folder' AND deleted_at IS NULL))
+        AND NOT EXISTS (SELECT 1 FROM entries WHERE parent_id IS ?2 AND name = ?3 AND deleted_at IS NULL)`)
+      .bind(newId, parentId, name)
+  ]);
   const { results } = await db.prepare(
     "SELECT id, kind FROM entries WHERE parent_id IS ?1 AND name = ?2 AND deleted_at IS NULL LIMIT 2"
   ).bind(parentId, name).all();
@@ -1417,12 +1505,12 @@ async function publicFolder(request, db, env, url, code, folder) {
         SELECT e.id FROM entries e JOIN scope_folders s ON e.parent_id = s.id
         WHERE e.kind = 'folder' AND e.deleted_at IS NULL
       )
-      SELECT id, kind, name, mime, size, image_host, created_at FROM entries
+      SELECT id, kind, name, mime, size, image_host, storage_mode, created_at FROM entries
       WHERE parent_id IN (SELECT id FROM scope_folders) AND deleted_at IS NULL
       AND (?4 = '' OR instr(lower(name), lower(?4)) > 0)
       AND ${filter.sql}
       ORDER BY kind DESC, ${order}, id LIMIT 51 OFFSET ?3`
-    : `SELECT id, kind, name, mime, size, image_host, created_at FROM entries
+    : `SELECT id, kind, name, mime, size, image_host, storage_mode, created_at FROM entries
       WHERE parent_id = ?1 AND deleted_at IS NULL AND ${hasSharedAncestor("?1", "?2")}
       AND (?4 = '' OR instr(lower(name), lower(?4)) > 0)
       AND ${filter.sql}
@@ -1473,18 +1561,18 @@ async function publicFolder(request, db, env, url, code, folder) {
 
 async function publicShares(db, url) {
   const offset = Math.max(0, Math.min(1000000, Number.parseInt(url.searchParams.get("offset"), 10) || 0));
-  const { results } = await db.prepare(`SELECT name, kind, mime, size, created_at, share_code, image_host FROM entries AS item
+  const { results } = await db.prepare(`SELECT name, kind, mime, size, created_at, share_code, image_host, storage_mode FROM entries AS item
     WHERE deleted_at IS NULL AND share_code IS NOT NULL AND ${activeShare}
     AND NOT ${hasSharedAncestor("item.parent_id")}
     ORDER BY kind DESC, name COLLATE NOCASE, id LIMIT 51 OFFSET ?`).bind(offset).all();
   return json({
-    entries: results.slice(0, 50).map((entry) => ({ ...entry, image_host: Boolean(entry.image_host) })),
+    entries: results.slice(0, 50).map((entry) => ({ ...entry, image_host: Boolean(entry.image_host), storage_mode: entry.storage_mode || "direct" })),
     hasMore: results.length > 50
   });
 }
 
 async function activeShortShare(db, code) {
-  const item = await db.prepare(`SELECT item.id, item.kind, item.name, item.mime, item.image_host,
+  const item = await db.prepare(`SELECT item.id, item.kind, item.name, item.mime, item.image_host, item.storage_mode,
       CASE WHEN item.kind = 'folder' THEN ${hasImageHostAncestor("item.id")} ELSE 0 END AS in_image_host
     FROM entries AS item
     WHERE item.share_code = ? AND item.deleted_at IS NULL AND ${activeShare}`).bind(code).first();
@@ -1494,7 +1582,7 @@ async function activeShortShare(db, code) {
 
 async function activeFolderEntry(db, code) {
   const item = await db.prepare(`SELECT link.folder_code, root.id AS root_id,
-      item.id, item.parent_id, item.kind, item.name, item.mime, item.image_host,
+      item.id, item.parent_id, item.kind, item.name, item.mime, item.image_host, item.storage_mode,
       CASE WHEN item.kind = 'folder' THEN ${hasImageHostAncestor("item.id")} ELSE 0 END AS in_image_host
     FROM folder_file_links link JOIN entries item ON item.id = link.file_id
     JOIN entries root ON root.share_code = link.folder_code
@@ -1502,6 +1590,225 @@ async function activeFolderEntry(db, code) {
     AND ${hasSharedAncestor("CASE WHEN item.kind = 'folder' THEN item.id ELSE item.parent_id END", "link.folder_code")}`).bind(code).first();
   if (!item) throw new HttpError(404, "分享链接已失效");
   return item;
+}
+
+async function syncEntries(db, url) {
+  const rawSinceSeq = url.searchParams.get("since_seq");
+  const sinceSeq = rawSinceSeq === null || rawSinceSeq === "" ? 0 : Number.parseInt(rawSinceSeq, 10);
+  if (!Number.isSafeInteger(sinceSeq) || sinceSeq < 0) {
+    throw new HttpError(400, "since_seq 必须为非负整数");
+  }
+  const sinceId = (url.searchParams.get("since_id") ?? "").trim();
+  if (sinceId.length > 64) throw new HttpError(400, "since_id 参数无效");
+  const rawLimit = url.searchParams.get("limit");
+  const limit = rawLimit === null || rawLimit === ""
+    ? 500
+    : Math.max(1, Math.min(1000, Number.parseInt(rawLimit, 10) || 500));
+
+  const headRow = await db.prepare("SELECT value FROM sync_meta WHERE key = 'entries_seq'").first();
+  const headSeq = Number(headRow?.value ?? 1);
+  const serverTime = new Date().toISOString();
+  if (sinceSeq >= headSeq && !sinceId) {
+    return json({
+      entries: [],
+      head_seq: headSeq,
+      next_seq: sinceSeq,
+      next_id: "",
+      has_more: false,
+      server_time: serverTime
+    });
+  }
+
+  const querySql = sinceId
+    ? `SELECT id, parent_id, kind, name, mime, size,
+            telegram_file_id, telegram_message_id, telegram_chat_id,
+            tags, share_code, share_expires_at,
+            image_host, image_code, referer_allowlist, image_blocked,
+            storage_mode, storage_meta, sync_seq, created_at, deleted_at
+     FROM entries
+     WHERE (sync_seq > ?1) OR (sync_seq = ?1 AND id > ?2)
+     ORDER BY sync_seq ASC, id ASC
+     LIMIT ?3`
+    : `SELECT id, parent_id, kind, name, mime, size,
+            telegram_file_id, telegram_message_id, telegram_chat_id,
+            tags, share_code, share_expires_at,
+            image_host, image_code, referer_allowlist, image_blocked,
+            storage_mode, storage_meta, sync_seq, created_at, deleted_at
+     FROM entries
+     WHERE sync_seq > ?1
+     ORDER BY sync_seq ASC, id ASC
+     LIMIT ?2`;
+  const { results } = sinceId
+    ? await db.prepare(querySql).bind(sinceSeq, sinceId, limit + 1).all()
+    : await db.prepare(querySql).bind(sinceSeq, limit + 1).all();
+
+  const hasMore = results.length > limit;
+  const page = results.slice(0, limit).map((row) => ({
+    id: row.id,
+    parent_id: row.parent_id ?? null,
+    kind: row.kind,
+    name: row.name,
+    mime: row.mime ?? null,
+    size: row.size !== null && row.size !== undefined ? Number(row.size) : null,
+    telegram_file_id: row.telegram_file_id ?? null,
+    telegram_message_id: row.telegram_message_id ?? null,
+    telegram_chat_id: row.telegram_chat_id ?? null,
+    tags: parseJsonColumn(row.tags) ?? [],
+    share_code: row.share_code ?? null,
+    share_expires_at: row.share_expires_at ?? null,
+    image_host: Boolean(row.image_host),
+    image_code: row.image_code ?? null,
+    referer_allowlist: parseAllowlistColumn(row.referer_allowlist),
+    image_blocked: Boolean(row.image_blocked),
+    storage_mode: row.storage_mode || "direct",
+    storage_meta: parseJsonColumn(row.storage_meta),
+    sync_seq: Number(row.sync_seq || 1),
+    created_at: row.created_at,
+    deleted_at: row.deleted_at ?? null
+  }));
+  const last = page[page.length - 1];
+  const nextSeq = hasMore ? last.sync_seq : Math.max(headSeq, last ? last.sync_seq : sinceSeq);
+  const nextId = hasMore ? last.id : "";
+  return json({
+    entries: page,
+    head_seq: headSeq,
+    next_seq: nextSeq,
+    next_id: nextId,
+    has_more: hasMore,
+    server_time: serverTime
+  });
+}
+
+async function registerEntry(db, body, url) {
+  const parent = body?.parent === undefined || body?.parent === "" ? null : body.parent;
+  if (parent !== null && (typeof parent !== "string" || !uuidPattern.test(parent))) {
+    throw new HttpError(400, "目标目录标识无效");
+  }
+  const baseName = assertAllowedEntryName(body?.name);
+  const storageMode = body?.storage_mode === undefined ? "mtproto" : body.storage_mode;
+  if (typeof storageMode !== "string" || !validStorageModes.has(storageMode)) {
+    throw new HttpError(400, "storage_mode 必须为 direct 或 mtproto");
+  }
+  const size = body?.size;
+  if (!Number.isSafeInteger(size) || size < 0) {
+    throw new HttpError(400, "size 必须为非负整数");
+  }
+  if (storageMode === "direct" && size > downloadLimit) {
+    throw new HttpError(413, "direct 模式单文件不能超过 20 MiB");
+  }
+  const rawMime = typeof body?.mime === "string" ? body.mime.trim() : "";
+  const mime = rawMime ? rawMime.slice(0, 180) : "application/octet-stream";
+  const chatId = body?.telegram_chat_id !== undefined && body?.telegram_chat_id !== null && String(body.telegram_chat_id).trim()
+    ? String(body.telegram_chat_id).trim()
+    : null;
+  const messageId = body?.telegram_message_id !== undefined && body?.telegram_message_id !== null && String(body.telegram_message_id).trim()
+    ? String(body.telegram_message_id).trim()
+    : null;
+  const fileId = body?.telegram_file_id !== undefined && body?.telegram_file_id !== null && String(body.telegram_file_id).trim()
+    ? String(body.telegram_file_id).trim()
+    : null;
+  if (size > 0) {
+    if (!/^-?\d+$/.test(chatId ?? "") || !/^\d+$/.test(messageId ?? "")) {
+      throw new HttpError(400, "非空文件必须提供有效的 telegram_chat_id 和 telegram_message_id");
+    }
+    if (storageMode === "direct" && !fileId) {
+      throw new HttpError(400, "direct 模式非空文件必须提供 telegram_file_id");
+    }
+  }
+  const tags = normalizeTags(body?.tags);
+  const overwrite = Boolean(body?.overwrite);
+  const autoRename = Boolean(body?.auto_rename);
+  let metaJson = null;
+  if (body?.storage_meta !== undefined && body?.storage_meta !== null) {
+    if (typeof body.storage_meta !== "object") throw new HttpError(400, "storage_meta 必须为 JSON 对象或数组");
+    metaJson = JSON.stringify(body.storage_meta);
+    if (metaJson.length > 32768) throw new HttpError(400, "storage_meta 体积不能超过 32 KiB");
+  }
+
+  const target = await inspectTargetFolder(db, parent);
+  if (!target.exists) throw new HttpError(404, "目录已不存在");
+  const imageCode = storageMode === "direct" && size > 0 && target.inImageHost && imageTypes.has(mime)
+    ? newShareCode()
+    : null;
+
+  let savedName = baseName;
+  let replaced = [];
+  let inserted = null;
+
+  if (overwrite) {
+    const { results: existingRows } = await db.prepare(
+      "SELECT id, kind, telegram_chat_id, telegram_message_id FROM entries WHERE parent_id IS ?1 AND name = ?2 AND deleted_at IS NULL"
+    ).bind(parent, savedName).all();
+    if (existingRows.some((row) => row.kind === "folder")) {
+      throw new HttpError(409, "目标路径是目录，无法覆盖写入");
+    }
+    const newId = crypto.randomUUID();
+    const [, , insertResult] = await db.batch([
+      bumpSyncSeqStmt(db),
+      db.prepare(
+        `UPDATE entries SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), share_code = NULL, share_expires_at = NULL, sync_seq = ${currentSyncSeqExpr}
+         WHERE parent_id IS ?1 AND name = ?2 AND kind = 'file' AND deleted_at IS NULL`
+      ).bind(parent, savedName),
+      db.prepare(
+        `INSERT INTO entries (id, parent_id, kind, name, mime, size, telegram_file_id, telegram_message_id, telegram_chat_id, tags, image_host, image_code, storage_mode, storage_meta, sync_seq)
+         SELECT ?1, ?2, 'file', ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, ?12, ${currentSyncSeqExpr}
+         WHERE (?2 IS NULL OR EXISTS (SELECT 1 FROM entries WHERE id = ?2 AND kind = 'folder' AND deleted_at IS NULL))
+           AND NOT EXISTS (SELECT 1 FROM entries WHERE parent_id IS ?2 AND name = ?3 AND deleted_at IS NULL)
+         RETURNING ${columns}, telegram_file_id, telegram_message_id, telegram_chat_id`
+      ).bind(newId, parent, savedName, mime, size, fileId, messageId, chatId, JSON.stringify(tags), imageCode, storageMode, metaJson)
+    ]);
+    inserted = insertResult.results?.[0] ?? null;
+    if (!inserted) throw new HttpError(409, "写入冲突，请重试");
+    replaced = existingRows
+      .filter((row) => row.kind === "file")
+      .map((row) => ({
+        id: row.id,
+        telegram_chat_id: row.telegram_chat_id ?? null,
+        telegram_message_id: row.telegram_message_id ?? null
+      }));
+  } else {
+    if (autoRename) savedName = await resolveUniqueUploadName(db, parent, baseName);
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const newId = crypto.randomUUID();
+      const [, insertResult] = await db.batch([
+        bumpSyncSeqStmt(db),
+        db.prepare(
+          `INSERT INTO entries (id, parent_id, kind, name, mime, size, telegram_file_id, telegram_message_id, telegram_chat_id, tags, image_host, image_code, storage_mode, storage_meta, sync_seq)
+           SELECT ?1, ?2, 'file', ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, ?12, ${currentSyncSeqExpr}
+           WHERE (?2 IS NULL OR EXISTS (SELECT 1 FROM entries WHERE id = ?2 AND kind = 'folder' AND deleted_at IS NULL))
+             AND NOT EXISTS (SELECT 1 FROM entries WHERE parent_id IS ?2 AND name = ?3 AND deleted_at IS NULL)
+           RETURNING ${columns}, telegram_file_id, telegram_message_id, telegram_chat_id`
+        ).bind(newId, parent, savedName, mime, size, fileId, messageId, chatId, JSON.stringify(tags), imageCode, storageMode, metaJson)
+      ]);
+      inserted = insertResult.results?.[0] ?? null;
+      if (inserted) break;
+      if (autoRename && attempt < 3 && await hasSiblingWithName(db, parent, savedName)) {
+        savedName = await resolveUniqueUploadName(db, parent, baseName);
+        continue;
+      }
+      if (await hasSiblingWithName(db, parent, savedName)) throw new HttpError(409, "同目录下已存在同名项目");
+      throw new HttpError(404, "目录已不存在");
+    }
+  }
+
+  return json({
+    id: inserted.id,
+    parent_id: inserted.parent_id ?? null,
+    kind: inserted.kind,
+    name: inserted.name,
+    mime: inserted.mime,
+    size: Number(inserted.size || 0),
+    telegram_file_id: inserted.telegram_file_id ?? null,
+    telegram_message_id: inserted.telegram_message_id ?? null,
+    telegram_chat_id: inserted.telegram_chat_id ?? null,
+    tags,
+    storage_mode: inserted.storage_mode || storageMode,
+    storage_meta: parseJsonColumn(inserted.storage_meta),
+    sync_seq: Number(inserted.sync_seq || 1),
+    created_at: inserted.created_at,
+    replaced,
+    ...(imageCode ? imageLinkPayload(url.origin, imageCode, inserted.name, mime) : {})
+  }, 201);
 }
 
 function formatTokenRecord(row, today = utcDateString()) {
@@ -1960,7 +2267,9 @@ async function handle(request, env, ctx) {
       cleanupTelegramMessages,
       streamTelegramItem,
       precheckTokenDailyQuota,
-      recordTokenUpload
+      recordTokenUpload,
+      bumpSyncSeqStmt,
+      currentSyncSeqExpr
     });
   }
   if (pathname === "/api/external/upload" && method === "POST") return externalUpload(request, env, url);
@@ -1984,13 +2293,13 @@ async function handle(request, env, ctx) {
     if (code.length === 18) {
       const item = await activeFolderEntry(db, code);
       if (item.kind === "folder") return sharePage(env, url, "/inbox");
-      if (previewType(item)) return sharePage(env, url, "/html-preview");
+      if (isClientOnlyEntry(item) || previewType(item)) return sharePage(env, url, "/html-preview");
       assertEmbedProtected(request, url);
       return content(request, db, env, "id", item.id, false, item.folder_code);
     }
     const item = await activeShortShare(db, code);
     if (item.kind === "folder") return sharePage(env, url, "/inbox");
-    if (previewType(item)) return sharePage(env, url, "/html-preview");
+    if (isClientOnlyEntry(item) || previewType(item)) return sharePage(env, url, "/html-preview");
     assertEmbedProtected(request, url);
     return content(request, db, env, "share_code", code, false);
   }
@@ -2046,6 +2355,10 @@ async function handle(request, env, ctx) {
       links: results.slice(0, 50).map((item) => ({ ...item, image_host: Boolean(item.image_host) })),
       hasMore: results.length > 50
     });
+  }
+  if (pathname === "/api/sync" && method === "GET") return syncEntries(db, url);
+  if (pathname === "/api/entries/register" && method === "POST") {
+    return registerEntry(db, await bodyJson(request, 65536), url);
   }
   if (pathname === "/api/entries" && method === "GET") return list(db, url);
   if (pathname === "/api/folders" && method === "GET") {
