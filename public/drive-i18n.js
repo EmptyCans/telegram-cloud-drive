@@ -527,6 +527,8 @@ const messages = new Map([
   ["每日流量上限",["Daily traffic limit","일일 용량 한도","1日の容量上限"]],
   ["次",["req","회","回"]],
   ["留空不限",["Leave blank for unlimited","비워 두면 제한 없음","空欄で無制限"]],
+  ["打开",["Open","열기","開く"]],
+  ["在新标签页打开",["Open in new tab","새 탭에서 열기","新しいタブで開く"]],
 ]);
 
 function preferredLanguage() {

@@ -7,20 +7,20 @@
   <meta name="referrer" content="same-origin">
   <title>公开文件夹</title>
   <link rel="icon" type="image/svg+xml" href="/logo.svg">
-  <link rel="stylesheet" href="/style.css?v=20261226-11">
-  <script type="importmap">{"imports":{"/drive-i18n.js":"/drive-i18n.js?v=20261226-8","/ui-feedback.js":"/ui-feedback.js?v=20261226-7","/entry-format.js":"/entry-format.js?v=20261225-5","/media-preview.js":"/media-preview.js?v=20261225-5"}}</script>
-  <link rel="modulepreload" href="/drive-i18n.js?v=20261226-8">
-  <link rel="modulepreload" href="/share-menu.js">
+  <link rel="stylesheet" href="/style.css?v=20261226-15">
+  <script type="importmap">{"imports":{"/drive-i18n.js":"/drive-i18n.js?v=20261226-12","/ui-feedback.js":"/ui-feedback.js?v=20261226-12","/entry-format.js":"/entry-format.js?v=20261226-12","/media-preview.js":"/media-preview.js?v=20261225-5","/share-menu.js":"/share-menu.js?v=20261226-13"}}</script>
+  <link rel="modulepreload" href="/drive-i18n.js?v=20261226-12">
+  <link rel="modulepreload" href="/share-menu.js?v=20261226-13">
   <link rel="modulepreload" href="/media-preview.js?v=20261225-5">
   <link rel="modulepreload" href="/media-types.js">
   <link rel="modulepreload" href="/media-covers.js">
   <link rel="modulepreload" href="/file-icons.js">
-  <link rel="modulepreload" href="/entry-format.js?v=20261225-5">
+  <link rel="modulepreload" href="/entry-format.js?v=20261226-12">
   <link rel="modulepreload" href="/view-switch.js">
   <link rel="modulepreload" href="/uploads.js">
   <link rel="modulepreload" href="/image-bed.js?v=20261226-6">
-  <link rel="modulepreload" href="/ui-feedback.js?v=20261226-7">
-  <script type="module" src="/inbox.js?v=20261226-9"></script>
+  <link rel="modulepreload" href="/ui-feedback.js?v=20261226-12">
+  <script type="module" src="/inbox.js?v=20261226-15"></script>
 </head>
 <body class="inbox-page">
   <header class="site-header">
@@ -144,7 +144,6 @@
             </div>
           </div>
         </form>
-        <p id="inbox-image-host-notice" class="inbox-readonly-note" hidden>此图床目录对访客仅开放浏览与下载，禁止上传或提取外链。</p>
         <div id="inbox-status-banner" class="inbox-inline-status" hidden>
           <p id="inbox-status" role="status"></p>
           <div id="inbox-status-actions" class="row"></div>
@@ -152,11 +151,15 @@
         <input id="inbox-files" type="file" multiple hidden>
         <input id="inbox-directory" type="file" webkitdirectory multiple hidden>
         <div class="inbox-file-list">
-          <div class="inbox-list-heading list-heading" aria-hidden="true">
-            <span>名称</span><span>创建时间</span><span>类型</span><span>大小</span><span>操作</span>
+          <div id="inbox-entries-heading" class="inbox-list-heading list-heading" aria-hidden="true" hidden>
+            <span>名称</span>
+            <span class="list-column">创建时间</span>
+            <span class="list-column">类型</span>
+            <span class="list-column">大小</span>
+            <span>操作</span>
           </div>
           <div class="file-scroll" tabindex="0" aria-label="文件列表">
-            <ul id="inbox-entries" class="inbox-grid" aria-label="文件"></ul>
+            <ul id="inbox-entries" class="entries-grid" aria-label="文件"></ul>
             <div id="inbox-empty-wrap" hidden>
               <p id="inbox-empty">这个文件夹还没有文件。</p>
               <div id="inbox-empty-actions" class="row empty-actions"></div>

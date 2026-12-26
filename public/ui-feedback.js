@@ -1528,3 +1528,97 @@ export function syncHeaderHeight() {
     new ResizeObserver(apply).observe(header);
   }
 }
+
+/**
+ * Coordinates viewport-clamped floating row/card action menus with Escape, arrow, and outside-click close.
+ */
+export function createFloatingActionMenuController() {
+  let active = null;
+
+  function restore(entry) {
+    if (!entry) return;
+    entry.menu.classList.remove("action-panel-floating");
+    entry.menu.style.left = "";
+    entry.menu.style.top = "";
+    if (active === entry) active = null;
+  }
+
+  function close(restoreFocus = false) {
+    if (!active) return;
+    const current = active;
+    restore(current);
+    current.details.open = false;
+    if (restoreFocus && current.summary.isConnected) current.summary.focus();
+  }
+
+  function position(entry) {
+    const { details, summary, menu } = entry;
+    if (!details.open || !details.isConnected) {
+      restore(entry);
+      return;
+    }
+    menu.classList.add("action-panel-floating");
+    const summaryRect = summary.getBoundingClientRect();
+    const menuRect = menu.getBoundingClientRect();
+    const left = Math.max(8, Math.min(summaryRect.right - menuRect.width, window.innerWidth - menuRect.width - 8));
+    const spaceBelow = window.innerHeight - summaryRect.bottom - 12;
+    const spaceAbove = summaryRect.top - 12;
+    const top = menuRect.height <= spaceBelow || spaceBelow >= spaceAbove
+      ? Math.min(summaryRect.bottom + 6, Math.max(8, window.innerHeight - menuRect.height - 8))
+      : Math.max(8, summaryRect.top - menuRect.height - 6);
+    menu.style.left = `${Math.round(left)}px`;
+    menu.style.top = `${Math.round(top)}px`;
+  }
+
+  document.addEventListener("pointerdown", (event) => {
+    if (active && !active.details.contains(event.target)) close(false);
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && active) {
+      event.preventDefault();
+      close(true);
+    }
+  });
+  window.addEventListener("resize", () => { if (active) position(active); });
+  window.addEventListener("scroll", () => { if (active) position(active); }, { capture: true, passive: true });
+
+  function attach(details, summary, menu) {
+    const entry = { details, summary, menu };
+    details.addEventListener("toggle", () => {
+      if (details.open) {
+        if (active && active !== entry) close(false);
+        active = entry;
+        position(entry);
+        queueMicrotask(() => {
+          if (details.open) menu.querySelector(":is(button, a):not(:disabled)")?.focus({ preventScroll: true });
+        });
+      } else {
+        restore(entry);
+      }
+    });
+    menu.addEventListener("keydown", (event) => {
+      const items = [...menu.querySelectorAll(":is(button, a):not(:disabled)")];
+      if (!items.length) return;
+      const idx = items.indexOf(document.activeElement);
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        items[(idx + 1) % items.length].focus();
+      } else if (event.key === "ArrowUp") {
+        event.preventDefault();
+        items[(idx - 1 + items.length) % items.length].focus();
+      } else if (event.key === "Home") {
+        event.preventDefault();
+        items[0].focus();
+      } else if (event.key === "End") {
+        event.preventDefault();
+        items.at(-1).focus();
+      }
+    });
+    menu.addEventListener("click", () => {
+      const stillInMenu = menu.contains(document.activeElement);
+      close(stillInMenu);
+    });
+  }
+
+  return { attach, close };
+}

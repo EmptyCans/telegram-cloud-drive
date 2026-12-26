@@ -3,17 +3,18 @@ import { createMediaPreview } from "./media-preview.js";
 import { previewType } from "./media-types.js";
 import { observeCovers } from "./media-covers.js";
 import { fileIcon } from "./file-icons.js";
-import { formatEntryDate, formatEntryKind, formatEntrySize, populateDisplayName, bindListActionsSync } from "./entry-format.js";
+import { bindListActionsSync, createScrollLineBox, entryExtension, formatEntryDate, formatEntryKind, formatEntrySize, populateDisplayName } from "./entry-format.js";
 import { clearLocalizedValue, localizeDrive, localizeValue, translate } from "./drive-i18n.js";
 import { bindViewSwitch } from "./view-switch.js";
 import { createUploadFeedback, droppedItems, pastedFiles, selectedDirectoryItems, uploadDirectories, uploadFile } from "./uploads.js";
-import { bindAddDock, bindFilterDrawer, bindSidebarTreeToggle, createToastManager, enhanceSelects, promptInput, setAlertBox, syncHeaderHeight } from "./ui-feedback.js";
+import { bindAddDock, bindFilterDrawer, bindSidebarTreeToggle, copyTextSafely, createFloatingActionMenuController, createMoreIcon, createToastManager, enhanceSelects, promptInput, setAlertBox, syncHeaderHeight } from "./ui-feedback.js";
 
 const $ = (id) => document.getElementById(id);
 localizeDrive();
 enhanceSelects();
 syncHeaderHeight();
 const toasts = createToastManager(translate);
+const actionMenus = createFloatingActionMenuController();
 let folderCode = folderCodeFromPath(location.pathname);
 const dropZone = document.querySelector(".inbox-file-list");
 const sortSelect = $("inbox-search").elements.sort;
@@ -35,7 +36,6 @@ const status = $("inbox-status");
 const statusBanner = $("inbox-status-banner");
 const statusActions = $("inbox-status-actions");
 const modeBadge = $("inbox-mode-badge");
-const imageHostNotice = $("inbox-image-host-notice");
 const uploadLimit = $("inbox-upload-limit");
 const sidebar = $("inbox-sidebar");
 const treeToggle = $("inbox-tree-toggle");
@@ -110,16 +110,19 @@ function showMore(available) {
 }
 
 const viewSwitch = $("inbox-view-switch");
+const inboxHeading = $("inbox-entries-heading");
 const syncInboxListColumns = bindListActionsSync(
   document.querySelector(".inbox-file-list"),
-  document.querySelector(".inbox-list-heading"),
+  inboxHeading,
   $("inbox-entries"),
-  () => $("inbox-entries").classList.contains("inbox-list"),
-  ":scope > li > .inbox-entry-actions, :scope > li .inbox-info > .sharing-badge"
+  () => !$("inbox-entries").classList.contains("entries-grid"),
+  ":scope > li > .actions"
 );
 bindViewSwitch(viewSwitch, "cloud-drive-inbox-view", "grid", (view) => {
-  const isList = view === "list";
-  $("inbox-entries").classList.toggle("inbox-list", isList);
+  const grid = view === "grid";
+  actionMenus.close();
+  $("inbox-entries").classList.toggle("entries-grid", grid);
+  if (inboxHeading) inboxHeading.hidden = grid || visibleEntries.length === 0;
   syncInboxListColumns();
 });
 
@@ -187,108 +190,165 @@ const preview = createMediaPreview($("inbox-preview"), {
   translate
 });
 
+function localizedButton(key, onClick) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  localizeValue(btn, () => translate(key));
+  btn.addEventListener("click", onClick);
+  return btn;
+}
+
 function renderEntry(item) {
   const row = document.createElement("li");
+  row.className = "entry-openable";
   const isFolder = item.kind === "folder";
   const type = previewType(item);
+  const href = isFolder ? folderAddress(item.folder_code) : previewAddress(item);
+
+  const tile = document.createElement("span");
+  tile.className = "file-tile" + (isFolder ? " folder-tile" : "");
+  tile.setAttribute("aria-hidden", "true");
+  if (isFolder) {
+    const icon = document.createElement("span");
+    icon.className = "icon icon-folder";
+    tile.append(icon);
+  } else {
+    tile.append(fileIcon(item.name, type));
+    if (type?.startsWith("image/") || type?.startsWith("video/")) {
+      tile.dataset.coverType = type;
+      tile.dataset.coverSource = fileAddress(item);
+    }
+  }
+
+  const name = document.createElement("div");
+  name.className = "entry-name";
+  const titleWrap = document.createElement("div");
+  titleWrap.className = "entry-title-wrap";
   const open = document.createElement("a");
-  open.className = "inbox-tile";
+  open.className = "entry-title";
   open.setAttribute("aria-label", item.name);
-  open.href = isFolder ? folderAddress(item.folder_code) : previewAddress(item);
+  open.title = item.name;
+  open.href = href;
+  if (isFolder) open.dataset.folderLink = "";
   if (isImageHost) open.dataset.noShareMenu = "1";
-  const icon = document.createElement("span");
-  icon.className = "inbox-icon " + (isFolder ? "icon-folder" : "inbox-file-art");
-  if (!isFolder) icon.append(fileIcon(item.name, type));
-  if (!isFolder && (type?.startsWith("image/") || type?.startsWith("video/"))) {
-    icon.dataset.coverType = type;
-    icon.dataset.coverSource = fileAddress(item);
+  populateDisplayName(open, item.name, isFolder);
+  if (!isFolder) {
+    open.addEventListener("click", (event) => {
+      if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      preview(item, visibleEntries);
+    });
   }
-  const art = document.createElement("span");
-  art.className = "inbox-art";
-  art.setAttribute("aria-hidden", "true");
-  art.append(icon);
-  const name = document.createElement("span");
-  name.className = "inbox-name";
-  name.title = item.name;
-  populateDisplayName(name, item.name, isFolder);
-  const info = document.createElement("span");
-  info.className = "inbox-info";
-  info.append(name);
-  if (isFolder && item.image_host) {
-    const badge = document.createElement("small");
-    badge.className = "sharing-badge is-image-host";
-    localizeValue(badge, () => translate("图床"));
-    info.append(badge);
-  }
-  const meta = document.createElement("span");
-  meta.className = "inbox-meta";
+  titleWrap.append(open);
+  name.append(titleWrap);
+
+  const meta = document.createElement("div");
+  meta.className = "entry-meta";
   const kind = document.createElement("span");
-  kind.className = "inbox-kind";
+  kind.className = "entry-kind";
   localizeValue(kind, () => translate(formatEntryKind(item)));
-  meta.append(kind);
+  const statsRow = document.createElement("div");
+  statsRow.className = "entry-info-line entry-stats-row scroll-fade-line";
+  statsRow.append(kind);
   if (!isFolder && Number.isFinite(item.size)) {
-    const size = document.createElement("span");
-    size.className = "inbox-size";
+    const size = document.createElement("small");
+    size.className = "entry-size";
     size.textContent = formatEntrySize(item.size);
-    meta.append(size);
+    statsRow.append(size);
   }
   if (item.created_at) {
     const time = document.createElement("time");
     time.dateTime = item.created_at;
     localizeValue(time, () => formatEntryDate(item.created_at));
-    meta.append(time);
+    statsRow.append(time);
   }
-  info.append(meta);
-  const feedback = document.createElement("span");
-  feedback.className = "inbox-file-feedback";
-  feedback.setAttribute("role", "status");
-  function bindDownload(link) {
-    link.addEventListener("click", async event => {
-      if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-      event.preventDefault();
-      if (row.getAttribute("aria-busy") === "true") return;
-      row.setAttribute("aria-busy", "true");
-      localizeValue(feedback, () => translate("正在准备下载…"));
-      try {
-        await downloadFile(item);
-        localizeValue(feedback, () => translate("已交给浏览器下载"));
-      } catch (error) {
-        clearLocalizedValue(feedback);
-        feedback.textContent = error.message;
-      } finally {
-        row.removeAttribute("aria-busy");
-      }
-    });
-  }
-  const nameZone = document.createElement("span");
-  nameZone.className = "inbox-name-zone";
-  nameZone.setAttribute("aria-hidden", "true");
-  open.append(nameZone, art, info);
-  row.append(open);
+  meta.append(createScrollLineBox(statsRow, "entry-stats-box"));
+  name.append(meta);
+
+  const triggerDownload = async () => {
+    if (row.getAttribute("aria-busy") === "true") return;
+    row.setAttribute("aria-busy", "true");
+    toasts.show(translate("正在准备下载…"), { level: "info", duration: 2200 });
+    try {
+      await downloadFile(item);
+      toasts.show(translate("已交给浏览器下载"), { level: "success" });
+    } catch (error) {
+      toasts.show(error.message || translate("请求失败，请稍后重试。"), { level: "error" });
+    } finally {
+      row.removeAttribute("aria-busy");
+    }
+  };
+
+  const fullUrl = new URL(href, location.origin).href;
+  const copyShareUrl = () => copyTextSafely(fullUrl, (msg) => toasts.show(msg), "已复制公开链接", translate);
+
+  const actions = document.createElement("div");
+  actions.className = "row actions";
+  const badge = document.createElement("span");
+  badge.className = "entry-extension" + (isFolder ? " is-folder" : "");
   if (isFolder) {
-    open.dataset.folderLink = "";
+    badge.textContent = "DIR";
+    localizeValue(badge, () => translate("文件夹"), "@title");
   } else {
-    open.addEventListener("click", event => {
-      if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-      if ($("inbox-entries").classList.contains("inbox-list") && event.detail !== 0 && !event.target.closest(".inbox-name-zone, .inbox-art, .inbox-name")) {
-        event.preventDefault();
-        return;
-      }
-      event.preventDefault();
-      preview(item, visibleEntries);
-    });
-    const entryActions = document.createElement("div");
-    entryActions.className = "row inbox-entry-actions";
-    const download = document.createElement("a");
-    download.className = "inbox-download";
-    download.href = fileAddress(item);
-    download.download = item.name;
-    localizeValue(download, () => translate("下载"));
-    bindDownload(download);
-    entryActions.append(download);
-    row.append(entryActions);
-    row.append(feedback);
+    const ext = entryExtension(item.name);
+    badge.textContent = badge.title = (ext || "FILE").toUpperCase();
   }
+  actions.append(badge);
+
+  if (!isFolder) {
+    const dlBtn = localizedButton("下载", () => void triggerDownload());
+    dlBtn.className = "grid-primary-action";
+    actions.append(dlBtn);
+  } else if (!isImageHost) {
+    const copyBtn = localizedButton("复制链接", () => void copyShareUrl());
+    copyBtn.className = "grid-primary-action";
+    actions.append(copyBtn);
+  } else {
+    const openBtn = localizedButton("打开", () => { if (!addTrigger.disabled) void navigateFolder(item.folder_code, "push"); });
+    openBtn.className = "grid-primary-action";
+    actions.append(openBtn);
+  }
+
+  const details = document.createElement("details");
+  const summary = document.createElement("summary");
+  summary.append(createMoreIcon(16));
+  localizeValue(summary, () => translate("更多操作"), "@aria-label");
+  const menu = document.createElement("div");
+  menu.className = "action-panel";
+  details.append(summary, menu);
+
+  if (!isFolder) {
+    menu.append(
+      localizedButton("预览", () => preview(item, visibleEntries)),
+      localizedButton("在新标签页打开", () => window.open(fullUrl, "_blank", "noopener,noreferrer"))
+    );
+    if (!isImageHost) {
+      menu.append(localizedButton("复制链接", () => void copyShareUrl()));
+    }
+  } else {
+    menu.append(
+      localizedButton("打开", () => { if (!addTrigger.disabled) void navigateFolder(item.folder_code, "push"); }),
+      localizedButton("在新标签页打开", () => window.open(fullUrl, "_blank", "noopener,noreferrer"))
+    );
+    if (!isImageHost) {
+      menu.append(localizedButton("复制链接", () => void copyShareUrl()));
+    }
+  }
+  actionMenus.attach(details, summary, menu);
+  actions.append(details);
+
+  const nameZone = document.createElement("span");
+  nameZone.className = "entry-name-zone";
+  nameZone.setAttribute("aria-hidden", "true");
+
+  row.append(nameZone, tile, name, actions);
+  row.addEventListener("click", (event) => {
+    if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    if (open.contains(event.target) || actions.contains(event.target) || event.target.closest(".scroll-line-arrow")) return;
+    if (!$("inbox-entries").classList.contains("entries-grid") && !event.target.closest(".entry-name-zone, .file-tile, .entry-title-wrap")) return;
+    if (isFolder) open.click();
+    else preview(item, visibleEntries);
+  });
   return row;
 }
 
@@ -335,12 +395,13 @@ function renderFolderTree(data) {
   const tree = $("inbox-tree");
   const children = new Map();
   const current = data.id;
+  const rootId = data.rootId ?? data.folders.find(item => item.parent_id === null)?.id ?? null;
   const byId = new Map(data.folders.map(item => [item.id, item]));
   const ancestors = new Set();
   for (let item = byId.get(current); item && !ancestors.has(item.id); item = byId.get(item.parent_id)) {
     ancestors.add(item.id);
   }
-  const snapshot = JSON.stringify(data.folders);
+  const snapshot = JSON.stringify([rootId, data.folders]);
   if (snapshot === treeSnapshot) {
     for (const link of tree.querySelectorAll(".tree-folder")) {
       if (link.dataset.folderId === current) link.setAttribute("aria-current", "location");
@@ -356,17 +417,17 @@ function renderFolderTree(data) {
     if (!children.has(item.parent_id)) children.set(item.parent_id, []);
     children.get(item.parent_id).push(item);
   }
-  function branch(parent) {
+  const topFolders = rootId !== null ? (children.get(rootId) ?? []) : [];
+  function branch(parent, isTop = false) {
     const list = document.createElement("ul");
-    if (parent !== null) list.className = "folder-tree";
-    else list.className = "inbox-tree-root";
+    list.className = isTop ? "inbox-tree-root" : "folder-tree";
     for (const item of children.get(parent) ?? []) {
       const node = document.createElement("li");
       const row = document.createElement("div");
       row.className = "tree-row";
       node.append(row);
       if (children.has(item.id)) {
-        const nested = branch(item.id);
+        const nested = branch(item.id, false);
         const toggle = document.createElement("button");
         toggle.type = "button";
         toggle.className = "tree-toggle";
@@ -376,7 +437,7 @@ function renderFolderTree(data) {
           nested.hidden = !open;
           toggle.setAttribute("aria-expanded", String(open));
         };
-        setExpanded(tree.childElementCount ? expanded.has(item.id) : ancestors.has(item.id));
+        setExpanded(tree.childElementCount ? expanded.has(item.id) : (item.id !== current && ancestors.has(item.id)));
         toggle.addEventListener("click", () => setExpanded(nested.hidden));
         row.append(toggle);
         node.append(nested);
@@ -395,21 +456,17 @@ function renderFolderTree(data) {
       name.className = "tree-folder-name";
       name.textContent = item.name;
       link.append(icon, name);
-      if (item.image_host) {
-        const badge = document.createElement("small");
-        badge.className = "sharing-badge is-image-host";
-        localizeValue(badge, () => translate("图床"), "title");
-        link.append(badge);
-      }
       row.append(link);
       list.append(node);
     }
     return list;
   }
-  tree.replaceChildren(branch(null));
+  const hasSubfolders = topFolders.length > 0;
+  if (hasSubfolders) tree.replaceChildren(branch(rootId, true));
+  else tree.replaceChildren();
   treeSnapshot = snapshot;
-  sidebar.hidden = false;
-  if (treeToggle) treeToggle.hidden = false;
+  sidebar.hidden = !hasSubfolders;
+  if (treeToggle) treeToggle.hidden = !hasSubfolders;
 }
 
 async function loadFolder(target = folderCode, offsetPage = 0, historyMode, filters = { query, fileType, sort }, includeTree = offsetPage === 0) {
@@ -477,7 +534,6 @@ async function loadFolder(target = folderCode, offsetPage = 0, historyMode, filt
   $("inbox-title").textContent = data.name;
   $("inbox-title").title = data.name;
   modeBadge.hidden = !isImageHost;
-  imageHostNotice.hidden = !isImageHost;
   mkdir.hidden = isImageHost;
   $("inbox-entries").classList.toggle("is-image-host", isImageHost);
   if (data.folders) {
@@ -485,8 +541,10 @@ async function loadFolder(target = folderCode, offsetPage = 0, historyMode, filt
     renderFolderTree(data);
   }
   visibleEntries = data.entries;
+  actionMenus.close();
   covers?.disconnect();
   grid.replaceChildren(...visibleEntries.map(renderEntry));
+  if (inboxHeading) inboxHeading.hidden = grid.classList.contains("entries-grid") || visibleEntries.length === 0;
   syncInboxListColumns();
   covers = observeCovers(grid);
   const empty = data.entries.length === 0;
@@ -582,7 +640,6 @@ function folderError(error) {
     mkdir.hidden = true;
     addWrap.hidden = true;
     $("inbox-search").hidden = true;
-    imageHostNotice.hidden = true;
     covers?.disconnect();
     hasMore = false;
     showMore(false);

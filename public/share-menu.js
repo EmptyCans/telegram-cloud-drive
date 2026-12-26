@@ -13,7 +13,8 @@ export function bindShareMenu(panel, copyShare, status) {
 
   panel.addEventListener("contextmenu", event => {
     const link = event.target.closest("a[data-folder-link]") ??
-      event.target.closest(".inbox-grid > li")?.querySelector(".inbox-tile");
+      event.target.closest(".inbox-grid > li")?.querySelector(".inbox-tile") ??
+      event.target.closest(":is(#public-shares, #inbox-entries) > li")?.querySelector("a.entry-title");
     if (!link || link.dataset.noShareMenu === "1") return;
     event.preventDefault();
     shareLink = link;

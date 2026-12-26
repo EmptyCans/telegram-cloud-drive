@@ -97,7 +97,7 @@ function fitMiddleTruncatedText(ctx, fullName, rawStart, endText, maxWidth) {
 function syncListDisplayNames(container, heading, list, isList) {
   const wraps = list.querySelectorAll(".entry-title-text");
   if (!wraps.length) return;
-  const isAdminGrid = !isList && list.id === "entries";
+  const isAdminGrid = !isList && list.classList.contains("entries-grid");
   if (!isList && !isAdminGrid) {
     for (const wrap of wraps) {
       const startNode = wrap.firstElementChild;

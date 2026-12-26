@@ -1,22 +1,101 @@
 import { fileIcon } from "./file-icons.js";
 import { previewType } from "./media-types.js";
-import { formatEntryDate, formatEntryKind, formatEntrySize } from "./entry-format.js";
+import { observeCovers } from "./media-covers.js";
+import { createMediaPreview } from "./media-preview.js";
+import { bindListActionsSync, createScrollLineBox, entryExtension, formatEntryDate, formatEntryKind, formatEntrySize, populateDisplayName } from "./entry-format.js";
 import { localizeDrive, localizeValue, translate } from "./drive-i18n.js";
 import { bindShareMenu } from "./share-menu.js";
-import { copyTextSafely, createToastManager, enhanceSelects, syncHeaderHeight } from "./ui-feedback.js";
+import { bindViewSwitch } from "./view-switch.js";
+import { copyTextSafely, createFloatingActionMenuController, createMoreIcon, createToastManager, enhanceSelects, syncHeaderHeight } from "./ui-feedback.js";
 
-const $ = id => document.getElementById(id);
+const $ = (id) => document.getElementById(id);
 localizeDrive();
 enhanceSelects();
 syncHeaderHeight();
 const toasts = createToastManager(translate);
+const actionMenus = createFloatingActionMenuController();
+
+const zone = $("public-shares-zone");
+const heading = $("public-shares-heading");
 const list = $("public-shares");
 const status = $("public-shares-status");
 const countBadge = $("public-shares-count");
 const more = $("public-shares-more");
 let offset = 0;
+let loadedEntries = [];
+let covers = null;
 
 bindShareMenu(list, $("public-copy-share"), $("public-copy-status"));
+
+const syncHomeListColumns = bindListActionsSync(
+  zone,
+  heading,
+  list,
+  () => !list.classList.contains("entries-grid"),
+  ":scope > li > .actions"
+);
+
+bindViewSwitch($("public-view-switch"), "cloud-drive-home-view", "grid", (view) => {
+  const grid = view === "grid";
+  actionMenus.close();
+  list.classList.toggle("entries-grid", grid);
+  heading.hidden = grid || loadedEntries.length === 0;
+  syncHomeListColumns();
+});
+
+function shareAddress(item) {
+  return new URL("/s/" + item.share_code, location.origin).href;
+}
+
+function downloadAddress(item) {
+  return "/api/share/" + item.share_code + "/download";
+}
+
+async function fetchSharedFile(url, { signal } = {}) {
+  const response = await fetch(url, { credentials: "omit", signal });
+  if (!response.ok) {
+    let message = translate("请求失败（{status}）", { status: response.status });
+    try {
+      const payload = await response.json();
+      if (payload?.error) message = translate(payload.error);
+    } catch {}
+    throw new Error(message);
+  }
+  return response;
+}
+
+async function downloadSharedFile(item) {
+  try {
+    const blob = await (await fetchSharedFile(downloadAddress(item))).blob();
+    const url = URL.createObjectURL(blob);
+    try {
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = item.name;
+      link.click();
+    } finally {
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+    }
+  } catch (error) {
+    toasts.show(error.message || translate("请求失败，请稍后重试。"), { level: "error" });
+  }
+}
+
+const preview = createMediaPreview($("home-preview"), {
+  load: async (item, _type, signal) => (await fetchSharedFile(downloadAddress(item), { signal })).blob(),
+  download: downloadSharedFile,
+  address: shareAddress,
+  openTab: (item) => window.open(shareAddress(item), "_blank", "noopener,noreferrer"),
+  translate
+});
+
+function localizedButton(key, onClick) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  localizeValue(btn, () => translate(key));
+  btn.addEventListener("click", onClick);
+  return btn;
+}
 
 function updateCountBadge() {
   if (!countBadge) return;
@@ -25,83 +104,153 @@ function updateCountBadge() {
 }
 
 function renderShare(item) {
-  const row = document.createElement("li");
-  row.className = "public-share-card";
-  const link = document.createElement("a");
-  link.className = "inbox-tile";
-  link.href = "/s/" + item.share_code;
-  link.title = item.name;
-  const art = document.createElement("span");
-  art.className = "inbox-art";
-  art.setAttribute("aria-hidden", "true");
-  const icon = document.createElement("span");
   const folder = item.kind === "folder";
-  icon.className = folder ? "inbox-icon icon-folder" : "inbox-icon inbox-file-art";
-  if (!folder) icon.append(fileIcon(item.name, previewType(item)));
-  art.append(icon);
+  const type = previewType(item);
+  const href = "/s/" + item.share_code;
+  const openItem = () => {
+    if (folder) location.href = href;
+    else preview(item, loadedEntries);
+  };
 
-  const info = document.createElement("span");
-  info.className = "public-share-info";
-  const name = document.createElement("span");
-  name.className = "inbox-name";
-  name.textContent = item.name;
+  const li = document.createElement("li");
+  li.className = "entry-openable";
 
-  const meta = document.createElement("span");
-  meta.className = "public-share-meta";
+  const tile = document.createElement("span");
+  tile.className = "file-tile" + (folder ? " folder-tile" : "");
+  tile.setAttribute("aria-hidden", "true");
+  if (folder) {
+    const icon = document.createElement("span");
+    icon.className = "icon icon-folder";
+    tile.append(icon);
+  } else {
+    tile.append(fileIcon(item.name, type));
+    if (type?.startsWith("image/") || type?.startsWith("video/")) {
+      tile.dataset.coverType = type;
+      tile.dataset.coverSource = downloadAddress(item);
+    }
+  }
+
+  const name = document.createElement("div");
+  name.className = "entry-name";
+  const titleWrap = document.createElement("div");
+  titleWrap.className = "entry-title-wrap";
+  const open = document.createElement("a");
+  open.className = "entry-title";
+  open.href = href;
+  open.setAttribute("aria-label", item.name);
+  open.title = item.name;
+  populateDisplayName(open, item.name, folder);
+  if (!folder) {
+    open.addEventListener("click", (event) => {
+      if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      preview(item, loadedEntries);
+    });
+  }
+  titleWrap.append(open);
+  name.append(titleWrap);
+
+  const meta = document.createElement("div");
+  meta.className = "entry-meta";
   const kind = document.createElement("span");
-  localizeValue(kind, () => translate(folder ? (item.image_host ? "公开图床" : "公开文件夹") : formatEntryKind(item)));
-  meta.append(kind);
+  kind.className = "entry-kind";
+  localizeValue(kind, () => translate(formatEntryKind(item)));
+  const statsRow = document.createElement("div");
+  statsRow.className = "entry-info-line entry-stats-row scroll-fade-line";
+  statsRow.append(kind);
   if (!folder && Number.isFinite(item.size)) {
-    const size = document.createElement("span");
+    const size = document.createElement("small");
+    size.className = "entry-size";
     size.textContent = formatEntrySize(item.size);
-    meta.append(size);
+    statsRow.append(size);
   }
   if (item.created_at) {
-    const time = document.createElement("time");
-    time.dateTime = item.created_at;
-    localizeValue(time, () => formatEntryDate(item.created_at));
-    meta.append(time);
+    const date = document.createElement("time");
+    date.dateTime = item.created_at;
+    localizeValue(date, () => formatEntryDate(item.created_at));
+    statsRow.append(date);
+  }
+  meta.append(createScrollLineBox(statsRow, "entry-stats-box"));
+  name.append(meta);
+
+  const actions = document.createElement("div");
+  actions.className = "row actions";
+  const badge = document.createElement("span");
+  badge.className = "entry-extension" + (folder ? " is-folder" : "");
+  if (folder) {
+    badge.textContent = "DIR";
+    localizeValue(badge, () => translate("文件夹"), "@title");
+  } else {
+    const ext = entryExtension(item.name);
+    badge.textContent = badge.title = (ext || "FILE").toUpperCase();
+  }
+  actions.append(badge);
+
+  const copyShareUrl = () => copyTextSafely(shareAddress(item), (msg) => toasts.show(msg), "已复制公开链接", translate);
+
+  if (!folder) {
+    const dlBtn = localizedButton("下载", () => void downloadSharedFile(item));
+    dlBtn.className = "grid-primary-action";
+    actions.append(dlBtn);
+  } else {
+    const copyBtn = localizedButton("复制链接", () => void copyShareUrl());
+    copyBtn.className = "grid-primary-action";
+    actions.append(copyBtn);
   }
 
-  info.append(name, meta);
-  link.append(art, info);
+  const details = document.createElement("details");
+  const summary = document.createElement("summary");
+  summary.append(createMoreIcon(16));
+  localizeValue(summary, () => translate("更多操作"), "@aria-label");
+  const menu = document.createElement("div");
+  menu.className = "action-panel";
+  details.append(summary, menu);
 
-  const footer = document.createElement("div");
-  footer.className = "row public-share-actions";
-  const typeBadge = document.createElement("small");
-  typeBadge.className = "sharing-badge " + (folder && item.image_host ? "is-image-host" : "is-shared");
-  localizeValue(typeBadge, () => translate(folder ? (item.image_host ? "图床" : "公开") : "分享"));
+  if (!folder) {
+    menu.append(
+      localizedButton("预览", () => preview(item, loadedEntries)),
+      localizedButton("在新标签页打开", () => window.open(shareAddress(item), "_blank", "noopener,noreferrer")),
+      localizedButton("复制链接", () => void copyShareUrl())
+    );
+  } else {
+    menu.append(
+      localizedButton("打开", () => { location.href = href; }),
+      localizedButton("在新标签页打开", () => window.open(shareAddress(item), "_blank", "noopener,noreferrer")),
+      localizedButton("复制链接", () => void copyShareUrl())
+    );
+  }
+  actionMenus.attach(details, summary, menu);
+  actions.append(details);
 
-  const copyBtn = document.createElement("button");
-  copyBtn.type = "button";
-  copyBtn.className = "public-share-copy";
-  localizeValue(copyBtn, () => translate("复制链接"));
-  copyBtn.addEventListener("click", () => {
-    const url = new URL(link.href, location.origin).href;
-    void copyTextSafely(url, (msg) => toasts.show(msg), "已复制公开链接", translate);
+  const zoneEl = document.createElement("span");
+  zoneEl.className = "entry-name-zone";
+  zoneEl.setAttribute("aria-hidden", "true");
+
+  li.append(zoneEl, tile, name, actions);
+  li.addEventListener("click", (event) => {
+    if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    if (open.contains(event.target) || actions.contains(event.target) || event.target.closest(".scroll-line-arrow")) return;
+    if (!list.classList.contains("entries-grid") && !event.target.closest(".entry-name-zone, .file-tile, .entry-title-wrap")) return;
+    openItem();
   });
-
-  footer.append(typeBadge, copyBtn);
-  row.append(link, footer);
-  return row;
+  return li;
 }
 
 function renderSkeletons(count = 6) {
   return Array.from({ length: count }, () => {
     const row = document.createElement("li");
-    row.className = "skeleton-tile";
+    row.className = "home-skeleton-item";
     row.setAttribute("aria-hidden", "true");
-    const art = document.createElement("span");
-    art.className = "skeleton-art";
-    const line = document.createElement("span");
-    line.className = "skeleton-line";
-    row.append(art, line);
+    row.innerHTML =
+      '<div class="home-skel-top"><span class="skel-bar" style="width:42px;height:20px"></span><span class="skel-bar" style="width:52px;height:22px"></span></div>' +
+      '<div class="skel-thumb home-skel-tile"></div>' +
+      '<div class="home-skel-meta"><span class="skel-bar" style="width:74%"></span><span class="skel-bar is-sub" style="width:48%"></span></div>';
     return row;
   });
 }
 
 function clearSkeletons() {
-  for (const item of list.querySelectorAll(".skeleton-tile")) item.remove();
+  for (const item of list.querySelectorAll(".home-skeleton-item")) item.remove();
 }
 
 async function loadShares() {
@@ -115,15 +264,23 @@ async function loadShares() {
     if (!response.ok) throw new Error();
     const { entries, hasMore } = await response.json();
     clearSkeletons();
-    list.append(...entries.map(renderShare));
+    const normalized = entries.map((entry) => ({ ...entry, id: entry.id ?? entry.share_code }));
+    loadedEntries.push(...normalized);
+    const fragment = document.createDocumentFragment();
+    for (const item of normalized) fragment.append(renderShare(item));
+    list.append(fragment);
     offset += entries.length;
     updateCountBadge();
+    heading.hidden = list.classList.contains("entries-grid") || loadedEntries.length === 0;
     status.hidden = offset > 0;
     if (offset === 0) {
       localizeValue(status, () => translate("暂无公开链接。"));
     }
     localizeValue(more, () => translate("加载更多"));
     more.hidden = !hasMore;
+    if (!covers) covers = observeCovers(list);
+    else covers.observe(list);
+    syncHomeListColumns();
   } catch {
     clearSkeletons();
     localizeValue(status, () => translate("请求失败，请稍后重试。"));
