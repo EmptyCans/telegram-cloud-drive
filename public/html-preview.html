@@ -12,11 +12,11 @@
   <link rel="modulepreload" href="/media-types.js">
   <style>
     p { margin: 16px; }
-    body.embedded-preview { background: var(--list-heading); }
+    body.embedded-preview { background: var(--page); }
     .embedded-preview #status:not([hidden]) { display: grid; place-content: center; min-height: 100dvh; margin: 0; padding: 16px; text-align: center; }
-    .plain-text-preview { margin: 0; padding: clamp(16px, 4vw, 40px); white-space: pre-wrap; overflow-wrap: anywhere; font: 14px/1.65 monospace; }
-    iframe:not([hidden]) { display: block; width: 100%; height: 100dvh; border: 0; background: white; }
-    iframe.rendered-document:not([hidden]) { background: Canvas; }
+    .plain-text-preview { max-width: 880px; margin: 0 auto; padding: clamp(20px, 4vw, 48px); white-space: pre-wrap; overflow-wrap: anywhere; font: 13.5px/1.75 ui-monospace, SFMono-Regular, Consolas, monospace; color: var(--text); }
+    iframe:not([hidden]) { display: block; width: 100%; height: 100dvh; border: 0; background: var(--page); }
+    iframe.rendered-document:not([hidden]) { background: var(--page); }
     .shared-media-player { display: block; width: min(100% - 32px, 960px); max-height: calc(100dvh - 48px); margin: 24px auto; object-fit: contain; }
     audio.shared-media-player { width: min(100% - 32px, 520px); }
     img.shared-media-player { width: 100%; height: 100dvh; max-height: none; margin: 0; }
