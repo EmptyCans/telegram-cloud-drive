@@ -797,7 +797,7 @@ function renderItem(item, entries) {
   menu.className = "action-panel";
   details.append(summary, menu);
   const directUrl = folder ? null : directImageAddress(item, {
-    shareActive: Boolean(item.share_code && !shareExpired(item))
+    inImageHost: isImageHostFolder(item.parent_id)
   });
   if (!folder) {
     const extension = entryExtension(item.name);

@@ -67,7 +67,7 @@ KV 使用 `site:config` 保存 `title`、`description`、`maxUploadMiB` 和 `ext
 | POST | `/api/image/<目录ID>` | **私有图床鉴权上传 API**（需 `Authorization: Bearer <ADMIN_TOKEN 或 EXTERNAL_UPLOAD_KEY>`） |
 | POST | `/api/external/upload?path=<目录路径>&name=<文件名>` | 使用独立密钥上传任意文件 |
 | POST | `/api/external/image?path=<图床目录路径>` | 按路径指定图床目录的外部密钥上传接口 |
-| GET | `/i/<code>.<ext>` | 图床及公开分享图片直链（带边缘缓存与跨域支持，可直接用于 `<img>` / Markdown） |
+| GET | `/i/<code>.<ext>` | 图床目录图片直链（仅限开启图床权限的目录内图片，带边缘缓存与跨域支持） |
 | PATCH / DELETE | `/api/entries/<id>` | 修改项目 / 删除项目 |
 | GET | `/api/entries/<id>/download` | 管理员下载 |
 | GET | `/api/links` | 管理端分享列表 |
