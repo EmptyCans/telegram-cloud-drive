@@ -535,6 +535,8 @@ const messages = new Map([
   ["在当前页打开",["Open in current tab","현재 탭에서 열기","現在のタブで開く"]],
   ["文件详情",["File details","파일 정보","ファイル詳細"]],
   ["切换",["Switch","전환","切替"]],
+  ["点击隐藏提示",["Click to hide hints","클릭하여 힌트 숨기기","クリックしてヒントを非表示"]],
+  ["点击隐藏快捷键提示",["Click to dismiss keyboard shortcuts","클릭하여 단축키 힌트 닫기","クリックしてショートカットヒントを閉じる"]],
 ]);
 
 function preferredLanguage() {

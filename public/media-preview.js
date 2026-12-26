@@ -1,6 +1,19 @@
 import { isDocumentPreview, previewType } from "./media-types.js";
+import { fileIcon } from "./file-icons.js";
 import { formatEntryKind, formatEntrySize } from "./entry-format.js";
 import { clearLocalizedValue, localizeValue } from "./drive-i18n.js";
+
+const HINT_DISMISSED_KEY = "cloud-drive-preview-hints-dismissed";
+const HINT_USES_KEY = "cloud-drive-preview-shortcut-uses";
+const HINT_DISMISS_USES = 2;
+
+function readStorage(key) {
+  try { return localStorage.getItem(key); } catch { return null; }
+}
+
+function writeStorage(key, value) {
+  try { localStorage.setItem(key, value); } catch {}
+}
 
 export function createMediaPreview(dialog, { load, download, address, openTab, translate }) {
   const title = dialog.querySelector("h2");
@@ -8,6 +21,8 @@ export function createMediaPreview(dialog, { load, download, address, openTab, t
   const counter = dialog.querySelector(".media-position");
   const status = dialog.querySelector("#preview-status");
   const content = dialog.querySelector("#preview-content");
+  const fileMark = dialog.querySelector(".media-file-mark");
+  const hints = dialog.querySelector(".media-stage-hints");
   const previous = dialog.querySelector("[data-previous]");
   const next = dialog.querySelector("[data-next]");
   const openFull = dialog.querySelector("[data-preview-full]");
@@ -16,6 +31,66 @@ export function createMediaPreview(dialog, { load, download, address, openTab, t
   let request;
   let url;
   let loadTimer = 0;
+  let hintHideTimer = 0;
+  let keyPulseTimer = 0;
+  let memoryDismissed = readStorage(HINT_DISMISSED_KEY) === "1";
+  let memoryShortcutUses = Number.parseInt(readStorage(HINT_USES_KEY) ?? "0", 10) || 0;
+  dialog.tabIndex = -1;
+
+  function pulseNavButton(btn) {
+    if (!btn) return;
+    clearTimeout(keyPulseTimer);
+    previous.classList.remove("is-key-active");
+    next.classList.remove("is-key-active");
+    btn.classList.add("is-key-active");
+    keyPulseTimer = setTimeout(() => btn.classList.remove("is-key-active"), 150);
+  }
+
+  function isHintsDismissed() {
+    if (memoryDismissed || readStorage(HINT_DISMISSED_KEY) === "1") {
+      memoryDismissed = true;
+      return true;
+    }
+    return false;
+  }
+
+  function syncHintsVisibility() {
+    if (!hints) return;
+    if (isHintsDismissed()) {
+      clearTimeout(hintHideTimer);
+      hints.hidden = true;
+      hints.classList.remove("is-dismissing");
+    } else if (!hints.classList.contains("is-dismissing")) {
+      hints.hidden = false;
+    }
+  }
+
+  function dismissHints(animate = true) {
+    memoryDismissed = true;
+    writeStorage(HINT_DISMISSED_KEY, "1");
+    if (!hints || hints.hidden || hints.classList.contains("is-dismissing")) return;
+    clearTimeout(hintHideTimer);
+    if (!animate || !dialog.open) {
+      hints.hidden = true;
+      hints.classList.remove("is-dismissing");
+      return;
+    }
+    hints.classList.add("is-dismissing");
+    hintHideTimer = setTimeout(() => {
+      hints.hidden = true;
+      hints.classList.remove("is-dismissing");
+    }, 240);
+  }
+
+  function recordShortcutUse() {
+    if (isHintsDismissed()) return;
+    const stored = Number.parseInt(readStorage(HINT_USES_KEY) ?? "0", 10) || 0;
+    memoryShortcutUses = Math.max(memoryShortcutUses, stored) + 1;
+    writeStorage(HINT_USES_KEY, String(memoryShortcutUses));
+    if (memoryShortcutUses >= HINT_DISMISS_USES) {
+      dismissHints(true);
+    }
+  }
 
   function clear() {
     clearTimeout(loadTimer);
@@ -33,6 +108,7 @@ export function createMediaPreview(dialog, { load, download, address, openTab, t
     const controller = new AbortController();
     request = controller;
     const { item, type } = items[index];
+    if (fileMark) fileMark.replaceChildren(fileIcon(item.name, type));
     title.textContent = item.name;
     title.title = item.name;
     localizeValue(details, () => [translate(formatEntryKind(item)), Number.isFinite(item.size) ? formatEntrySize(item.size) : ""]
@@ -41,8 +117,14 @@ export function createMediaPreview(dialog, { load, download, address, openTab, t
     previous.disabled = index === 0;
     next.disabled = index === items.length - 1;
     openFull.hidden = !type;
+    syncHintsVisibility();
     localizeValue(status, () => translate("正在加载预览…"));
-    if (!dialog.open) dialog.showModal();
+    if (!dialog.open) {
+      dialog.showModal();
+      dialog.focus({ preventScroll: true });
+    } else if ((document.activeElement === previous && previous.disabled) || (document.activeElement === next && next.disabled)) {
+      dialog.focus({ preventScroll: true });
+    }
     if (!type) {
       localizeValue(status, () => translate("浏览器无法预览此文件，请下载后打开。"));
       return;
@@ -124,6 +206,17 @@ export function createMediaPreview(dialog, { load, download, address, openTab, t
       downloadButton.disabled = false;
     }
   });
+  hints?.addEventListener("click", (event) => {
+    event.stopPropagation();
+    dismissHints(true);
+  });
+  hints?.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      dismissHints(true);
+    }
+  });
+  dialog.addEventListener("cancel", () => recordShortcutUse());
   dialog.addEventListener("click", (event) => {
     if (event.target === dialog) dialog.close();
   });
@@ -132,7 +225,16 @@ export function createMediaPreview(dialog, { load, download, address, openTab, t
     if (!dialog.open || event.altKey || event.ctrlKey || event.metaKey) return;
     if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
       event.preventDefault();
-      show(index + (event.key === "ArrowLeft" ? -1 : 1));
+      const isPrev = event.key === "ArrowLeft";
+      const navBtn = isPrev ? previous : next;
+      const targetIndex = index + (isPrev ? -1 : 1);
+      if (targetIndex >= 0 && targetIndex < items.length) {
+        show(targetIndex);
+        pulseNavButton(navBtn);
+      }
+      if (!navBtn.disabled) navBtn.focus({ preventScroll: true });
+      else dialog.focus({ preventScroll: true });
+      recordShortcutUse();
     }
   });
 

@@ -7,10 +7,10 @@
   <meta name="referrer" content="same-origin">
   <title>云盘</title>
   <link rel="icon" type="image/svg+xml" href="/logo.svg">
-  <link rel="stylesheet" href="/style.css?v=20261226-22">
-  <script type="importmap">{"imports":{"/drive-i18n.js":"/drive-i18n.js?v=20261226-21","/ui-feedback.js":"/ui-feedback.js?v=20261226-12","/entry-format.js":"/entry-format.js?v=20261226-19","/media-preview.js":"/media-preview.js?v=20261225-5","/image-bed.js":"/image-bed.js?v=20261226-6"}}</script>
-  <link rel="modulepreload" href="/drive-i18n.js?v=20261226-21">
-  <link rel="modulepreload" href="/media-preview.js?v=20261225-5">
+  <link rel="stylesheet" href="/style.css?v=20261226-27">
+  <script type="importmap">{"imports":{"/drive-i18n.js":"/drive-i18n.js?v=20261226-23","/ui-feedback.js":"/ui-feedback.js?v=20261226-12","/entry-format.js":"/entry-format.js?v=20261226-19","/media-preview.js":"/media-preview.js?v=20261226-27","/image-bed.js":"/image-bed.js?v=20261226-6"}}</script>
+  <link rel="modulepreload" href="/drive-i18n.js?v=20261226-23">
+  <link rel="modulepreload" href="/media-preview.js?v=20261226-27">
   <link rel="modulepreload" href="/media-types.js">
   <link rel="modulepreload" href="/media-covers.js">
   <link rel="modulepreload" href="/file-icons.js">
@@ -619,7 +619,7 @@
     <div class="media-stage">
       <div id="preview-content"></div>
       <p id="preview-status" role="status"></p>
-      <div class="media-stage-hints" aria-hidden="true">
+      <div class="media-stage-hints" role="button" tabindex="0" title="点击隐藏提示" aria-label="点击隐藏快捷键提示">
         <span class="media-stage-hint"><kbd>←</kbd><kbd>→</kbd> <span>切换</span></span>
         <span class="media-stage-hint"><kbd>Esc</kbd> <span>关闭</span></span>
       </div>
@@ -633,13 +633,13 @@
       </div>
       <div class="media-rail-body">
         <div class="media-file-head">
-          <span class="media-file-mark" aria-hidden="true">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2Z"/><polyline points="14 2 14 8 20 8"/></svg>
-          </span>
-          <div class="media-heading">
-            <h2 id="preview-name"></h2>
-            <p class="media-details"></p>
+          <div class="media-file-top">
+            <span class="media-file-mark" aria-hidden="true"></span>
+            <div class="media-heading">
+              <h2 id="preview-name"></h2>
+            </div>
           </div>
+          <p class="media-details"></p>
         </div>
         <div class="media-rail-actions">
           <button type="button" data-preview-download>
