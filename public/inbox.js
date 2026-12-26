@@ -51,6 +51,8 @@ let isImageHost = false;
 let listing = 0;
 let query = "";
 let fileType = "";
+let recursive = false;
+let isRecursiveResults = false;
 let sort = sortSelect.value;
 let navigating = false;
 let loadingMore = false;
@@ -229,7 +231,14 @@ function renderEntry(item) {
   open.setAttribute("aria-label", item.name);
   open.title = item.name;
   open.href = href;
-  if (isFolder) open.dataset.folderLink = "";
+  if (isFolder) {
+    if (isRecursiveResults) {
+      open.target = "_blank";
+      open.rel = "noopener noreferrer";
+    } else {
+      open.dataset.folderLink = "";
+    }
+  }
   if (isImageHost) open.dataset.noShareMenu = "1";
   populateDisplayName(open, item.name, isFolder);
   if (!isFolder) {
@@ -303,10 +312,6 @@ function renderEntry(item) {
     const copyBtn = localizedButton("复制链接", () => void copyShareUrl());
     copyBtn.className = "grid-primary-action";
     actions.append(copyBtn);
-  } else {
-    const openBtn = localizedButton("打开", () => { if (!addTrigger.disabled) void navigateFolder(item.folder_code, "push"); });
-    openBtn.className = "grid-primary-action";
-    actions.append(openBtn);
   }
 
   const details = document.createElement("details");
@@ -469,16 +474,29 @@ function renderFolderTree(data) {
   if (treeToggle) treeToggle.hidden = !hasSubfolders;
 }
 
-async function loadFolder(target = folderCode, offsetPage = 0, historyMode, filters = { query, fileType, sort }, includeTree = offsetPage === 0) {
+function syncInboxScopeUi() {
+  const scopeBtn = $("inbox-search-scope");
+  if (scopeBtn) scopeBtn.setAttribute("aria-pressed", String(recursive));
+  const qInput = $("inbox-query");
+  if (qInput) {
+    const labelKey = () => translate(recursive ? "搜索当前目录及子目录" : "搜索当前目录");
+    localizeValue(qInput, labelKey, "placeholder");
+    localizeValue(qInput, labelKey, "@aria-label");
+  }
+}
+
+async function loadFolder(target = folderCode, offsetPage = 0, historyMode, filters = { query, fileType, sort, recursive }, includeTree = offsetPage === 0) {
   const sequence = ++listing;
   showMore(false);
   moreRetry.hidden = true;
   if (offsetPage === 0) setInboxStatus("");
   const timeout = AbortSignal.timeout(15000);
   let data;
+  const useRecursive = Boolean(filters.recursive && (filters.query || filters.fileType));
   try {
     const response = await request(folderQuery({
       offset: offsetPage * pageSize, q: filters.query, sort: filters.sort, type: filters.fileType,
+      ...(useRecursive ? { recursive: "1" } : {}),
       ...(includeTree ? {} : { tree: "0" })
     }, target), { signal: timeout });
     data = await response.json();
@@ -492,6 +510,7 @@ async function loadFolder(target = folderCode, offsetPage = 0, historyMode, filt
     throw error;
   }
   if (sequence !== listing) return;
+  isRecursiveResults = useRecursive;
   const grid = $("inbox-entries");
   if (offsetPage > 0) {
     const rows = document.createDocumentFragment();
@@ -508,15 +527,18 @@ async function loadFolder(target = folderCode, offsetPage = 0, historyMode, filt
     return;
   }
   if (historyMode === "push") history.pushState(null, "", folderAddress(target));
-  if (folderCode !== target || page !== offsetPage || query !== filters.query || fileType !== filters.fileType || sort !== filters.sort) {
+  const prevRecursive = Boolean(recursive && (query || fileType));
+  if (folderCode !== target || page !== offsetPage || query !== filters.query || fileType !== filters.fileType || sort !== filters.sort || prevRecursive !== useRecursive) {
     panel.querySelector(".file-scroll").scrollTop = 0;
   }
   ({ query, fileType, sort } = filters);
+  recursive = Boolean(filters.recursive);
   if (historyMode) {
     $("inbox-query").value = query;
     $("inbox-type").value = fileType;
     sortSelect.value = sort;
   }
+  syncInboxScopeUi();
   folderCode = target;
   page = offsetPage;
   if (data.maxUploadMiB !== undefined) {
@@ -563,6 +585,8 @@ async function loadFolder(target = folderCode, offsetPage = 0, historyMode, filt
       resetBtn.addEventListener("click", () => {
         $("inbox-query").value = "";
         $("inbox-type").value = "";
+        recursive = false;
+        syncInboxScopeUi();
         applyFilters();
       });
       emptyActions.append(resetBtn);
@@ -598,7 +622,7 @@ async function navigateFolder(target, historyMode) {
   loading.hidden = false;
   const expected = listing + 1;
   try {
-    await loadFolder(target, 0, historyMode, { query: "", fileType: "", sort });
+    await loadFolder(target, 0, historyMode, { query: "", fileType: "", sort, recursive: false });
   } catch (error) {
     if (historyMode === "pop") history.replaceState(null, "", folderAddress(folderCode));
     folderError(error);
@@ -820,9 +844,21 @@ function applyFilters() {
   clearTimeout(searchTimer);
   if ($("inbox-search").hidden || navigating) return;
   loadFolder(folderCode, 0, undefined, {
-    query: $("inbox-query").value.trim(), fileType: $("inbox-type").value, sort: sortSelect.value
+    query: $("inbox-query").value.trim(), fileType: $("inbox-type").value, sort: sortSelect.value, recursive
   }, !treeSnapshot).catch(folderError);
 }
+
+$("inbox-search-scope")?.addEventListener("click", () => {
+  if ($("inbox-search").hidden || navigating) return;
+  recursive = !recursive;
+  syncInboxScopeUi();
+  if ($("inbox-query").value.trim() || $("inbox-type").value) {
+    applyFilters();
+  } else {
+    $("inbox-query").focus();
+  }
+});
+syncInboxScopeUi();
 
 $("inbox-search").addEventListener("submit", event => {
   event.preventDefault();
@@ -856,17 +892,30 @@ async function loadMore() {
 }
 moreRetry.addEventListener("click", loadMore);
 
+const startLoading = $("inbox-loading");
 const startError = $("inbox-start-error");
 const startMessage = $("inbox-start-message");
 const retry = $("inbox-retry");
 
+function syncStartLoading() {
+  if (!startLoading) return;
+  startLoading.classList.toggle("is-grid", $("inbox-entries").classList.contains("entries-grid"));
+  startLoading.classList.toggle("is-sidebar-collapsed", panel.classList.contains("is-sidebar-collapsed"));
+}
+
 async function openSharedFolder() {
   startError.hidden = true;
+  if (startLoading) {
+    syncStartLoading();
+    startLoading.hidden = false;
+  }
   try {
     await loadFolder();
+    if (startLoading) startLoading.hidden = true;
     panel.hidden = false;
     syncInboxListColumns();
   } catch (error) {
+    if (startLoading) startLoading.hidden = true;
     startMessage.textContent = error.message;
     retry.hidden = error.status === 404;
     startError.hidden = false;
@@ -883,11 +932,13 @@ async function loadBrandConfig() {
   } catch {}
 }
 
+syncStartLoading();
 void loadBrandConfig();
 retry.addEventListener("click", openSharedFolder);
 if (folderCode) {
   void openSharedFolder();
 } else {
+  if (startLoading) startLoading.hidden = true;
   localizeValue(startMessage, () => translate("公开文件夹链接已失效，请索取新的短链接。"));
   retry.hidden = true;
   startError.hidden = false;

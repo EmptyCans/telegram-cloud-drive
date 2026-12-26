@@ -38,6 +38,8 @@ let page = 0;
 let query = "";
 let tag = "";
 let fileType = "";
+let recursive = false;
+let isRecursiveResults = false;
 let searchTimer;
 let listing = 0;
 let uploading = false;
@@ -151,7 +153,8 @@ const syncAdminListColumns = bindListActionsSync(
   $("entries-heading"),
   $("entries"),
   () => !$("entries").classList.contains("entries-grid"),
-  ":scope > li > .actions"
+  ":scope > li > .actions",
+  ["复制直链", "下载"]
 );
 const entryDragType = "application/x-cloud-drive-entry";
 bindViewSwitch($("entry-view-switch"), "cloud-drive-entry-view", "list", (view) => {
@@ -374,11 +377,26 @@ async function loggedIn(optimistic = false) {
   }
 }
 
+function syncSearchScopeUi() {
+  const scopeBtn = $("admin-search-scope");
+  if (scopeBtn) scopeBtn.setAttribute("aria-pressed", String(recursive));
+  const input = searchForm.elements.q;
+  if (input) {
+    const labelKey = () => !recursive
+      ? translate("搜索当前目录")
+      : (!currentFolder() ? translate("全盘搜索文件或目录") : translate("搜索当前目录及子目录"));
+    localizeValue(input, labelKey, "placeholder");
+    localizeValue(input, labelKey, "@aria-label");
+  }
+}
+
 function resetFilters() {
   clearTimeout(searchTimer);
   query = tag = fileType = "";
+  recursive = false;
   page = 0;
   searchForm.elements.q.value = searchForm.elements.tag.value = searchForm.elements.type.value = "";
+  syncSearchScopeUi();
 }
 
 function currentFolder() {
@@ -513,7 +531,7 @@ function updateImageHostToolbar() {
   const activeId = currentFolder();
   const toggle = $("toggle-image-host");
   const configToggle = $("admin-image-config-toggle");
-  if (!activeId || query || tag) {
+  if (!activeId) {
     toggle.hidden = true;
     configToggle.hidden = true;
     setImageConfigOpen(false);
@@ -591,6 +609,11 @@ async function openFolder(folder) {
   setAdminSidebarOpen(false);
   syncWorkspaceLocation(folderHash(currentFolder()));
   await showWorkspaceView({ forceRefresh: true });
+}
+
+function openFolderInNewTab(folder) {
+  const url = location.pathname + location.search + folderHash(folder.id);
+  window.open(url, "_blank");
 }
 
 function setBranchExpanded(toggle, branch, id, expanded) {
@@ -1482,7 +1505,7 @@ function renderItem(item, entries) {
   }
   const name = document.createElement("div");
   name.className = "entry-name";
-  const open = button("", folder ? () => openFolder(item) : openPreview);
+  const open = button("", folder ? () => (isRecursiveResults ? openFolderInNewTab(item) : openFolder(item)) : openPreview);
   open.className = "entry-title";
   open.setAttribute("aria-label", item.name);
   open.title = item.name;
@@ -1575,9 +1598,6 @@ function renderItem(item, entries) {
       const copyBtn = localizedButton("复制直链", () => copyLinkText(directUrl, (msg) => notice(msg)));
       copyBtn.className = "grid-primary-action";
       actions.append(copyBtn);
-      const dlBtn = localizedButton("下载", () => download(item));
-      dlBtn.className = "grid-hide-action";
-      actions.append(dlBtn);
     } else {
       const dlBtn = localizedButton("下载", () => download(item));
       dlBtn.className = "grid-primary-action";
@@ -1624,6 +1644,9 @@ function renderItem(item, entries) {
     badge.textContent = "DIR";
     localizeValue(badge, () => translate("文件夹"), "@title");
     actions.append(badge);
+    if (isRecursiveResults) {
+      menu.append(localizedButton("在当前页打开", () => openFolder(item)));
+    }
     if (item.image_host || isImageHostFolder(item.parent_id)) {
       const info = folderImageApiInfo(folderIndex.get(item.id) ?? item);
       if (info) {
@@ -1695,48 +1718,28 @@ function renderItem(item, entries) {
   return li;
 }
 
-function updateSearchBanner() {
-  const banner = $("search-active-banner");
-  const textEl = $("search-active-text");
-  if (!banner || !textEl) return;
-  const active = Boolean(query || tag || fileType);
-  banner.hidden = !active;
-  if (!active) return;
-  const parts = [];
-  if (query) parts.push(query);
-  if (tag) parts.push(`#${tag}`);
-  if (fileType) {
-    const typeSelect = $("file-type");
-    const opt = typeSelect?.selectedOptions?.[0];
-    if (opt) parts.push(opt.textContent);
-  }
-  localizeValue(textEl, () => translate("正在全盘搜索：{term}", { term: parts.join(" · ") }));
-}
-
-$("search-clear-btn")?.addEventListener("click", action(async () => {
-  resetFilters();
-  await refresh();
-}));
-
 async function refresh(focus = null, folderTree = null) {
   const sequence = ++listing;
+  const useRecursive = Boolean(recursive && (query || tag || fileType));
   const params = new URLSearchParams({
     parent: currentFolder(), q: query, tag, type: fileType, sort: searchForm.elements.sort.value, offset: page * pageSize
   });
+  if (useRecursive) params.set("recursive", "1");
   if (focus) params.set("focus", focus);
   const [result] = await Promise.all([api("/api/entries?" + params), folderTree]);
   if (sequence !== listing) return;
+  isRecursiveResults = useRecursive;
   filesLoaded = true;
   if (focus) page = Math.floor(result.offset / pageSize);
   selectTreeFolder();
   updateImageHostToolbar();
-  updateSearchBanner();
+  syncSearchScopeUi();
   if (!result.entries.length && page > 0) {
     page -= 1;
     return refresh();
   }
   const crumbs = $("breadcrumbs");
-  const atRoot = folders.length === 0 && !query && !tag;
+  const atRoot = folders.length === 0;
   crumbs.hidden = atRoot;
   if (atRoot) {
     crumbs.replaceChildren();
@@ -1765,13 +1768,6 @@ async function refresh(focus = null, folderTree = null) {
       crumb.title = folder.name;
       moveTarget(crumb, folder.id, folder.name);
       crumbs.append(crumb);
-    }
-    if (query || tag) {
-      if (folders.length > 0) crumbs.append(makeSep());
-      const label = document.createElement("span");
-      label.className = "breadcrumb-label";
-      localizeValue(label, () => translate("全局搜索"));
-      crumbs.append(label);
     }
   }
   const entries = $("entries");
@@ -2331,8 +2327,26 @@ for (const input of searchForm.querySelectorAll('input[type="search"]')) {
   input.addEventListener("compositionstart", () => clearTimeout(searchTimer));
   input.addEventListener("compositionend", scheduleSearch);
 }
+$("admin-search-scope")?.addEventListener("click", action(async () => {
+  recursive = !recursive;
+  syncSearchScopeUi();
+  const qNow = searchForm.elements.q.value.trim();
+  const tagNow = searchForm.elements.tag.value.trim();
+  const typeNow = searchForm.elements.type.value;
+  if (qNow || tagNow || typeNow) {
+    clearTimeout(searchTimer);
+    query = qNow;
+    tag = tagNow;
+    fileType = typeNow;
+    page = 0;
+    await refresh();
+  } else {
+    searchForm.elements.q.focus();
+  }
+}));
 $("file-type").addEventListener("change", () => searchForm.requestSubmit());
 searchForm.elements.sort.addEventListener("change", () => searchForm.requestSubmit());
+syncSearchScopeUi();
 $("new-folder").addEventListener("click", action(async () => {
   const pathPrefix = folders.length ? "/" + folders.map((f) => f.name).join("/") + "/" : "/";
   const name = await promptInput({

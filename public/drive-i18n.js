@@ -529,6 +529,12 @@ const messages = new Map([
   ["留空不限",["Leave blank for unlimited","비워 두면 제한 없음","空欄で無制限"]],
   ["打开",["Open","열기","開く"]],
   ["在新标签页打开",["Open in new tab","새 탭에서 열기","新しいタブで開く"]],
+  ["含子目录",["Subfolders","하위 폴더 포함","サブフォルダ含む"]],
+  ["搜索当前目录及子目录",["Search this folder and subfolders","현재 폴더 및 하위 폴더 검색","このフォルダとサブフォルダを検索"]],
+  ["包含子目录递归搜索",["Include subfolders in search","하위 폴더를 포함해 재귀 검색","サブフォルダを含めて再帰検索"]],
+  ["在当前页打开",["Open in current tab","현재 탭에서 열기","現在のタブで開く"]],
+  ["文件详情",["File details","파일 정보","ファイル詳細"]],
+  ["切换",["Switch","전환","切替"]],
 ]);
 
 function preferredLanguage() {

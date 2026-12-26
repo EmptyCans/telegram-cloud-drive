@@ -201,7 +201,21 @@ function syncScrollFades(list) {
   }
 }
 
-export function bindListActionsSync(container, heading, list, isListMode, rowActionsSelector) {
+function measureStableActionsFloor(container, labels) {
+  let floor = 116;
+  if (!labels?.length || typeof document === "undefined") return floor;
+  const ctx = getMeasureContext(container);
+  if (!ctx) return floor;
+  const style = getComputedStyle(container);
+  ctx.font = `500 12.5px ${style.fontFamily || "sans-serif"}`;
+  let maxLabel = 0;
+  for (const key of labels) {
+    maxLabel = Math.max(maxLabel, Math.ceil(ctx.measureText(translate(key)).width));
+  }
+  return Math.max(floor, maxLabel + 65);
+}
+
+export function bindListActionsSync(container, heading, list, isListMode, rowActionsSelector, actionLabels = ["复制链接", "下载"]) {
   if (!container || !heading || !list) return () => {};
   let scheduled = 0;
 
@@ -210,7 +224,7 @@ export function bindListActionsSync(container, heading, list, isListMode, rowAct
     if (!container.isConnected || container.offsetWidth === 0) return;
     const isList = isListMode();
     if (isList) {
-      let maxWidth = 98;
+      let maxWidth = measureStableActionsFloor(container, actionLabels);
       const headingAction = heading.lastElementChild;
       if (headingAction) {
         maxWidth = Math.max(maxWidth, Math.ceil(headingAction.getBoundingClientRect().width));

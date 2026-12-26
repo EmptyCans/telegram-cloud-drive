@@ -7,20 +7,20 @@
   <meta name="referrer" content="same-origin">
   <title>公开文件夹</title>
   <link rel="icon" type="image/svg+xml" href="/logo.svg">
-  <link rel="stylesheet" href="/style.css?v=20261226-15">
-  <script type="importmap">{"imports":{"/drive-i18n.js":"/drive-i18n.js?v=20261226-12","/ui-feedback.js":"/ui-feedback.js?v=20261226-12","/entry-format.js":"/entry-format.js?v=20261226-12","/media-preview.js":"/media-preview.js?v=20261225-5","/share-menu.js":"/share-menu.js?v=20261226-13"}}</script>
-  <link rel="modulepreload" href="/drive-i18n.js?v=20261226-12">
+  <link rel="stylesheet" href="/style.css?v=20261226-22">
+  <script type="importmap">{"imports":{"/drive-i18n.js":"/drive-i18n.js?v=20261226-21","/ui-feedback.js":"/ui-feedback.js?v=20261226-12","/entry-format.js":"/entry-format.js?v=20261226-19","/media-preview.js":"/media-preview.js?v=20261225-5","/share-menu.js":"/share-menu.js?v=20261226-13"}}</script>
+  <link rel="modulepreload" href="/drive-i18n.js?v=20261226-21">
   <link rel="modulepreload" href="/share-menu.js?v=20261226-13">
   <link rel="modulepreload" href="/media-preview.js?v=20261225-5">
   <link rel="modulepreload" href="/media-types.js">
   <link rel="modulepreload" href="/media-covers.js">
   <link rel="modulepreload" href="/file-icons.js">
-  <link rel="modulepreload" href="/entry-format.js?v=20261226-12">
+  <link rel="modulepreload" href="/entry-format.js?v=20261226-19">
   <link rel="modulepreload" href="/view-switch.js">
   <link rel="modulepreload" href="/uploads.js">
   <link rel="modulepreload" href="/image-bed.js?v=20261226-6">
   <link rel="modulepreload" href="/ui-feedback.js?v=20261226-12">
-  <script type="module" src="/inbox.js?v=20261226-15"></script>
+  <script type="module" src="/inbox.js?v=20261226-22"></script>
 </head>
 <body class="inbox-page">
   <header class="site-header">
@@ -41,6 +41,54 @@
     </div>
   </header>
   <main>
+    <section id="inbox-loading" class="session-loading is-grid" role="status" aria-busy="true" aria-label="正在加载">
+      <span class="sr-only">正在加载…</span>
+      <aside class="skel-sidebar" aria-hidden="true">
+        <div class="skel-tree-row"><span class="skel-icon"></span><span class="skel-bar" style="width: 58%"></span></div>
+        <div class="skel-tree-row"><span class="skel-icon"></span><span class="skel-bar" style="width: 72%"></span></div>
+        <div class="skel-tree-row is-child"><span class="skel-icon"></span><span class="skel-bar" style="width: 54%"></span></div>
+        <div class="skel-tree-row is-child"><span class="skel-icon"></span><span class="skel-bar" style="width: 44%"></span></div>
+        <div class="skel-tree-row"><span class="skel-icon"></span><span class="skel-bar" style="width: 66%"></span></div>
+        <div class="skel-tree-row"><span class="skel-icon"></span><span class="skel-bar" style="width: 48%"></span></div>
+      </aside>
+      <div class="skel-main" aria-hidden="true">
+        <div class="skel-head">
+          <div class="skel-head-left">
+            <span class="skel-btn is-square"></span>
+            <span class="skel-bar is-crumb"></span>
+          </div>
+          <div class="skel-head-right">
+            <span class="skel-btn" style="width: 72px"></span>
+            <span class="skel-btn is-square"></span>
+            <span class="skel-btn is-primary" style="width: 68px"></span>
+          </div>
+        </div>
+        <div class="skel-filters">
+          <span class="skel-input is-search"></span>
+          <span class="skel-input is-filter"></span>
+        </div>
+        <div class="skel-grid">
+          <div class="skel-card"><div class="skel-thumb"></div><div class="skel-card-meta"><span class="skel-bar" style="width: 76%"></span><span class="skel-bar is-sub" style="width: 52%"></span></div></div>
+          <div class="skel-card"><div class="skel-thumb"></div><div class="skel-card-meta"><span class="skel-bar" style="width: 64%"></span><span class="skel-bar is-sub" style="width: 46%"></span></div></div>
+          <div class="skel-card"><div class="skel-thumb"></div><div class="skel-card-meta"><span class="skel-bar" style="width: 82%"></span><span class="skel-bar is-sub" style="width: 58%"></span></div></div>
+          <div class="skel-card"><div class="skel-thumb"></div><div class="skel-card-meta"><span class="skel-bar" style="width: 58%"></span><span class="skel-bar is-sub" style="width: 42%"></span></div></div>
+          <div class="skel-card"><div class="skel-thumb"></div><div class="skel-card-meta"><span class="skel-bar" style="width: 72%"></span><span class="skel-bar is-sub" style="width: 50%"></span></div></div>
+          <div class="skel-card"><div class="skel-thumb"></div><div class="skel-card-meta"><span class="skel-bar" style="width: 68%"></span><span class="skel-bar is-sub" style="width: 48%"></span></div></div>
+          <div class="skel-card"><div class="skel-thumb"></div><div class="skel-card-meta"><span class="skel-bar" style="width: 78%"></span><span class="skel-bar is-sub" style="width: 54%"></span></div></div>
+          <div class="skel-card"><div class="skel-thumb"></div><div class="skel-card-meta"><span class="skel-bar" style="width: 60%"></span><span class="skel-bar is-sub" style="width: 44%"></span></div></div>
+        </div>
+        <div class="skel-list">
+          <div class="skel-list-head"><span class="skel-bar is-sub" style="width: 84px"></span><span class="skel-bar is-sub" style="width: 64px"></span><span class="skel-bar is-sub" style="width: 48px"></span></div>
+          <div class="skel-list-row"><span class="skel-tile"></span><span class="skel-bar" style="width: 34%"></span><span class="skel-bar is-sub is-end" style="width: 96px"></span></div>
+          <div class="skel-list-row"><span class="skel-tile"></span><span class="skel-bar" style="width: 48%"></span><span class="skel-bar is-sub is-end" style="width: 84px"></span></div>
+          <div class="skel-list-row"><span class="skel-tile"></span><span class="skel-bar" style="width: 28%"></span><span class="skel-bar is-sub is-end" style="width: 102px"></span></div>
+          <div class="skel-list-row"><span class="skel-tile"></span><span class="skel-bar" style="width: 42%"></span><span class="skel-bar is-sub is-end" style="width: 88px"></span></div>
+          <div class="skel-list-row"><span class="skel-tile"></span><span class="skel-bar" style="width: 36%"></span><span class="skel-bar is-sub is-end" style="width: 92px"></span></div>
+          <div class="skel-list-row"><span class="skel-tile"></span><span class="skel-bar" style="width: 52%"></span><span class="skel-bar is-sub is-end" style="width: 80px"></span></div>
+          <div class="skel-list-row"><span class="skel-tile"></span><span class="skel-bar" style="width: 31%"></span><span class="skel-bar is-sub is-end" style="width: 94px"></span></div>
+        </div>
+      </div>
+    </section>
     <section id="inbox-start-error" class="inbox-panel workspace" hidden>
       <span class="error-state-mark" aria-hidden="true">
         <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9v4"/><path d="M12 17h.01"/><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/></svg>
@@ -116,7 +164,15 @@
             </div>
           </div>
           <div class="row workspace-filters">
-            <label class="search-field"><span class="icon icon-search" aria-hidden="true"></span><input id="inbox-query" type="search" placeholder="搜索当前目录" aria-label="搜索当前目录" maxlength="120"></label>
+            <div class="search-field has-scope-toggle">
+              <button id="inbox-search-scope" class="search-scope-toggle" type="button" aria-pressed="false" title="包含子目录递归搜索">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2 8l10 5 10-5-10-5Z"/><path d="m2 13 10 5 10-5"/><path d="m2 18 10 5 10-5"/></svg>
+                <span>含子目录</span>
+              </button>
+              <span class="search-scope-sep" aria-hidden="true"></span>
+              <span class="icon icon-search" aria-hidden="true"></span>
+              <input id="inbox-query" type="search" placeholder="搜索当前目录" aria-label="搜索当前目录" maxlength="120">
+            </div>
             <button id="inbox-filter-toggle" class="mobile-filter-toggle" type="button" aria-expanded="false" aria-controls="inbox-toolbar-filters">筛选</button>
             <div id="inbox-toolbar-filters" class="row toolbar-filters">
               <select name="sort" aria-label="排序">
@@ -174,21 +230,52 @@
   <footer class="drive-footer">由 Telegram Cloud Drive 提供</footer>
   <button class="copy-share-menu" id="inbox-copy-share" type="button" hidden>复制分享链接</button>
   <dialog id="inbox-preview" class="media-preview" aria-labelledby="inbox-preview-title">
-    <header class="media-header">
-      <div class="media-heading"><h2 id="inbox-preview-title"></h2><p class="media-details"></p></div>
-      <div class="row">
-        <button type="button" data-preview-full aria-label="在新标签页查看" title="在新标签页查看" hidden><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Z"/><circle cx="12" cy="12" r="2.5"/></svg></button>
-        <button type="button" data-preview-download>下载原文件</button>
-        <button type="button" data-preview-close aria-label="关闭"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
-      </div>
-    </header>
     <div class="media-stage">
-      <button type="button" data-previous aria-label="上一项"></button>
       <div id="preview-content"></div>
       <p id="preview-status" role="status"></p>
-      <button type="button" data-next aria-label="下一项"></button>
+      <div class="media-stage-hints" aria-hidden="true">
+        <span class="media-stage-hint"><kbd>←</kbd><kbd>→</kbd> <span>切换</span></span>
+        <span class="media-stage-hint"><kbd>Esc</kbd> <span>关闭</span></span>
+      </div>
     </div>
-    <footer class="media-position" aria-live="polite"></footer>
+    <aside class="media-rail">
+      <div class="media-rail-top">
+        <span class="media-rail-label">文件详情</span>
+        <button type="button" data-preview-close aria-label="关闭">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="media-rail-body">
+        <div class="media-file-head">
+          <span class="media-file-mark" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2Z"/><polyline points="14 2 14 8 20 8"/></svg>
+          </span>
+          <div class="media-heading">
+            <h2 id="inbox-preview-title"></h2>
+            <p class="media-details"></p>
+          </div>
+        </div>
+        <div class="media-rail-actions">
+          <button type="button" data-preview-download>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            <span>下载原文件</span>
+          </button>
+          <button type="button" data-preview-full aria-label="在新标签页查看" title="在新标签页查看" hidden>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
+            <span>在新标签页查看</span>
+          </button>
+        </div>
+      </div>
+      <div class="media-rail-pager">
+        <button type="button" data-previous aria-label="上一项">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+        </button>
+        <footer class="media-position" aria-live="polite"></footer>
+        <button type="button" data-next aria-label="下一项">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+        </button>
+      </div>
+    </aside>
   </dialog>
 </body>
 </html>

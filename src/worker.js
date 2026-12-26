@@ -637,30 +637,43 @@ async function list(db, url) {
   const q = (url.searchParams.get("q") ?? "").trim().slice(0, 120);
   const tag = (url.searchParams.get("tag") ?? "").trim().slice(0, 24);
   const parent = url.searchParams.get("parent") || null;
+  const filter = entryTypeFilter(url.searchParams.get("type"));
+  const hasCriteria = Boolean(q || tag || filter.sql !== "1");
+  const recursive = url.searchParams.get("recursive") === "1" && hasCriteria;
   let offset = Math.max(0, Math.min(1000000, Number.parseInt(url.searchParams.get("offset"), 10) || 0));
   const focus = url.searchParams.get("focus");
   const order = entrySort.get(url.searchParams.get("sort")) ?? entrySort.get("created-desc");
+  const ctePrefix = recursive && parent
+    ? `WITH RECURSIVE scope_folders(id) AS (
+        SELECT id FROM entries WHERE id = ? AND kind = 'folder' AND deleted_at IS NULL
+        UNION
+        SELECT e.id FROM entries e JOIN scope_folders s ON e.parent_id = s.id
+        WHERE e.kind = 'folder' AND e.deleted_at IS NULL
+      ) `
+    : "";
   const conditions = ["deleted_at IS NULL"];
   const parameters = [];
+  if (recursive && parent) {
+    parameters.push(parent);
+    conditions.push("parent_id IN (SELECT id FROM scope_folders)");
+  } else if (!recursive) {
+    conditions.push("parent_id IS ?");
+    parameters.push(parent);
+  }
   if (q) {
     conditions.push("instr(lower(name), lower(?)) > 0");
     parameters.push(q);
-  }
-  if (!q && !tag) {
-    conditions.push("parent_id IS ?");
-    parameters.push(parent);
   }
   if (tag) {
     conditions.push("EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)");
     parameters.push(tag);
   }
-  const filter = entryTypeFilter(url.searchParams.get("type"));
   conditions.push(filter.sql);
   parameters.push(...filter.values);
   const where = conditions.join(" AND ");
   const sortOrder = `kind DESC, ${order}, id`;
   if (focus) {
-    const match = await db.prepare(`SELECT position FROM (
+    const match = await db.prepare(`${ctePrefix}SELECT position FROM (
       SELECT id, row_number() OVER (ORDER BY ${sortOrder}) - 1 AS position
       FROM entries WHERE ${where}
     ) WHERE id = ?`).bind(...parameters, focus).first();
@@ -668,10 +681,10 @@ async function list(db, url) {
     offset = Math.floor(match.position / 50) * 50;
   }
   const { results } = await db.prepare(
-    `SELECT ${columns} FROM entries WHERE ${where} ORDER BY ${sortOrder} LIMIT 51 OFFSET ?`
+    `${ctePrefix}SELECT ${columns} FROM entries WHERE ${where} ORDER BY ${sortOrder} LIMIT 51 OFFSET ?`
   ).bind(...parameters, offset).all();
   const withFolderCodes = await addFolderEntryCodes(db, results.slice(0, 50));
-  const entries = await ensureImageCodes(db, withFolderCodes, !q && !tag && !parent ? false : null);
+  const entries = await ensureImageCodes(db, withFolderCodes, !recursive && !parent ? false : null);
   return json({
     entries: entries.map((entry) => ({
       ...entry,
@@ -1395,11 +1408,26 @@ async function publicFolder(request, db, env, url, code, folder) {
   const sortKey = url.searchParams.get("sort");
   const order = (sortKey && !sortKey.startsWith("views-") ? entrySort.get(sortKey) : null) ?? entrySort.get("created-desc");
   const filter = entryTypeFilter(url.searchParams.get("type"), 5);
-  const entriesQuery = db.prepare(`SELECT id, kind, name, mime, size, image_host, created_at FROM entries
-    WHERE parent_id = ?1 AND deleted_at IS NULL AND ${hasSharedAncestor("?1", "?2")}
-    AND (?4 = '' OR instr(lower(name), lower(?4)) > 0)
-    AND ${filter.sql}
-    ORDER BY kind DESC, ${order}, id LIMIT 51 OFFSET ?3`).bind(id, code, offset, query, ...filter.values);
+  const hasCriteria = Boolean(query || filter.sql !== "1");
+  const recursive = url.searchParams.get("recursive") === "1" && hasCriteria;
+  const entriesSql = recursive
+    ? `WITH RECURSIVE scope_folders(id) AS (
+        SELECT id FROM entries WHERE id = ?1 AND kind = 'folder' AND deleted_at IS NULL AND ${hasSharedAncestor("?1", "?2")}
+        UNION
+        SELECT e.id FROM entries e JOIN scope_folders s ON e.parent_id = s.id
+        WHERE e.kind = 'folder' AND e.deleted_at IS NULL
+      )
+      SELECT id, kind, name, mime, size, image_host, created_at FROM entries
+      WHERE parent_id IN (SELECT id FROM scope_folders) AND deleted_at IS NULL
+      AND (?4 = '' OR instr(lower(name), lower(?4)) > 0)
+      AND ${filter.sql}
+      ORDER BY kind DESC, ${order}, id LIMIT 51 OFFSET ?3`
+    : `SELECT id, kind, name, mime, size, image_host, created_at FROM entries
+      WHERE parent_id = ?1 AND deleted_at IS NULL AND ${hasSharedAncestor("?1", "?2")}
+      AND (?4 = '' OR instr(lower(name), lower(?4)) > 0)
+      AND ${filter.sql}
+      ORDER BY kind DESC, ${order}, id LIMIT 51 OFFSET ?3`;
+  const entriesQuery = db.prepare(entriesSql).bind(id, code, offset, query, ...filter.values);
   if (url.searchParams.get("tree") === "0") {
     const { results } = await entriesQuery.all();
     const entries = await addFolderEntryCodes(db, results.slice(0, 50), code);
