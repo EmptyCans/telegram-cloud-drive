@@ -3,7 +3,7 @@ import { previewType } from "./media-types.js";
 import { clearCoverCache, observeCovers } from "./media-covers.js";
 import { fileIcon } from "./file-icons.js";
 import { clearLocalizedValue, localizeDrive, localizeValue, translate } from "./drive-i18n.js";
-import { formatEntryDate, entryExtension, formatEntryKind, formatEntrySize, populateDisplayName, bindListActionsSync, createScrollLineBox } from "./entry-format.js";
+import { formatEntryDate, entryExtension, formatEntryKind, formatEntrySize, populateDisplayName, bindListActionsSync, bindMiddleElidedPaths, createScrollLineBox } from "./entry-format.js";
 import { bindViewSwitch } from "./view-switch.js";
 import { createUploadFeedback, droppedItems, pastedFiles, selectedDirectoryItems, uploadDirectories, uploadFile } from "./uploads.js";
 import { bindImageApiBar, bindWebpToggle, compressImageForUpload, copyLinkText, directImageAddress, formatImageLinks, isHostableImageFile } from "./image-bed.js";
@@ -156,6 +156,7 @@ const syncAdminListColumns = bindListActionsSync(
   ":scope > li > .actions",
   ["复制直链", "下载"]
 );
+const syncLinkPaths = bindMiddleElidedPaths($("links-list"), ".link-file-path");
 const entryDragType = "application/x-cloud-drive-entry";
 bindViewSwitch($("entry-view-switch"), "cloud-drive-entry-view", "list", (view) => {
   const grid = view === "grid";
@@ -353,9 +354,9 @@ async function loggedIn(optimistic = false) {
   try {
     if (view === "links") {
       linksPage = 0;
-      await Promise.all([loadFolderTree(), refreshLinks()]);
+      await refreshLinks(loadFolderTree());
     } else if (view === "tokens") {
-      await Promise.all([loadFolderTree(), refreshTokens()]);
+      await refreshTokens(loadFolderTree());
     } else if (route.folderId) {
       await loadFolderTree();
       const restored = folderPath(route.folderId);
@@ -984,6 +985,8 @@ function renderFilteredLinks() {
     const fullPath = "/" + [...folderPath(item.parent_id).map(({ name }) => name), item.name].join("/");
     const name = button(fullPath, () => jumpToShareItem(item));
     name.className = "link-file-path";
+    name.dataset.fullPath = fullPath;
+    name.dataset.highlight = q;
     localizeValue(name, () => translate("定位到 {path}", { path: fullPath }), "title");
     const status = document.createElement("small");
     localizeValue(status, () => translate(
@@ -1024,11 +1027,15 @@ function renderFilteredLinks() {
     return row;
   }));
   $("links-empty").hidden = filtered.length > 0;
+  syncLinkPaths();
 }
 
-async function refreshLinks() {
+async function refreshLinks(folderTree = null) {
   const sequence = ++linksListing;
-  const { links, hasMore } = await api("/api/links?offset=" + linksPage * pageSize);
+  const [{ links, hasMore }] = await Promise.all([
+    api("/api/links?offset=" + linksPage * pageSize),
+    folderTree
+  ]);
   if (sequence !== linksListing) return;
   if (!links.length && linksPage > 0) {
     linksPage -= 1;
@@ -1067,7 +1074,7 @@ $("links-purge-expired")?.addEventListener("click", action(async () => {
     if (purgeBtn) purgeBtn.disabled = false;
   }
   notice(translate("已清理 {count} 条过期链接", { count: cleared }), "info");
-  await Promise.all([loadFolderTree(), refreshLinks()]);
+  await refreshLinks(loadFolderTree());
 }));
 
 function showTokenSecret(secret, headingKey) {
@@ -1113,11 +1120,14 @@ function openTokenDialog(record = null) {
   $("token-dialog").showModal();
 }
 
-async function refreshTokens() {
+async function refreshTokens(folderTree = null) {
   const sequence = ++tokensListing;
   const endpointEl = $("webdav-endpoint-url");
   if (endpointEl) endpointEl.textContent = `${location.origin}/dav`;
-  const { tokens, today_utc: todayUtc } = await api("/api/tokens");
+  const [{ tokens, today_utc: todayUtc }] = await Promise.all([
+    api("/api/tokens"),
+    folderTree
+  ]);
   if (sequence !== tokensListing) return;
   tokenRecords = tokens;
   const countEl = $("tokens-count");
@@ -1282,9 +1292,9 @@ async function showWorkspaceView({ fromHistory = false, forceRefresh = false } =
   syncWorkspaceNav(view);
   if (view === "links") {
     linksPage = 0;
-    await Promise.all([loadFolderTree(), refreshLinks()]);
+    await refreshLinks(loadFolderTree());
   } else if (view === "tokens") {
-    await Promise.all([loadFolderTree(), refreshTokens()]);
+    await refreshTokens(loadFolderTree());
   } else {
     let folderChanged = false;
     if (fromHistory && route.folderId !== currentFolder()) {
@@ -1509,7 +1519,7 @@ function renderItem(item, entries) {
   open.className = "entry-title";
   open.setAttribute("aria-label", item.name);
   open.title = item.name;
-  populateDisplayName(open, item.name, folder);
+  populateDisplayName(open, item.name, folder, query);
   const title = document.createElement("div");
   title.className = "entry-title-wrap";
   title.append(open);
@@ -1571,10 +1581,13 @@ function renderItem(item, entries) {
     localizeValue(date, () => formatEntryDate(item.created_at));
     statsRow.append(date);
   }
-  for (const label of item.tags) {
+  const orderedTags = tag
+    ? [...item.tags].sort((a, b) => Number(b.toLowerCase() === tag.toLowerCase()) - Number(a.toLowerCase() === tag.toLowerCase()))
+    : item.tags;
+  for (const label of orderedTags) {
     const chip = document.createElement("small");
     chip.textContent = label;
-    chip.className = "tag";
+    chip.className = "tag" + (tag && label.toLowerCase() === tag.toLowerCase() ? " is-match" : "");
     tagsRow.append(chip);
   }
   meta.append(createScrollLineBox(statsRow, "entry-stats-box"));

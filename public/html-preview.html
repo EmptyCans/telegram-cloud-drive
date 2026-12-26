@@ -7,67 +7,23 @@
   <meta name="referrer" content="same-origin">
   <title>文件预览</title>
   <link rel="icon" type="image/svg+xml" href="/logo.svg">
-  <link rel="stylesheet" href="/style.css?v=20261226-27">
+  <link rel="stylesheet" href="/style.css?v=20261226-32">
   <script type="importmap">{"imports":{"/drive-i18n.js":"/drive-i18n.js?v=20261226-23"}}</script>
   <link rel="modulepreload" href="/drive-i18n.js?v=20261226-23">
   <link rel="modulepreload" href="/media-types.js">
   <style>
-    body.preview-standalone { display: flex; flex-direction: column; min-height: 100dvh; }
-    body.embedded-preview { background: var(--list-heading); min-height: 100dvh; }
-    .preview-topbar {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      padding: 10px clamp(16px, 3vw, 32px);
-      border-bottom: 1px solid var(--border);
-      background: var(--surface);
-    }
-    .preview-topbar-lead {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      min-width: 0;
-    }
-    .preview-topbar-lead .brand-mark { width: 32px; height: 32px; border-radius: 8px; }
-    .preview-topbar-title {
-      min-width: 0;
-      margin: 0;
-      font-size: 16px;
-      font-weight: 700;
-      letter-spacing: -0.015em;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-    .preview-topbar-actions { display: flex; align-items: center; gap: 8px; flex: none; }
-    .preview-topbar-actions a {
-      display: inline-flex;
-      align-items: center;
-      min-height: 34px;
-      padding: 5px 12px;
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      background: var(--surface);
-      color: var(--text);
-      font-size: 13px;
-      font-weight: 600;
-      text-decoration: none;
-    }
-    .preview-topbar-actions a:hover { border-color: var(--hover-border); background: var(--hover); }
-    .preview-topbar-actions a.primary-link { color: #ffffff; background: var(--primary); border-color: var(--primary); }
-    .preview-topbar-actions a.primary-link:hover { background: var(--primary-hover); border-color: var(--primary-hover); }
+    body.preview-standalone { display: flex; flex-direction: column; min-height: 100dvh; background: var(--surface); }
+    body.embedded-preview { display: flex; flex-direction: column; background: var(--list-heading); min-height: 100dvh; }
     .preview-status-wrap:not([hidden]) {
       display: grid;
       place-content: center;
       justify-items: center;
       gap: 14px;
       flex: 1;
-      min-height: 100%;
+      min-height: 100dvh;
       padding: 24px;
       text-align: center;
     }
-    .embedded-preview .preview-status-wrap:not([hidden]) { min-height: 100dvh; }
     .preview-status-pill {
       display: inline-flex;
       align-items: flex-start;
@@ -102,17 +58,14 @@
       text-decoration: none;
     }
     .preview-error-actions a:hover { border-color: var(--hover-border); background: var(--hover); }
-    .plain-text-preview { margin: 0; padding: clamp(16px, 4vw, 40px); white-space: pre-wrap; overflow-wrap: anywhere; font: 14px/1.65 ui-monospace, "Cascadia Mono", SFMono-Regular, Consolas, monospace; }
-    iframe:not([hidden]) { display: block; width: 100%; flex: 1; min-height: calc(100dvh - 58px); border: 0; background: white; }
-    .embedded-preview iframe:not([hidden]) { height: 100dvh; min-height: 100dvh; }
+    .plain-text-preview { width: 100%; min-height: 100dvh; margin: 0; padding: clamp(16px, 4vw, 40px); box-sizing: border-box; white-space: pre-wrap; overflow-wrap: anywhere; font: 14px/1.65 ui-monospace, "Cascadia Mono", SFMono-Regular, Consolas, monospace; }
+    iframe:not([hidden]) { display: block; width: 100%; height: 100dvh; min-height: 100dvh; border: 0; background: white; }
     iframe.rendered-document:not([hidden]) { background: Canvas; }
-    .shared-media-player { display: block; width: min(100% - 32px, 960px); max-height: calc(100dvh - 96px); margin: 20px auto; object-fit: contain; }
-    audio.shared-media-player { width: min(100% - 32px, 520px); }
-    .embedded-preview img.shared-media-player { width: 100%; height: 100dvh; max-height: none; margin: 0; }
-    .embedded-preview video.shared-video-full { width: 100%; height: 100dvh; max-height: none; margin: 0; background: #000; }
-    video.shared-video-full { background: #000; }
-    .workbook-preview { display: flex; flex-direction: column; flex: 1; min-height: 0; }
-    .embedded-preview .workbook-preview { height: 100dvh; }
+    img.shared-media-player { display: block; max-width: 100vw; max-height: 100dvh; width: auto; height: auto; margin: auto; object-fit: contain; }
+    audio.shared-media-player { display: block; width: min(100% - 32px, 520px); margin: auto; }
+    .embedded-preview img.shared-media-player { width: 100%; height: 100dvh; max-width: none; max-height: none; margin: 0; }
+    video.shared-video-full { display: block; width: 100%; height: 100dvh; max-height: none; margin: 0; background: #000; object-fit: contain; }
+    .workbook-preview { display: flex; flex-direction: column; width: 100%; height: 100dvh; min-height: 0; }
     .workbook-toolbar { padding: 12px 16px; border-bottom: 1px solid var(--border); background: var(--surface); }
     .workbook-toolbar span { color: var(--muted); font-size: 13px; }
     .workbook-grid { flex: 1; min-height: 0; overflow: auto; }
@@ -132,21 +85,9 @@
     .workbook-pictures img { display: block; width: 100%; max-width: 100%; }
     :is(.workbook-pictures, .workbook-picture-layer) figure span { position: absolute; display: grid; place-items: center; color: #171717; font-size: clamp(10px, 2cqw, 24px); font-weight: 700; }
   </style>
-  <script type="module" src="/html-preview.js"></script>
+  <script type="module" src="/html-preview.js?v=20261226-34"></script>
 </head>
 <body>
-  <header id="preview-topbar" class="preview-topbar" hidden>
-    <div class="preview-topbar-lead">
-      <a class="brand-link" href="/" aria-label="返回首页">
-        <img class="brand-mark" src="/logo.svg" alt="" width="32" height="32">
-      </a>
-      <h1 id="preview-file-title" class="preview-topbar-title">文件预览</h1>
-    </div>
-    <div class="preview-topbar-actions">
-      <a id="preview-file-download" class="primary-link" href="#" hidden>下载原文件</a>
-      <a href="/">返回首页</a>
-    </div>
-  </header>
   <div id="preview-status-wrap" class="preview-status-wrap">
     <div class="preview-status-pill">
       <span id="preview-status-icon" class="preview-status-icon" hidden aria-hidden="true">

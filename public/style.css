@@ -1813,6 +1813,20 @@ textarea.note-popover-body:focus {
   font-size: 11px;
   font-weight: 500;
 }
+.tag.is-match {
+  background: var(--accent-soft);
+  border-color: var(--notice-border);
+  color: var(--accent-strong);
+  font-weight: 600;
+}
+mark.search-hit {
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  padding: 0 2px;
+  border-radius: 3px;
+  font-weight: 650;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent);
+}
 .sharing-badge {
   flex: none;
   padding: 1px 7px;
@@ -1875,7 +1889,8 @@ textarea.note-popover-body:focus {
   transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
 }
 @media (hover: hover) and (pointer: fine) {
-  :is(#entries, #public-shares, #inbox-entries):not(.entries-grid) > li:not(:hover):not(:focus-within) .actions > :is(button, details > summary) {
+  :is(#entries, #public-shares, #inbox-entries):not(.entries-grid) > li:not(:hover):not(:focus-within) .actions > :is(button, details > summary),
+  .links-list > li:not(:hover):not(:focus-within) .links-actions > :is(button, details > summary) {
     border-color: transparent;
     background: transparent;
     color: var(--muted);
@@ -2046,31 +2061,62 @@ textarea.note-popover-body:focus {
 .links-list { list-style: none; margin: 0; padding: 0; border-bottom: 1px solid var(--border); }
 .links-list li {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 12px;
+  gap: 16px;
+  padding: 11px 12px;
   border-top: 1px solid var(--border-subtle);
   transition: background-color 120ms ease;
 }
 .links-list li:first-child { border-top: 0; }
 .links-list li:hover { background: var(--row-hover); }
-.links-list li > div:first-child { min-width: 0; overflow-wrap: anywhere; }
-.links-list small { display: block; margin-top: 3px; }
+.links-list li > div:first-child {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  overflow: hidden;
+}
+.links-list small {
+  display: block;
+  max-width: 100%;
+  margin-top: 3px;
+  color: var(--muted);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .link-file-path {
+  display: block;
+  max-width: 100%;
   border: 0;
   background: transparent;
   padding: 0;
-  color: var(--accent-strong);
+  color: var(--text);
+  font-size: 13.5px;
   font-weight: 600;
+  line-height: 1.4;
   text-align: left;
-  white-space: normal;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
-.link-file-path:hover { background: transparent; text-decoration: underline; text-underline-offset: 3px; }
+.link-file-path:hover {
+  background: transparent;
+  color: var(--accent-strong);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
 .links-actions { flex: none; gap: 6px; }
 .links-actions button, .links-actions summary { padding: 5px 10px; font-size: 12.5px; }
+@media (max-width: 520px) {
+  .links-list li { flex-wrap: wrap; gap: 8px; }
+  .links-list li > div:first-child { flex: 1 1 100%; }
+  .links-actions { margin-left: auto; }
+}
 #links-pagination { justify-content: flex-end; margin-top: 14px; font-variant-numeric: tabular-nums; }
 #share-description { margin-top: 10px; line-height: 1.55; }
 

@@ -240,7 +240,7 @@ function renderEntry(item) {
     }
   }
   if (isImageHost) open.dataset.noShareMenu = "1";
-  populateDisplayName(open, item.name, isFolder);
+  populateDisplayName(open, item.name, isFolder, query);
   if (!isFolder) {
     open.addEventListener("click", (event) => {
       if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;

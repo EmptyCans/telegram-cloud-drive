@@ -45,22 +45,66 @@ export function splitDisplayName(name, isFolder = false) {
   };
 }
 
-export function populateDisplayName(target, name, isFolder = false) {
+export function renderHighlightedText(target, text, query = "") {
+  const value = String(text ?? "");
+  const q = String(query ?? "").trim();
+  if (target.dataset.renderedText === value && target.dataset.renderedQuery === q) return;
+  target.dataset.renderedText = value;
+  target.dataset.renderedQuery = q;
+  if (!q) {
+    target.textContent = value;
+    return;
+  }
+  const lower = value.toLowerCase();
+  const lowerQ = q.toLowerCase();
+  const frag = document.createDocumentFragment();
+  let pos = 0;
+  let found = false;
+  while (pos < value.length) {
+    const idx = lower.indexOf(lowerQ, pos);
+    if (idx === -1) break;
+    found = true;
+    if (idx > pos) frag.append(value.slice(pos, idx));
+    const mark = document.createElement("mark");
+    mark.className = "search-hit";
+    mark.textContent = value.slice(idx, idx + q.length);
+    frag.append(mark);
+    pos = idx + q.length;
+  }
+  if (!found) {
+    target.textContent = value;
+    return;
+  }
+  if (pos < value.length) frag.append(value.slice(pos));
+  target.replaceChildren(frag);
+}
+
+export function populateDisplayName(target, name, isFolder = false, highlight = "") {
+  const value = String(name ?? "");
+  const hl = String(highlight ?? "").trim();
   const wrap = document.createElement("span");
   wrap.className = "entry-title-text";
-  wrap.dataset.fullName = String(name ?? "");
+  wrap.dataset.fullName = value;
   wrap.dataset.isFolder = isFolder ? "1" : "0";
-  const { start, end } = splitDisplayName(name, isFolder);
+  wrap.dataset.highlight = hl;
+  const { start, end } = splitDisplayName(value, isFolder);
   const startNode = document.createElement("span");
   startNode.className = "entry-name-start";
   startNode.dataset.rawStart = start;
-  startNode.textContent = start;
   wrap.append(startNode);
+  let endNode = null;
   if (end) {
-    const endNode = document.createElement("span");
+    endNode = document.createElement("span");
     endNode.className = "entry-name-end";
+    endNode.dataset.rawEnd = end;
     endNode.textContent = end;
     wrap.append(endNode);
+  }
+  if (hl && value.toLowerCase().includes(hl.toLowerCase())) {
+    renderHighlightedText(startNode, value, hl);
+    if (endNode) endNode.hidden = true;
+  } else {
+    startNode.textContent = start;
   }
   target.replaceChildren(wrap);
 }
@@ -75,6 +119,248 @@ function getMeasureContext(element) {
   const font = style.font || `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
   if (measureCtx.font !== font) measureCtx.font = font;
   return measureCtx;
+}
+
+function fitPrefix(ctx, text, budget) {
+  if (budget <= 0) return "";
+  const chars = Array.from(text);
+  let lo = 0;
+  let hi = chars.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (ctx.measureText(chars.slice(0, mid).join("")).width <= budget) lo = mid;
+    else hi = mid - 1;
+  }
+  return chars.slice(0, lo).join("").trimEnd();
+}
+
+function fitSuffix(ctx, text, budget) {
+  if (budget <= 0) return "";
+  const chars = Array.from(text);
+  let lo = 0;
+  let hi = chars.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (ctx.measureText(chars.slice(chars.length - mid).join("")).width <= budget) lo = mid;
+    else hi = mid - 1;
+  }
+  return chars.slice(chars.length - lo).join("").trimStart();
+}
+
+export function fitMiddleElidedPath(ctx, fullPath, maxWidth) {
+  const value = String(fullPath ?? "");
+  if (!value || maxWidth <= 24 || ctx.measureText(value).width <= maxWidth) return value;
+  const segments = value.replace(/^\/+/, "").split("/").filter(Boolean);
+  if (segments.length >= 3) {
+    const outer = "/" + segments[0] + "/…/" + segments[segments.length - 1];
+    if (ctx.measureText(outer).width <= maxWidth) {
+      let left = 1;
+      let right = 1;
+      let best = outer;
+      let preferRight = true;
+      while (left + right < segments.length - 1) {
+        const nextL = preferRight ? left : left + 1;
+        const nextR = preferRight ? right + 1 : right;
+        const candidate = "/" + segments.slice(0, nextL).join("/") + "/…/" + segments.slice(segments.length - nextR).join("/");
+        if (ctx.measureText(candidate).width <= maxWidth) {
+          left = nextL;
+          right = nextR;
+          best = candidate;
+          preferRight = !preferRight;
+          continue;
+        }
+        const altL = preferRight ? left + 1 : left;
+        const altR = preferRight ? right : right + 1;
+        const alt = "/" + segments.slice(0, altL).join("/") + "/…/" + segments.slice(segments.length - altR).join("/");
+        if (ctx.measureText(alt).width <= maxWidth) {
+          left = altL;
+          right = altR;
+          best = alt;
+          continue;
+        }
+        break;
+      }
+      return best;
+    }
+  }
+  if (segments.length >= 2) {
+    const first = "/" + segments[0];
+    const last = segments[segments.length - 1];
+    const lastTail = "…/" + last;
+    if (ctx.measureText(lastTail).width <= maxWidth * 0.62) {
+      const prefix = fitPrefix(ctx, first, maxWidth - ctx.measureText(lastTail).width);
+      return (prefix || "/") + lastTail;
+    }
+    const firstHead = first + "/…";
+    if (ctx.measureText(firstHead).width <= maxWidth * 0.48) {
+      const suffix = fitSuffix(ctx, last, maxWidth - ctx.measureText(firstHead).width);
+      return firstHead + suffix;
+    }
+    const sep = "…/…";
+    const avail = maxWidth - ctx.measureText(sep).width;
+    if (avail > 16) {
+      const leftBudget = Math.floor(avail * 0.46);
+      const rightBudget = avail - leftBudget;
+      return (fitPrefix(ctx, first, leftBudget) || "/") + sep + fitSuffix(ctx, last, rightBudget);
+    }
+  }
+  const sep = "…";
+  const avail = maxWidth - ctx.measureText(sep).width;
+  if (avail <= 8) return sep;
+  const leftBudget = Math.floor(avail * 0.46);
+  const rightBudget = avail - leftBudget;
+  return fitPrefix(ctx, value, leftBudget) + sep + fitSuffix(ctx, value, rightBudget);
+}
+
+function hasSafeMatchInText(displayText, fullText, query) {
+  const q = String(query ?? "").trim().toLowerCase();
+  if (!q) return true;
+  if (displayText === fullText) return true;
+  const fullLower = String(fullText ?? "").toLowerCase();
+  const dispLower = String(displayText ?? "").toLowerCase();
+  const fullIdx = fullLower.indexOf(q);
+  if (fullIdx === -1) return true;
+  const dispIdx = dispLower.indexOf(q);
+  if (dispIdx === -1) return false;
+  if (fullIdx > 0) {
+    const leftWindow = displayText.slice(Math.max(0, dispIdx - 2), dispIdx);
+    if (!leftWindow || leftWindow.includes("…")) return false;
+  }
+  if (fullIdx + q.length < fullText.length) {
+    const rightStart = dispIdx + q.length;
+    const rightWindow = displayText.slice(rightStart, rightStart + 2);
+    if (!rightWindow || rightWindow.includes("…")) return false;
+  }
+  return true;
+}
+
+export function fitMatchPreservingText(ctx, text, query, maxWidth) {
+  const value = String(text ?? "");
+  const q = String(query ?? "").trim();
+  if (!value || !q || maxWidth <= 24 || ctx.measureText(value).width <= maxWidth) return value;
+  const lower = value.toLowerCase();
+  const idx = lower.indexOf(q.toLowerCase());
+  if (idx === -1) return value;
+  const matchText = value.slice(idx, idx + q.length);
+  const before = value.slice(0, idx);
+  const after = value.slice(idx + q.length);
+  const ell = "…";
+  const ellW = ctx.measureText(ell).width;
+  const matchW = ctx.measureText(matchText).width;
+  if (matchW >= maxWidth) {
+    return fitPrefix(ctx, matchText, Math.max(0, maxWidth - ellW)) + ell;
+  }
+
+  // Build left & right safety buffer around the matched keyword (up to ~44px / 3-6 chars per side)
+  const rawRem = maxWidth - matchW;
+  const maxCtxPerSide = Math.min(44, Math.max(16, Math.floor(rawRem * 0.22)));
+  let leftCtx = before ? fitSuffix(ctx, before, maxCtxPerSide) : "";
+  let rightCtx = after ? fitPrefix(ctx, after, maxCtxPerSide) : "";
+  let core = leftCtx + matchText + rightCtx;
+  if (ctx.measureText(core).width > maxWidth) {
+    const sideBudget = Math.max(0, Math.floor((maxWidth - matchW - 2 * ellW) / 2));
+    leftCtx = before && sideBudget > 0 ? fitSuffix(ctx, before, sideBudget) : "";
+    rightCtx = after && sideBudget > 0 ? fitPrefix(ctx, after, sideBudget) : "";
+    core = leftCtx + matchText + rightCtx;
+    if (ctx.measureText(core).width > maxWidth) {
+      leftCtx = "";
+      rightCtx = "";
+      core = matchText;
+    }
+  }
+
+  const beforeRest = leftCtx ? before.slice(0, before.length - leftCtx.length) : before;
+  const afterRest = rightCtx ? after.slice(rightCtx.length) : after;
+  const coreW = ctx.measureText(core).width;
+  const rem = maxWidth - coreW;
+  const beforeRestW = beforeRest ? ctx.measureText(beforeRest).width : 0;
+  const afterRestW = afterRest ? ctx.measureText(afterRest).width : 0;
+  const minStartW = beforeRest ? Math.min(beforeRestW, 38) : 0;
+  const minEndW = afterRest ? Math.min(afterRestW, 30) : 0;
+
+  if (!beforeRest && !afterRest) return value;
+
+  if (!beforeRest) {
+    if (rem >= afterRestW) return value;
+    if (rem >= minEndW + ellW) return core + ell + fitSuffix(ctx, afterRest, rem - ellW);
+    return rem >= ellW ? core + ell : core;
+  }
+  if (!afterRest) {
+    if (rem >= beforeRestW) return value;
+    if (rem >= minStartW + ellW) return fitPrefix(ctx, beforeRest, rem - ellW) + ell + core;
+    return rem >= ellW ? ell + core : core;
+  }
+
+  // Priority: Match + Safety Buffer (P1) > Start (P2) > End (P3)
+  if (beforeRestW <= rem) {
+    const tailRem = rem - beforeRestW;
+    if (tailRem >= afterRestW) return value;
+    if (tailRem >= minEndW + ellW) {
+      return beforeRest + core + ell + fitSuffix(ctx, afterRest, tailRem - ellW);
+    }
+    return tailRem >= ellW ? beforeRest + core + ell : beforeRest + core;
+  }
+
+  if (rem >= minStartW + ellW + afterRestW) {
+    return fitPrefix(ctx, beforeRest, rem - ellW - afterRestW) + ell + core + afterRest;
+  }
+  if (rem >= minStartW + minEndW + 2 * ellW) {
+    const avail = rem - 2 * ellW;
+    let startBudget = Math.min(beforeRestW, Math.max(minStartW, Math.floor(avail * 0.58)));
+    let endBudget = Math.min(afterRestW, avail - startBudget);
+    if (endBudget < minEndW) {
+      endBudget = minEndW;
+      startBudget = Math.max(minStartW, avail - endBudget);
+    }
+    return fitPrefix(ctx, beforeRest, startBudget) + ell + core + ell + fitSuffix(ctx, afterRest, endBudget);
+  }
+  if (rem >= minStartW + ellW) {
+    const canTrailEll = rem - 2 * ellW >= minStartW;
+    const startPart = fitPrefix(ctx, beforeRest, rem - (canTrailEll ? 2 * ellW : ellW));
+    return startPart + ell + core + (canTrailEll ? ell : "");
+  }
+  if (rem >= 2 * ellW) return ell + core + ell;
+  return rem >= ellW ? ell + core : core;
+}
+
+export function bindMiddleElidedPaths(list, selector) {
+  if (!list) return () => {};
+  let scheduled = 0;
+
+  function measure() {
+    scheduled = 0;
+    if (!list.isConnected || list.offsetWidth === 0) return;
+    const nodes = list.querySelectorAll(selector);
+    if (!nodes.length) return;
+    const ctx = getMeasureContext(nodes[0]);
+    if (!ctx) return;
+    for (const node of nodes) {
+      const fullPath = node.dataset.fullPath;
+      if (!fullPath) continue;
+      const box = node.parentElement;
+      const maxWidth = box ? Math.floor(box.clientWidth) - 2 : 0;
+      if (maxWidth <= 24) continue;
+      const hl = (node.dataset.highlight ?? "").trim();
+      const budget = hl ? Math.max(24, maxWidth - 6) : maxWidth;
+      let nextText = fitMiddleElidedPath(ctx, fullPath, budget);
+      if (hl && fullPath.toLowerCase().includes(hl.toLowerCase()) && !hasSafeMatchInText(nextText, fullPath, hl)) {
+        nextText = fitMatchPreservingText(ctx, fullPath, hl, budget);
+      }
+      renderHighlightedText(node, nextText, hl);
+    }
+  }
+
+  function schedule() {
+    if (scheduled) cancelAnimationFrame(scheduled);
+    scheduled = requestAnimationFrame(measure);
+  }
+
+  if (typeof ResizeObserver !== "undefined") {
+    const observer = new ResizeObserver(schedule);
+    observer.observe(list);
+  }
+  document.fonts?.ready?.then(schedule);
+  return schedule;
 }
 
 function fitMiddleTruncatedText(ctx, fullName, rawStart, endText, maxWidth) {
@@ -126,14 +412,32 @@ let listMaxWidth = 480;
     const endNode = startNode?.nextElementSibling;
     const rawStart = startNode?.dataset?.rawStart;
     if (!startNode || rawStart === undefined) continue;
+    const fullName = wrap.dataset.fullName ?? "";
+    const rawEnd = endNode?.dataset?.rawEnd ?? endNode?.textContent ?? "";
+    const hl = (wrap.dataset.highlight ?? "").trim();
     let maxNameWidth = listMaxWidth;
     if (isAdminGrid) {
       const slot = wrap.closest(".entry-title-wrap");
       const slotWidth = slot ? Math.floor(slot.getBoundingClientRect().width) : 0;
       maxNameWidth = slotWidth > 20 ? slotWidth : 150;
     }
-    const nextStart = fitMiddleTruncatedText(ctx, wrap.dataset.fullName ?? "", rawStart, endNode?.textContent ?? "", maxNameWidth);
-    if (startNode.textContent !== nextStart) startNode.textContent = nextStart;
+    const hasMatch = Boolean(hl && fullName.toLowerCase().includes(hl.toLowerCase()));
+    const budget = hasMatch ? Math.max(24, maxNameWidth - 6) : maxNameWidth;
+    const defaultStart = fitMiddleTruncatedText(ctx, fullName, rawStart, rawEnd, budget);
+    if (hasMatch) {
+      let displayText = defaultStart + rawEnd;
+      if (!hasSafeMatchInText(displayText, fullName, hl)) {
+        displayText = fitMatchPreservingText(ctx, fullName, hl, budget);
+      }
+      if (endNode) endNode.hidden = true;
+      renderHighlightedText(startNode, displayText, hl);
+    } else {
+      if (endNode) {
+        endNode.hidden = false;
+        if (endNode.textContent !== rawEnd) endNode.textContent = rawEnd;
+      }
+      renderHighlightedText(startNode, defaultStart, "");
+    }
   }
 }
 

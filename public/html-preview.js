@@ -1,22 +1,14 @@
 import { isRenderedDocument, isWorkbookPreview, previewType } from "./media-types.js";
-import { clearLocalizedValue, localizeDrive, localizeValue, translate } from "./drive-i18n.js";
+import { localizeDrive, localizeValue, translate } from "./drive-i18n.js";
 
 const statusWrap = document.getElementById("preview-status-wrap");
 const status = document.getElementById("status");
 const errorActions = document.getElementById("preview-error-actions");
-const topbar = document.getElementById("preview-topbar");
-const fileTitle = document.getElementById("preview-file-title");
-const topDownload = document.getElementById("preview-file-download");
 const frame = document.querySelector("iframe");
 localizeDrive();
 const embedded = window.parent !== window;
 const downloadTimeout = AbortSignal.timeout(30000);
-if (embedded) {
-  document.body.classList.add("embedded-preview");
-} else {
-  document.body.classList.add("preview-standalone");
-  topbar.hidden = false;
-}
+document.body.classList.add(embedded ? "embedded-preview" : "preview-standalone");
 localizeValue(status, () => translate("正在加载预览…"));
 
 function showStatusContainer(visible) {
@@ -82,15 +74,6 @@ async function loadPreview() {
   const filename = response.headers.get("Content-Disposition")?.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
   const name = filename ? decodeURIComponent(filename) : translate("文件");
   document.title = name;
-  if (!embedded) {
-    clearLocalizedValue(fileTitle);
-    fileTitle.textContent = name;
-    if (publicAccess) {
-      topDownload.href = path;
-      topDownload.download = name;
-      topDownload.hidden = false;
-    }
-  }
   const type = previewType({ name, mime: response.headers.get("X-File-Mime") });
   if (!type) {
     await response.body?.cancel();
@@ -123,11 +106,6 @@ async function loadPreview() {
   }
   const blob = await response.blob();
   const previewObjectUrl = URL.createObjectURL(blob.slice(0, blob.size, type));
-  if (!embedded && topDownload.hidden) {
-    topDownload.href = previewObjectUrl;
-    topDownload.download = name;
-    topDownload.hidden = false;
-  }
   if (type === "text/plain") {
     const text = document.createElement("pre");
     text.className = "plain-text-preview";
@@ -209,7 +187,7 @@ loadPreview().catch((error) => {
   if (!embedded) {
     errorActions.replaceChildren();
     if (error.adminLink) addActionLink(errorActions, "/admin", "管理后台");
-    if (topbar.hidden) addActionLink(errorActions, "/", "返回首页");
+    if (error.homeLink) addActionLink(errorActions, "/", "返回首页");
     errorActions.hidden = errorActions.childElementCount === 0;
   }
   showStatusContainer(true);
