@@ -25,14 +25,13 @@ export function entryImageType(item) {
   return hostableImages.has(type) ? type : null;
 }
 
-export function directImageAddress(item, { shareActive = false } = {}) {
+export function directImageAddress(item, { inImageHost = false } = {}) {
+  if (!inImageHost || !item?.image_code) return null;
   const type = entryImageType(item);
   if (!type) return null;
-  const code = item.image_code || (shareActive ? item.share_code : null) || item.folder_file_code;
-  if (!code) return null;
   const ext = mimeExtensions.get(type) ??
     item.name?.match(/\.(jpe?g|png|gif|webp|avif)$/i)?.[1]?.toLowerCase()?.replace("jpeg", "jpg") ?? "png";
-  return `${location.origin}/i/${code}.${ext}`;
+  return `${location.origin}/i/${item.image_code}.${ext}`;
 }
 
 export function formatImageLinks(url, name = "image") {

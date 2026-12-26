@@ -18,7 +18,7 @@ const columns = "id, parent_id, kind, name, mime, size, tags, share_code, share_
 const activeShare = "(share_expires_at IS NULL OR share_expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))";
 const shareDurations = new Set([3600, 86400, 604800, 2592000]);
 const shortSharePath = /^\/s\/([a-zA-Z0-9_-]{12}|[a-f0-9]{18})$/;
-const directImagePath = /^\/i\/([a-zA-Z0-9_-]{12}|[a-f0-9]{18})(?:\.[a-zA-Z0-9]{2,5})?$/;
+const directImagePath = /^\/i\/([a-zA-Z0-9_-]{12})(?:\.[a-zA-Z0-9]{2,5})?$/;
 const shareDownloadPath = /^\/api\/share\/([a-zA-Z0-9_-]{12}|[a-f0-9]{18})\/download$/;
 const inboxPath = /^\/api\/inbox\/([a-zA-Z0-9_-]{12}|[a-f0-9]{18})$/;
 const imageApiPath = /^\/api\/image\/([a-zA-Z0-9_-]{12}|[a-f0-9]{18}|[a-f0-9-]{36})$/;
@@ -668,23 +668,12 @@ async function content(request, db, env, column, id, preview, inboxCode = null, 
 }
 
 async function directImage(request, db, env, code) {
-  let item;
-  if (code.length === 18) {
-    const linked = await activeFolderEntry(db, code);
-    if (linked.kind !== "file") throw new HttpError(404, "图片不存在或外链已失效");
-    item = await db.prepare(
-      "SELECT id, name, mime, size, telegram_file_id FROM entries WHERE id = ? AND kind = 'file' AND deleted_at IS NULL"
-    ).bind(linked.id).first();
-  } else {
-    item = await db.prepare(`SELECT id, name, mime, size, telegram_file_id FROM entries AS item
-      WHERE (image_code = ?1 OR share_code = ?1)
-        AND kind = 'file' AND deleted_at IS NULL
-        AND (
-          (share_code = ?1 AND ${activeShare})
-          OR (item.parent_id IS NOT NULL AND (${hasImageHostAncestor("item.parent_id")} OR ${hasSharedAncestor("item.parent_id")}))
-        )
-      LIMIT 1`).bind(code).first();
-  }
+  const item = await db.prepare(`SELECT id, name, mime, size, telegram_file_id FROM entries AS item
+    WHERE image_code = ?1
+      AND kind = 'file' AND deleted_at IS NULL
+      AND item.parent_id IS NOT NULL
+      AND ${hasImageHostAncestor("item.parent_id")}
+    LIMIT 1`).bind(code).first();
   if (!item) throw new HttpError(404, "图片不存在或外链已失效");
   const type = imageTypes.has(item.mime) ? item.mime : previewType(item);
   if (!imageTypes.has(type)) throw new HttpError(404, "图片不存在或外链已失效");

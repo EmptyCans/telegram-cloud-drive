@@ -122,7 +122,7 @@ function renderEntry(item) {
   const row = document.createElement("li");
   const isFolder = item.kind === "folder";
   const type = previewType(item);
-  const directUrl = isFolder ? null : directImageAddress(item);
+  const directUrl = isFolder ? null : directImageAddress(item, { inImageHost: isImageHost });
   const open = document.createElement("a");
   open.className = "inbox-tile";
   open.title = item.name;
