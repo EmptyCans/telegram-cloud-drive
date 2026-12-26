@@ -479,6 +479,7 @@ async function loadFolder(target = folderCode, offsetPage = 0, historyMode, filt
   modeBadge.hidden = !isImageHost;
   imageHostNotice.hidden = !isImageHost;
   mkdir.hidden = isImageHost;
+  $("inbox-entries").classList.toggle("is-image-host", isImageHost);
   if (data.folders) {
     renderBreadcrumbs(data);
     renderFolderTree(data);
@@ -701,11 +702,16 @@ directoryInput.addEventListener("change", () => {
 });
 mkdir.addEventListener("click", async () => {
   if (navigating) return;
+  const currentTitle = $("inbox-title")?.textContent?.trim();
+  const pathPrefix = currentTitle ? "/" + currentTitle + "/" : "/";
   const name = await promptInput({
     title: translate("新建文件夹"),
-    label: translate("文件夹名称"),
-    placeholder: translate("文件夹名称"),
-    confirmLabel: translate("新建文件夹"),
+    ariaLabel: translate("文件夹名称"),
+    prefix: pathPrefix,
+    prefixIcon: "folder",
+    placeholder: translate("输入新文件夹名称"),
+    confirmLabel: translate("创建"),
+    compact: true,
     validate: (val) => val ? "" : translate("目录名称不能为空。")
   }, translate);
   if (!name) return;

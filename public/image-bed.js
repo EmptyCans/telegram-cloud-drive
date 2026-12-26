@@ -120,17 +120,22 @@ function ensureApiDialog() {
   apiDialog.setAttribute("aria-labelledby", "image-api-dialog-title");
 
   const header = document.createElement("div");
-  header.className = "toolbar";
+  header.className = "dialog-head";
   const title = document.createElement("h2");
   title.id = "image-api-dialog-title";
-  const closeBtn = document.createElement("button");
-  closeBtn.type = "button";
-  localizeValue(closeBtn, () => translate("关闭"));
-  closeBtn.addEventListener("click", () => apiDialog.close());
-  header.append(title, closeBtn);
+  const closeIconBtn = document.createElement("button");
+  closeIconBtn.type = "button";
+  closeIconBtn.className = "dialog-close";
+  closeIconBtn.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>';
+  localizeValue(closeIconBtn, () => translate("关闭"), "@aria-label");
+  closeIconBtn.addEventListener("click", () => apiDialog.close());
+  header.append(title, closeIconBtn);
+
+  const body = document.createElement("div");
+  body.className = "dialog-body";
 
   const note = document.createElement("p");
-  note.className = "image-api-dialog-note";
+  note.className = "dialog-callout";
 
   const urlBlock = document.createElement("div");
   urlBlock.className = "image-api-section";
@@ -172,7 +177,22 @@ function ensureApiDialog() {
   curlPre.className = "image-api-code";
   curlBlock.append(curlHead, curlPre);
 
-  apiDialog.append(header, note, urlBlock, picgoBlock, curlBlock);
+  const foot = document.createElement("div");
+  foot.className = "dialog-foot";
+  const kbdHint = document.createElement("span");
+  kbdHint.className = "dialog-kbd-hint";
+  localizeValue(kbdHint, () => translate("按 Esc 关闭"));
+  const footBtns = document.createElement("div");
+  footBtns.className = "dialog-foot-btns";
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  localizeValue(closeBtn, () => translate("关闭"));
+  closeBtn.addEventListener("click", () => apiDialog.close());
+  footBtns.append(closeBtn);
+  foot.append(kbdHint, footBtns);
+
+  body.append(note, urlBlock, picgoBlock, curlBlock);
+  apiDialog.append(header, body, foot);
   apiDialog.addEventListener("click", (event) => {
     if (event.target === apiDialog) apiDialog.close();
   });

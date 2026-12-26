@@ -289,6 +289,34 @@ function runDialog(build, fallbackValue = null) {
   });
 }
 
+function createDialogChrome(titleText, onClose, translate) {
+  const head = document.createElement("div");
+  head.className = "dialog-head";
+  const heading = document.createElement("h2");
+  heading.textContent = titleText;
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.className = "dialog-close";
+  closeBtn.setAttribute("aria-label", translate("关闭"));
+  closeBtn.append(createCloseIcon(14));
+  closeBtn.addEventListener("click", onClose);
+  head.append(heading, closeBtn);
+
+  const body = document.createElement("div");
+  body.className = "dialog-body";
+
+  const foot = document.createElement("div");
+  foot.className = "dialog-foot";
+  const kbdHint = document.createElement("span");
+  kbdHint.className = "dialog-kbd-hint";
+  kbdHint.textContent = translate("按 Esc 关闭");
+  const footBtns = document.createElement("div");
+  footBtns.className = "dialog-foot-btns";
+  foot.append(kbdHint, footBtns);
+
+  return { head, heading, body, foot, footBtns };
+}
+
 export function confirmAction({
   title,
   message,
@@ -299,12 +327,11 @@ export function confirmAction({
   danger = false
 }, translate) {
   return runDialog((dialog, finish) => {
-    const heading = document.createElement("h2");
-    heading.textContent = translate(title);
-    const body = document.createElement("p");
-    body.className = "ui-modal-message";
-    body.textContent = message;
-    dialog.append(heading, body);
+    const { head, body, foot, footBtns } = createDialogChrome(translate(title), () => finish(false), translate);
+    const msg = document.createElement("p");
+    msg.className = "ui-modal-message";
+    msg.textContent = message;
+    body.append(msg);
 
     if (details.length) {
       const list = document.createElement("ul");
@@ -314,18 +341,16 @@ export function confirmAction({
         li.textContent = item;
         list.append(li);
       }
-      dialog.append(list);
+      body.append(list);
     }
 
     if (warning) {
       const warn = document.createElement("p");
       warn.className = "ui-modal-warning";
       setAlertBox(warn, warning, { error: true, toggleHidden: false });
-      dialog.append(warn);
+      body.append(warn);
     }
 
-    const actions = document.createElement("div");
-    actions.className = "row dialog-actions";
     const cancelBtn = document.createElement("button");
     cancelBtn.type = "button";
     cancelBtn.textContent = translate(cancelLabel);
@@ -337,8 +362,8 @@ export function confirmAction({
     confirmBtn.textContent = confirmLabel;
     confirmBtn.addEventListener("click", () => finish(true));
 
-    actions.append(cancelBtn, confirmBtn);
-    dialog.append(actions);
+    footBtns.append(cancelBtn, confirmBtn);
+    dialog.append(head, body, foot);
     queueMicrotask(() => (danger ? cancelBtn : confirmBtn).focus());
   }, false);
 }
@@ -350,12 +375,10 @@ export function choiceDialog({
   cancelLabel = "取消"
 }, translate) {
   return runDialog((dialog, finish) => {
-    const heading = document.createElement("h2");
-    heading.textContent = translate(title);
-    const body = document.createElement("p");
-    body.className = "ui-modal-message";
-    body.textContent = message;
-    dialog.append(heading, body);
+    const { head, body, foot, footBtns } = createDialogChrome(translate(title), () => finish(null), translate);
+    const msg = document.createElement("p");
+    msg.className = "ui-modal-message";
+    msg.textContent = message;
 
     const actions = document.createElement("div");
     actions.className = "ui-modal-choices";
@@ -368,72 +391,106 @@ export function choiceDialog({
       btn.addEventListener("click", () => finish(choice.value));
       actions.append(btn);
     }
+    body.append(msg, actions);
+
     const cancelBtn = document.createElement("button");
     cancelBtn.type = "button";
     cancelBtn.textContent = translate(cancelLabel);
     cancelBtn.addEventListener("click", () => finish(null));
-    actions.append(cancelBtn);
-    dialog.append(actions);
+    footBtns.append(cancelBtn);
+
+    dialog.append(head, body, foot);
     queueMicrotask(() => actions.querySelector("button")?.focus());
   }, null);
 }
 
 export function promptInput({
   title,
-  label,
+  label = "",
+  ariaLabel = "",
+  prefix = "",
+  prefixIcon = "",
   value = "",
   placeholder = "",
   hint = "",
   maxLength = 180,
   confirmLabel = "保存",
   cancelLabel = "取消",
+  compact = false,
   readOnly = false,
   selectAll = false,
   validate = null
 }, translate) {
   return runDialog((dialog, finish) => {
+    if (compact || prefix) dialog.classList.add("dialog-compact");
     const form = document.createElement("form");
     form.noValidate = true;
-    const heading = document.createElement("h2");
-    heading.textContent = title;
-    const fieldLabel = document.createElement("label");
-    fieldLabel.textContent = label;
+    const { head, body, foot, footBtns } = createDialogChrome(title, () => finish(null), translate);
+
     const input = document.createElement("input");
     input.type = "text";
     input.value = value;
     input.placeholder = placeholder;
     input.readOnly = readOnly;
     if (!readOnly) input.maxLength = maxLength;
-    fieldLabel.append(input);
-    form.append(heading, fieldLabel);
+
+    if (prefix) {
+      const group = document.createElement("label");
+      group.className = "dialog-prefix-input";
+      const prefixEl = document.createElement("span");
+      prefixEl.className = "dialog-input-prefix";
+      prefixEl.title = prefix;
+      if (prefixIcon === "folder") {
+        prefixEl.append(svgIcon(["M3 6h7l2 2h9v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"], 14));
+      }
+      const prefixText = document.createElement("span");
+      prefixText.className = "dialog-input-prefix-text";
+      prefixText.textContent = prefix;
+      prefixEl.append(prefixText);
+      input.className = "dialog-prefix-field";
+      input.setAttribute("aria-label", ariaLabel || label || title);
+      group.append(prefixEl, input);
+      body.append(group);
+    } else {
+      const fieldLabel = document.createElement("label");
+      fieldLabel.className = "dialog-field";
+      if (label) {
+        const fieldCaption = document.createElement("span");
+        fieldCaption.className = "dialog-row-label";
+        fieldCaption.textContent = label;
+        fieldLabel.append(fieldCaption);
+      } else {
+        input.setAttribute("aria-label", ariaLabel || title);
+      }
+      fieldLabel.append(input);
+      body.append(fieldLabel);
+    }
 
     if (hint) {
       const note = document.createElement("p");
       note.className = "ui-modal-hint";
       note.textContent = hint;
-      form.append(note);
+      body.append(note);
     }
 
     const errorEl = document.createElement("p");
     errorEl.className = "ui-modal-error";
     errorEl.hidden = true;
-    form.append(errorEl);
+    body.append(errorEl);
 
-    const actions = document.createElement("div");
-    actions.className = "row dialog-actions";
     if (!readOnly) {
       const cancelBtn = document.createElement("button");
       cancelBtn.type = "button";
       cancelBtn.textContent = translate(cancelLabel);
       cancelBtn.addEventListener("click", () => finish(null));
-      actions.append(cancelBtn);
+      footBtns.append(cancelBtn);
     }
     const submitBtn = document.createElement("button");
     submitBtn.type = "submit";
     submitBtn.className = "primary";
     submitBtn.textContent = confirmLabel;
-    actions.append(submitBtn);
-    form.append(actions);
+    footBtns.append(submitBtn);
+    form.append(head, body, foot);
 
     input.addEventListener("input", () => {
       if (!errorEl.hidden) setAlertBox(errorEl, "");
@@ -478,11 +535,10 @@ export function editTagsDialog({
     const current = [...new Set(tags.map((t) => String(t).trim()).filter(Boolean))].slice(0, maxCount);
     const form = document.createElement("form");
     form.noValidate = true;
-    const heading = document.createElement("h2");
-    heading.textContent = title;
+    const { head, body, foot, footBtns } = createDialogChrome(title, () => finish(null), translate);
 
     const hint = document.createElement("p");
-    hint.className = "ui-modal-hint";
+    hint.className = "dialog-callout";
     const counter = document.createElement("span");
     counter.className = "ui-tag-counter";
 
@@ -571,8 +627,6 @@ export function editTagsDialog({
       }
     });
 
-    const actions = document.createElement("div");
-    actions.className = "row dialog-actions";
     const cancelBtn = document.createElement("button");
     cancelBtn.type = "button";
     cancelBtn.textContent = translate(cancelLabel);
@@ -581,7 +635,7 @@ export function editTagsDialog({
     submitBtn.type = "submit";
     submitBtn.className = "primary";
     submitBtn.textContent = translate(confirmLabel);
-    actions.append(cancelBtn, submitBtn);
+    footBtns.append(cancelBtn, submitBtn);
 
     form.addEventListener("submit", (event) => {
       event.preventDefault();
@@ -590,7 +644,8 @@ export function editTagsDialog({
     });
 
     renderChips();
-    form.append(heading, hint, chips, inputRow, errorEl, actions);
+    body.append(hint, chips, inputRow, errorEl);
+    form.append(head, body, foot);
     dialog.append(form);
     queueMicrotask(() => input.focus());
   }, null);

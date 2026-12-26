@@ -7,9 +7,9 @@
   <meta name="referrer" content="same-origin">
   <title>云盘</title>
   <link rel="icon" type="image/svg+xml" href="/logo.svg">
-  <link rel="stylesheet" href="/style.css?v=20261225-6">
-  <script type="importmap">{"imports":{"/drive-i18n.js":"/drive-i18n.js?v=20261225-5","/ui-feedback.js":"/ui-feedback.js?v=20261225-5","/entry-format.js":"/entry-format.js?v=20261225-5","/media-preview.js":"/media-preview.js?v=20261225-5","/image-bed.js":"/image-bed.js?v=20261225-5"}}</script>
-  <link rel="modulepreload" href="/drive-i18n.js?v=20261225-5">
+  <link rel="stylesheet" href="/style.css?v=20261226-11">
+  <script type="importmap">{"imports":{"/drive-i18n.js":"/drive-i18n.js?v=20261226-8","/ui-feedback.js":"/ui-feedback.js?v=20261226-7","/entry-format.js":"/entry-format.js?v=20261225-5","/media-preview.js":"/media-preview.js?v=20261225-5","/image-bed.js":"/image-bed.js?v=20261226-6"}}</script>
+  <link rel="modulepreload" href="/drive-i18n.js?v=20261226-8">
   <link rel="modulepreload" href="/media-preview.js?v=20261225-5">
   <link rel="modulepreload" href="/media-types.js">
   <link rel="modulepreload" href="/media-covers.js">
@@ -17,9 +17,9 @@
   <link rel="modulepreload" href="/entry-format.js?v=20261225-5">
   <link rel="modulepreload" href="/view-switch.js">
   <link rel="modulepreload" href="/uploads.js">
-  <link rel="modulepreload" href="/image-bed.js?v=20261225-5">
-  <link rel="modulepreload" href="/ui-feedback.js?v=20261225-5">
-  <script type="module" src="/app.js?v=20261225-5"></script>
+  <link rel="modulepreload" href="/image-bed.js?v=20261226-6">
+  <link rel="modulepreload" href="/ui-feedback.js?v=20261226-7">
+  <script type="module" src="/app.js?v=20261226-11"></script>
 </head>
 <body class="admin-page">
   <header class="site-header">
@@ -44,6 +44,7 @@
           </button>
         </div>
       </nav>
+      <div class="header-nav-skeleton" aria-hidden="true"><span></span><span></span><span></span></div>
       <div class="row header-actions">
         <div class="row admin-session-utils">
           <button id="settings" type="button" aria-label="设置" title="设置">
@@ -71,9 +72,55 @@
     </div>
   </header>
   <main>
-    <div id="session-loading" class="session-loading" role="status" hidden>
-      <span>正在验证会话…</span>
-    </div>
+    <section id="session-loading" class="session-loading" role="status" aria-busy="true" aria-label="正在加载" hidden>
+      <span class="sr-only">正在加载…</span>
+      <aside class="skel-sidebar" aria-hidden="true">
+        <div class="skel-tree-row"><span class="skel-icon"></span><span class="skel-bar" style="width: 58%"></span></div>
+        <div class="skel-tree-row"><span class="skel-icon"></span><span class="skel-bar" style="width: 72%"></span></div>
+        <div class="skel-tree-row is-child"><span class="skel-icon"></span><span class="skel-bar" style="width: 54%"></span></div>
+        <div class="skel-tree-row is-child"><span class="skel-icon"></span><span class="skel-bar" style="width: 44%"></span></div>
+        <div class="skel-tree-row"><span class="skel-icon"></span><span class="skel-bar" style="width: 66%"></span></div>
+        <div class="skel-tree-row"><span class="skel-icon"></span><span class="skel-bar" style="width: 48%"></span></div>
+      </aside>
+      <div class="skel-main" aria-hidden="true">
+        <div class="skel-head">
+          <div class="skel-head-left">
+            <span class="skel-btn is-square"></span>
+            <span class="skel-bar is-crumb"></span>
+          </div>
+          <div class="skel-head-right">
+            <span class="skel-btn" style="width: 64px"></span>
+            <span class="skel-btn" style="width: 68px"></span>
+            <span class="skel-btn is-square"></span>
+            <span class="skel-btn is-primary" style="width: 66px"></span>
+          </div>
+        </div>
+        <div class="skel-filters">
+          <span class="skel-input is-search"></span>
+          <span class="skel-input is-filter"></span>
+        </div>
+        <div class="skel-grid">
+          <div class="skel-card"><div class="skel-thumb"></div><div class="skel-card-meta"><span class="skel-bar" style="width: 76%"></span><span class="skel-bar is-sub" style="width: 52%"></span></div></div>
+          <div class="skel-card"><div class="skel-thumb"></div><div class="skel-card-meta"><span class="skel-bar" style="width: 64%"></span><span class="skel-bar is-sub" style="width: 46%"></span></div></div>
+          <div class="skel-card"><div class="skel-thumb"></div><div class="skel-card-meta"><span class="skel-bar" style="width: 82%"></span><span class="skel-bar is-sub" style="width: 58%"></span></div></div>
+          <div class="skel-card"><div class="skel-thumb"></div><div class="skel-card-meta"><span class="skel-bar" style="width: 58%"></span><span class="skel-bar is-sub" style="width: 42%"></span></div></div>
+          <div class="skel-card"><div class="skel-thumb"></div><div class="skel-card-meta"><span class="skel-bar" style="width: 72%"></span><span class="skel-bar is-sub" style="width: 50%"></span></div></div>
+          <div class="skel-card"><div class="skel-thumb"></div><div class="skel-card-meta"><span class="skel-bar" style="width: 68%"></span><span class="skel-bar is-sub" style="width: 48%"></span></div></div>
+          <div class="skel-card"><div class="skel-thumb"></div><div class="skel-card-meta"><span class="skel-bar" style="width: 78%"></span><span class="skel-bar is-sub" style="width: 54%"></span></div></div>
+          <div class="skel-card"><div class="skel-thumb"></div><div class="skel-card-meta"><span class="skel-bar" style="width: 60%"></span><span class="skel-bar is-sub" style="width: 44%"></span></div></div>
+        </div>
+        <div class="skel-list">
+          <div class="skel-list-head"><span class="skel-bar is-sub" style="width: 84px"></span><span class="skel-bar is-sub" style="width: 64px"></span><span class="skel-bar is-sub" style="width: 48px"></span></div>
+          <div class="skel-list-row"><span class="skel-tile"></span><span class="skel-bar" style="width: 34%"></span><span class="skel-bar is-sub is-end" style="width: 96px"></span></div>
+          <div class="skel-list-row"><span class="skel-tile"></span><span class="skel-bar" style="width: 48%"></span><span class="skel-bar is-sub is-end" style="width: 84px"></span></div>
+          <div class="skel-list-row"><span class="skel-tile"></span><span class="skel-bar" style="width: 28%"></span><span class="skel-bar is-sub is-end" style="width: 102px"></span></div>
+          <div class="skel-list-row"><span class="skel-tile"></span><span class="skel-bar" style="width: 42%"></span><span class="skel-bar is-sub is-end" style="width: 88px"></span></div>
+          <div class="skel-list-row"><span class="skel-tile"></span><span class="skel-bar" style="width: 36%"></span><span class="skel-bar is-sub is-end" style="width: 92px"></span></div>
+          <div class="skel-list-row"><span class="skel-tile"></span><span class="skel-bar" style="width: 52%"></span><span class="skel-bar is-sub is-end" style="width: 80px"></span></div>
+          <div class="skel-list-row"><span class="skel-tile"></span><span class="skel-bar" style="width: 31%"></span><span class="skel-bar is-sub is-end" style="width: 94px"></span></div>
+        </div>
+      </div>
+    </section>
     <form id="login" novalidate hidden>
       <div class="login-heading">
         <span class="login-inline-icon" aria-hidden="true"><span class="icon icon-lock"></span></span>
@@ -286,15 +333,24 @@
         </div>
       </section>
       <section id="tokens-view" class="workspace" aria-labelledby="tokens-title" hidden>
-        <div class="toolbar workspace-heading">
-          <h2 id="tokens-title">API 凭证管理</h2>
-          <div class="row">
-            <button id="create-token" class="primary" type="button">新建凭证</button>
-            <button id="back-from-tokens" type="button">返回文件</button>
+        <div class="toolbar workspace-heading tokens-header">
+          <div class="tokens-header-copy">
+            <h2 id="tokens-title">API 凭证管理</h2>
+            <p class="tokens-subtitle">为外部上传工具（PicGo、ShareX）与 WebDAV 客户端签发独立分权密钥和日限额。</p>
+          </div>
+          <div class="row tokens-header-actions">
+            <button id="back-from-tokens" class="tokens-back-btn" type="button">返回文件</button>
+            <button id="create-token" class="primary tokens-create-btn" type="button">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+              <span>新建凭证</span>
+            </button>
           </div>
         </div>
         <div id="token-secret-banner" class="token-secret-banner" hidden>
-          <strong id="token-secret-title">已生成新凭证密钥（仅展示一次，请立即复制保存）</strong>
+          <div class="token-secret-head">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>
+            <strong id="token-secret-title">已生成新凭证密钥（仅展示一次，请立即复制保存）</strong>
+          </div>
           <div class="row image-api-copy-row">
             <input id="token-secret-value" type="text" readonly class="image-api-url" aria-label="凭证密钥">
             <button id="copy-token-secret" class="primary" type="button">复制密钥</button>
@@ -302,21 +358,43 @@
           </div>
         </div>
         <div id="webdav-bar" class="webdav-endpoint-bar">
-          <div class="webdav-endpoint-copy">
-            <strong class="webdav-label">WebDAV 挂载端点</strong>
-            <p class="webdav-hint">用户名任意（如 drive），密码填凭证或管理员密钥</p>
+          <div class="webdav-endpoint-lead">
+            <span class="webdav-icon-box" aria-hidden="true">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="6" rx="2"/><rect x="2" y="14" width="20" height="6" rx="2"/><path d="M6 7h.01M6 17h.01"/></svg>
+            </span>
+            <div class="webdav-endpoint-copy">
+              <strong class="webdav-label">WebDAV 挂载端点</strong>
+              <p class="webdav-hint">用户名任意（如 drive），密码填凭证或管理员密钥</p>
+            </div>
           </div>
-          <div class="row webdav-endpoint-actions">
-            <code id="webdav-endpoint-url" class="image-api-url">/dav</code>
-            <button id="copy-webdav-url" type="button">复制地址</button>
+          <div class="webdav-endpoint-actions">
+            <code id="webdav-endpoint-url" class="webdav-url-code">/dav</code>
+            <button id="copy-webdav-url" class="webdav-copy-btn" type="button">复制地址</button>
           </div>
         </div>
-        <div class="list-heading tokens-heading" aria-hidden="true">
-          <span>凭证与配额</span><span>操作</span>
-        </div>
-        <ul id="tokens-list" class="links-list tokens-list"></ul>
-        <div id="tokens-empty" class="empty-inline-state" hidden>
-          <p>暂无 API 凭证。</p>
+        <div class="tokens-ledger">
+          <div class="tokens-section-head">
+            <div class="tokens-section-title">
+              <h3>凭证列表</h3>
+              <span id="tokens-count" class="tokens-count" aria-live="polite"></span>
+            </div>
+            <span class="tokens-reset-note">日配额按每日 00:00 UTC 重置</span>
+          </div>
+          <div id="tokens-heading" class="list-heading tokens-heading" aria-hidden="true" hidden>
+            <span>凭证与权限</span><span>默认目录</span><span>配额与用量</span><span>操作</span>
+          </div>
+          <ul id="tokens-list" class="tokens-list"></ul>
+          <div id="tokens-empty" class="tokens-empty-state" hidden>
+            <span class="tokens-empty-icon" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>
+            </span>
+            <strong class="tokens-empty-title">暂无 API 凭证</strong>
+            <p class="tokens-empty-desc">创建分权凭证后可用于 PicGo、ShareX 自动上传，或配合上方端点挂载 WebDAV。</p>
+            <button id="tokens-empty-create" class="primary tokens-create-btn" type="button">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+              <span>新建凭证</span>
+            </button>
+          </div>
         </div>
       </section>
     </section>
@@ -325,100 +403,212 @@
   <footer class="drive-footer">Telegram Cloud Drive · MIT 许可证</footer>
   <dialog id="batch-move-dialog" aria-labelledby="batch-move-title">
     <form id="batch-move-form">
-      <h2 id="batch-move-title">批量移动</h2>
-      <label>目标目录<select id="batch-destination"></select></label>
-      <div class="row dialog-actions"><button type="button" data-close>取消</button><button class="primary">移动</button></div>
+      <div class="dialog-head">
+        <h2 id="batch-move-title">批量移动</h2>
+        <button type="button" class="dialog-close" data-close aria-label="关闭"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+      </div>
+      <div class="dialog-body">
+        <label class="dialog-row">
+          <span class="dialog-row-label">目标目录</span>
+          <select id="batch-destination"></select>
+        </label>
+      </div>
+      <div class="dialog-foot">
+        <span class="dialog-kbd-hint">按 Esc 关闭</span>
+        <div class="dialog-foot-btns">
+          <button type="button" data-close>取消</button>
+          <button class="primary">移动</button>
+        </div>
+      </div>
     </form>
   </dialog>
-  <dialog id="help-dialog" aria-labelledby="help-title">
-    <div class="toolbar"><h2 id="help-title">使用帮助</h2><button type="button" data-close>关闭</button></div>
-    <dl class="help-topics">
-      <dt>上传文件和文件夹</dt>
-      <dd>可以选择、拖放文件或文件夹，也可以粘贴文件。上传文件夹会保留目录结构。</dd>
-      <dt>管理和预览</dt>
-      <dd>点击文件夹进入目录，点击支持的文件在线预览。用「批量操作」多选、移动或删除。</dd>
-      <dt>分享和收集文件</dt>
-      <dd>在文件或文件夹的更多菜单中创建分享短链。公开文件夹的访客可以浏览、下载、上传和新建目录。</dd>
-      <dt>图床与防盗链</dt>
-      <dd>在目录工具栏开启「设为图床」后可通过「图床配置」调整 WebP 压缩、子目录/标签、API 地址与 Referer 白名单；上传入口与普通目录保持一致。</dd>
-      <dt>API 凭证与 WebDAV</dt>
-      <dd>在侧栏「凭证」创建分权密钥供 PicGo/ShareX 上传或 Rclone/播放器挂载 /dav；快捷键：/ 搜索、F2 重命名、Esc 退出批量。</dd>
-      <dt>链接管理和设置</dt>
-      <dd>用侧栏的链条图标查看、复制或撤销分享。用齿轮图标修改站点名称和单文件上传上限。</dd>
-    </dl>
+  <dialog id="help-dialog" class="dialog-wide" aria-labelledby="help-title">
+    <div class="dialog-head">
+      <h2 id="help-title">使用帮助</h2>
+      <button type="button" class="dialog-close" data-close aria-label="关闭"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+    </div>
+    <div class="dialog-body">
+      <dl class="help-topics">
+        <dt>上传文件和文件夹</dt>
+        <dd>可以选择、拖放文件或文件夹，也可以粘贴文件。上传文件夹会保留目录结构。</dd>
+        <dt>管理和预览</dt>
+        <dd>点击文件夹进入目录，点击支持的文件在线预览。用「批量操作」多选、移动或删除。</dd>
+        <dt>分享和收集文件</dt>
+        <dd>在文件或文件夹的更多菜单中创建分享短链。公开文件夹的访客可以浏览、下载、上传和新建目录。</dd>
+        <dt>图床与防盗链</dt>
+        <dd>在目录工具栏开启「设为图床」后可通过「图床配置」调整 WebP 压缩、子目录/标签、API 地址与 Referer 白名单；上传入口与普通目录保持一致。</dd>
+        <dt>API 凭证与 WebDAV</dt>
+        <dd>在侧栏「凭证」创建分权密钥供 PicGo/ShareX 上传或 Rclone/播放器挂载 /dav；快捷键：/ 搜索、F2 重命名、Esc 退出批量。</dd>
+        <dt>链接管理和设置</dt>
+        <dd>用侧栏的链条图标查看、复制或撤销分享。用齿轮图标修改站点名称和单文件上传上限。</dd>
+      </dl>
+    </div>
+    <div class="dialog-foot">
+      <span class="dialog-kbd-hint">按 Esc 关闭</span>
+      <div class="dialog-foot-btns">
+        <button type="button" data-close>关闭</button>
+      </div>
+    </div>
   </dialog>
   <dialog id="settings-dialog" aria-labelledby="settings-title">
     <form id="settings-form" novalidate>
-      <h2 id="settings-title">站点设置</h2>
-      <label>站点名称<input name="title" required maxlength="60"></label>
-      <label>站点描述<input name="description" maxlength="200"></label>
-      <label>单文件上传上限（MiB）<input name="maxUploadMiB" type="number" min="1" max="20" required></label>
-      <p id="settings-form-error" class="ui-modal-error" hidden></p>
-      <div class="row dialog-actions"><button type="button" data-close>取消</button><button class="primary">保存</button></div>
+      <div class="dialog-head">
+        <h2 id="settings-title">站点设置</h2>
+        <button type="button" class="dialog-close" data-close aria-label="关闭"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+      </div>
+      <div class="dialog-body dialog-ledger">
+        <label class="dialog-row">
+          <span class="dialog-row-label">站点名称</span>
+          <input name="title" required maxlength="60" placeholder="输入站点名称">
+        </label>
+        <label class="dialog-row is-top">
+          <span class="dialog-row-label">站点描述</span>
+          <textarea name="description" rows="2" maxlength="200" placeholder="显示在标题下方的简短说明（可选）"></textarea>
+        </label>
+        <div class="dialog-row">
+          <span class="dialog-row-label">单文件上限</span>
+          <div class="dialog-inline-limit">
+            <label class="dialog-unit-input">
+              <input class="dialog-unit-field" name="maxUploadMiB" type="number" min="1" max="20" required aria-label="单文件上传上限">
+              <span class="dialog-unit-suffix">MiB</span>
+            </label>
+            <span class="dialog-field-note">范围 1–20 MiB</span>
+          </div>
+        </div>
+        <p id="settings-form-error" class="ui-modal-error" hidden></p>
+      </div>
+      <div class="dialog-foot">
+        <span class="dialog-kbd-hint">按 Esc 关闭</span>
+        <div class="dialog-foot-btns">
+          <button type="button" data-close>取消</button>
+          <button class="primary">保存</button>
+        </div>
+      </div>
     </form>
   </dialog>
   <dialog id="share-dialog" aria-labelledby="share-title">
     <form id="share-form">
-      <h2 id="share-title"></h2>
-      <p id="share-description"></p>
-      <label>有效期
-        <select id="share-duration">
-          <option value="keep">保留当前有效期</option>
-          <option value="3600">1 小时</option>
-          <option value="86400">1 天</option>
-          <option value="604800">7 天</option>
-          <option value="2592000">30 天</option>
-          <option value="permanent">永久</option>
-        </select>
-      </label>
-      <label id="share-image-host-row" class="row settings-checkbox" hidden>
-        <input id="share-image-host" type="checkbox">
-        <span>开启图床权限（仅管理员与授权凭证可上传；公开后访客仅可浏览下载）</span>
-      </label>
-      <p id="share-form-error" class="ui-modal-error" hidden></p>
-      <div class="row dialog-actions"><button type="button" data-close>取消</button><button id="save-share" class="primary">保存并复制</button></div>
+      <div class="dialog-head">
+        <h2 id="share-title"></h2>
+        <button type="button" class="dialog-close" data-close aria-label="关闭"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+      </div>
+      <div class="dialog-body">
+        <p id="share-description" class="dialog-callout"></p>
+        <label class="dialog-row">
+          <span class="dialog-row-label">有效期</span>
+          <select id="share-duration">
+            <option value="keep">保留当前有效期</option>
+            <option value="3600">1 小时</option>
+            <option value="86400">1 天</option>
+            <option value="604800">7 天</option>
+            <option value="2592000">30 天</option>
+            <option value="permanent">永久</option>
+          </select>
+        </label>
+        <div id="share-image-host-row" class="dialog-row is-top" hidden>
+          <span class="dialog-row-label">图床权限</span>
+          <label class="dialog-inline-check">
+            <input id="share-image-host" type="checkbox">
+            <span>开启图床权限（仅管理员与授权凭证可上传；公开后访客仅可浏览下载）</span>
+          </label>
+        </div>
+        <p id="share-form-error" class="ui-modal-error" hidden></p>
+      </div>
+      <div class="dialog-foot">
+        <span class="dialog-kbd-hint">按 Esc 关闭</span>
+        <div class="dialog-foot-btns">
+          <button type="button" data-close>取消</button>
+          <button id="save-share" class="primary">保存并复制</button>
+        </div>
+      </div>
     </form>
   </dialog>
-  <dialog id="token-dialog" aria-labelledby="token-dialog-title">
+  <dialog id="token-dialog" class="dialog-wide" aria-labelledby="token-dialog-title">
     <form id="token-form" novalidate>
-      <h2 id="token-dialog-title">新建 API 凭证</h2>
-      <label>凭证名称<input name="name" required maxlength="60" placeholder="例如：博客 PicGo"></label>
-      <label>上传 API 权限
-        <select name="scope">
-          <option value="image">仅限图床上传</option>
-          <option value="all">全网盘外部上传（含图床）</option>
-          <option value="none">关闭上传 API（仅限 WebDAV）</option>
-        </select>
-      </label>
-      <label>WebDAV 权限
-        <select name="webdav_access">
-          <option value="none">不允许访问</option>
-          <option value="read">只读（播放器 / 浏览）</option>
-          <option value="readwrite">读写（Rclone / 笔记同步）</option>
-        </select>
-      </label>
-      <label>默认目标目录（可选）
-        <select name="default_folder_id"></select>
-      </label>
-      <label>每日上传次数上限（留空不限）<input name="daily_max_count" type="number" min="1" max="1000000" placeholder="不限"></label>
-      <label>每日上传流量上限 MiB（留空不限）<input name="daily_max_mib" type="number" min="1" max="1048576" placeholder="不限"></label>
-      <p class="image-api-dialog-note">限额按每日 00:00 UTC 重置。</p>
-      <p id="token-form-error" class="ui-modal-error" hidden></p>
-      <div class="row dialog-actions"><button type="button" data-close>取消</button><button id="save-token" class="primary">保存</button></div>
+      <div class="dialog-head">
+        <h2 id="token-dialog-title">新建 API 凭证</h2>
+        <button type="button" class="dialog-close" data-close aria-label="关闭"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+      </div>
+      <div class="dialog-body dialog-ledger">
+        <label class="dialog-row">
+          <span class="dialog-row-label">凭证名称</span>
+          <input name="name" required maxlength="60" placeholder="例如：博客 PicGo">
+        </label>
+        <label class="dialog-row">
+          <span class="dialog-row-label">上传 API 权限</span>
+          <select name="scope">
+            <option value="image">仅限图床上传</option>
+            <option value="all">全网盘外部上传（含图床）</option>
+            <option value="none">关闭上传 API（仅限 WebDAV）</option>
+          </select>
+        </label>
+        <label class="dialog-row">
+          <span class="dialog-row-label">WebDAV 权限</span>
+          <select name="webdav_access">
+            <option value="none">不允许访问</option>
+            <option value="read">只读（播放器 / 浏览）</option>
+            <option value="readwrite">读写（Rclone / 笔记同步）</option>
+          </select>
+        </label>
+        <label class="dialog-row">
+          <span class="dialog-row-label">默认目录</span>
+          <select name="default_folder_id"></select>
+        </label>
+        <div class="dialog-row">
+          <span class="dialog-row-label">每日次数上限</span>
+          <div class="dialog-inline-limit">
+            <label class="dialog-unit-input">
+              <input class="dialog-unit-field" name="daily_max_count" type="number" min="1" max="1000000" placeholder="不限" aria-label="每日次数上限">
+              <span class="dialog-unit-suffix">次</span>
+            </label>
+            <span class="dialog-field-note">留空不限</span>
+          </div>
+        </div>
+        <div class="dialog-row">
+          <span class="dialog-row-label">每日流量上限</span>
+          <div class="dialog-inline-limit">
+            <label class="dialog-unit-input">
+              <input class="dialog-unit-field" name="daily_max_mib" type="number" min="1" max="1048576" placeholder="不限" aria-label="每日流量上限">
+              <span class="dialog-unit-suffix">MiB</span>
+            </label>
+            <span class="dialog-field-note">留空不限</span>
+          </div>
+        </div>
+        <p class="dialog-callout">限额按每日 00:00 UTC 重置。</p>
+        <p id="token-form-error" class="ui-modal-error" hidden></p>
+      </div>
+      <div class="dialog-foot">
+        <span class="dialog-kbd-hint">按 Esc 关闭</span>
+        <div class="dialog-foot-btns">
+          <button type="button" data-close>取消</button>
+          <button id="save-token" class="primary">保存</button>
+        </div>
+      </div>
     </form>
   </dialog>
-  <dialog id="referer-dialog" aria-labelledby="referer-dialog-title">
+  <dialog id="referer-dialog" class="dialog-wide" aria-labelledby="referer-dialog-title">
     <form id="referer-form">
-      <h2 id="referer-dialog-title">图床 Referer 白名单</h2>
-      <p id="referer-inherited-info" class="image-api-dialog-note"></p>
-      <label class="row settings-checkbox"><input id="referer-inherit" type="checkbox"> <span>继承上级目录设置</span></label>
-      <label>允许外嵌的域名（每行或逗号分隔）
-        <textarea id="referer-allowlist-input" rows="4" placeholder="例如：&#10;blog.example.com&#10;*.example.org"></textarea>
-      </label>
-      <p id="referer-effective-preview" class="referer-preview-box"></p>
-      <p id="referer-hint" class="image-api-dialog-note">提示：启用白名单后将固定拒绝空 Referer；子目录只能收缩上级白名单，不能扩大。单独启用但留空表示禁止所有外部网站嵌入。</p>
-      <p id="referer-form-error" class="ui-modal-error" hidden></p>
-      <div class="row dialog-actions"><button type="button" data-close>取消</button><button id="save-referer" class="primary">保存</button></div>
+      <div class="dialog-head">
+        <h2 id="referer-dialog-title">图床 Referer 白名单</h2>
+        <button type="button" class="dialog-close" data-close aria-label="关闭"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+      </div>
+      <div class="dialog-body">
+        <p id="referer-inherited-info" class="dialog-callout"></p>
+        <label class="dialog-inline-check"><input id="referer-inherit" type="checkbox"><span>继承上级目录设置</span></label>
+        <label class="dialog-field"><span class="dialog-row-label">允许外嵌的域名（每行或逗号分隔）</span>
+          <textarea id="referer-allowlist-input" rows="4" placeholder="例如：&#10;blog.example.com&#10;*.example.org"></textarea>
+        </label>
+        <p id="referer-effective-preview" class="referer-preview-box"></p>
+        <p id="referer-hint" class="image-api-dialog-note">提示：启用白名单后将固定拒绝空 Referer；子目录只能收缩上级白名单，不能扩大。单独启用但留空表示禁止所有外部网站嵌入。</p>
+        <p id="referer-form-error" class="ui-modal-error" hidden></p>
+      </div>
+      <div class="dialog-foot">
+        <span class="dialog-kbd-hint">按 Esc 关闭</span>
+        <div class="dialog-foot-btns">
+          <button type="button" data-close>取消</button>
+          <button id="save-referer" class="primary">保存</button>
+        </div>
+      </div>
     </form>
   </dialog>
   <dialog id="preview-dialog" class="media-preview" aria-labelledby="preview-name">

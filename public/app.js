@@ -271,6 +271,8 @@ function loggedOut() {
   if (wasActiveSession) setFieldInvalid($("token"), false);
   $("links-list").replaceChildren();
   $("tokens-list").replaceChildren();
+  if ($("tokens-count")) $("tokens-count").textContent = "";
+  if ($("tokens-heading")) $("tokens-heading").hidden = true;
   $("token-secret-banner").hidden = true;
   $("token-secret-value").value = "";
   $("admin-image-subpath").value = "";
@@ -300,8 +302,33 @@ function syncWorkspaceNav(view) {
   }
 }
 
+function parseWorkspaceHash(hash = location.hash) {
+  if (hash === "#links") return { view: "links", folderId: "" };
+  if (hash === "#tokens") return { view: "tokens", folderId: "" };
+  const match = /^#folder\/([^/?#]+)/.exec(hash);
+  if (!match) return { view: "files", folderId: "" };
+  try {
+    return { view: "files", folderId: decodeURIComponent(match[1]) };
+  } catch {
+    return { view: "files", folderId: match[1] };
+  }
+}
+
+function folderHash(id) {
+  return id ? "#folder/" + encodeURIComponent(id) : "";
+}
+
+function syncWorkspaceLocation(hash, { replace = false } = {}) {
+  const nextHash = hash ? (hash.startsWith("#") ? hash : "#" + hash) : "";
+  if (location.hash === nextHash && (nextHash || !location.href.endsWith("#"))) return;
+  const nextUrl = location.pathname + location.search + nextHash;
+  if (replace) history.replaceState(null, "", nextUrl);
+  else history.pushState(null, "", nextUrl);
+}
+
 async function loggedIn(optimistic = false) {
-  const view = location.hash === "#links" ? "links" : location.hash === "#tokens" ? "tokens" : "files";
+  const route = parseWorkspaceHash();
+  const view = route.view;
   function revealManager() {
     $("session-loading").hidden = true;
     $("token").value = "";
@@ -315,7 +342,10 @@ async function loggedIn(optimistic = false) {
   }
   if (optimistic) {
     $("login").hidden = true;
-    $("session-loading").hidden = false;
+    const loading = $("session-loading");
+    loading.classList.toggle("is-grid", view === "files" && $("entries").classList.contains("entries-grid"));
+    loading.classList.toggle("is-sidebar-collapsed", $("manager").classList.contains("is-sidebar-collapsed"));
+    loading.hidden = false;
   }
   try {
     if (view === "links") {
@@ -323,6 +353,16 @@ async function loggedIn(optimistic = false) {
       await Promise.all([loadFolderTree(), refreshLinks()]);
     } else if (view === "tokens") {
       await Promise.all([loadFolderTree(), refreshTokens()]);
+    } else if (route.folderId) {
+      await loadFolderTree();
+      const restored = folderPath(route.folderId);
+      if (restored.length) {
+        folders = restored;
+      } else {
+        folders = [];
+        syncWorkspaceLocation("", { replace: true });
+      }
+      await refresh();
     } else {
       await refresh(null, loadFolderTree());
     }
@@ -545,12 +585,12 @@ $("admin-clear-results")?.addEventListener("click", () => {
 });
 
 async function openFolder(folder) {
-  if (location.hash === "#links" || location.hash === "#tokens") location.hash = "";
   const path = folderPath(folder.id);
   folders = path.length ? path : [folder];
   resetFilters();
   setAdminSidebarOpen(false);
-  await refresh();
+  syncWorkspaceLocation(folderHash(currentFolder()));
+  await showWorkspaceView({ forceRefresh: true });
 }
 
 function setBranchExpanded(toggle, branch, id, expanded) {
@@ -563,10 +603,13 @@ function setBranchExpanded(toggle, branch, id, expanded) {
 async function loadFolderTree() {
   const { folders: items } = await api("/api/folders");
   if (!token) return;
-  folderIndex = new Map(items.map((folder) => [folder.id, folder]));
+  folderIndex = new Map(items.map((folder) => [folder.id, { ...folder, kind: "folder" }]));
   folders = folderPath(currentFolder());
+  if (parseWorkspaceHash().view === "files" && filesLoaded) {
+    syncWorkspaceLocation(folderHash(currentFolder()), { replace: true });
+  }
   const children = new Map();
-  for (const folder of items) {
+  for (const folder of folderIndex.values()) {
     if (!children.has(folder.parent_id)) children.set(folder.parent_id, []);
     children.get(folder.parent_id).push(folder);
   }
@@ -618,6 +661,8 @@ async function loadFolderTree() {
     });
   }
   $("folder-tree").replaceChildren(...renderBranch(null));
+  selectTreeFolder();
+  updateImageHostToolbar();
 }
 
 function selectTreeFolder() {
@@ -662,7 +707,7 @@ function moveTarget(element, parent, label, { ignoreClosest = "" } = {}) {
     const item = draggedItem;
     if (event.dataTransfer.getData(entryDragType) !== item.id) return;
     await api(itemPath(item), { method: "PATCH", json: { parent } });
-    if (item.kind === "folder") await loadFolderTree();
+    if (item.kind === "folder" || folderIndex.has(item.id)) await loadFolderTree();
     notice(translate("已将「{name}」移到「{folder}」", { name: item.name, folder: label }));
     await refresh();
   }));
@@ -670,7 +715,8 @@ function moveTarget(element, parent, label, { ignoreClosest = "" } = {}) {
 
 async function update(item, data) {
   const result = await api(itemPath(item), { method: "PATCH", json: data });
-  if (item.kind === "folder" && (data.name !== undefined || data.share !== undefined || data.image_host !== undefined || data.referer_allowlist !== undefined)) {
+  const isFolder = item.kind === "folder" || folderIndex.has(item.id);
+  if (isFolder && (data.name !== undefined || data.share !== undefined || data.duration !== undefined || data.image_host !== undefined || data.referer_allowlist !== undefined || data.parent !== undefined)) {
     await loadFolderTree();
   }
   await refresh();
@@ -883,7 +929,7 @@ async function jumpToShareItem(item) {
   if (item.kind === "folder") return openFolder(item);
   folders = folderPath(item.parent_id);
   resetFilters();
-  location.hash = "";
+  syncWorkspaceLocation(folderHash(currentFolder()));
   await showWorkspaceView();
   await refresh(item.id);
 }
@@ -1051,44 +1097,64 @@ async function refreshTokens() {
   const { tokens, today_utc: todayUtc } = await api("/api/tokens");
   if (sequence !== tokensListing) return;
   tokenRecords = tokens;
+  const countEl = $("tokens-count");
+  if (countEl) localizeValue(countEl, () => translate("共 {count} 项", { count: tokens.length }));
+  const headingEl = $("tokens-heading");
+  if (headingEl) headingEl.hidden = tokens.length === 0;
   $("tokens-list").replaceChildren(...tokens.map((item) => {
     const row = document.createElement("li");
-    const info = document.createElement("div");
+    row.className = "token-row" + (item.status === "active" ? "" : " is-revoked");
+
+    const identity = document.createElement("div");
+    identity.className = "token-col-identity";
     const head = document.createElement("div");
-    head.className = "row";
+    head.className = "token-title-line";
     const title = document.createElement("strong");
+    title.className = "token-name";
     title.textContent = item.name;
     const prefix = document.createElement("code");
     prefix.className = "token-prefix-code";
     prefix.textContent = item.token_prefix + "…";
-    const statusBadge = document.createElement("small");
-    statusBadge.className = "sharing-badge " + (item.status === "active" ? "is-shared" : "is-expired");
-    localizeValue(statusBadge, () => translate(item.status === "active" ? "启用中" : "已作废"));
-    const scopeBadge = document.createElement("small");
-    scopeBadge.className = "sharing-badge is-image-host";
-    localizeValue(scopeBadge, () => translate(
+    const statusChip = document.createElement("span");
+    statusChip.className = "token-status-dot " + (item.status === "active" ? "is-active" : "is-revoked");
+    localizeValue(statusChip, () => translate(item.status === "active" ? "启用中" : "已作废"));
+    head.append(title, prefix, statusChip);
+
+    const caps = document.createElement("div");
+    caps.className = "token-caps";
+    const scopeChip = document.createElement("span");
+    scopeChip.className = "token-cap-chip";
+    localizeValue(scopeChip, () => translate(
       item.scope === "all" ? "全网盘" : item.scope === "none" ? "关闭上传 API" : "仅图床"
     ));
-    head.append(title, prefix, statusBadge, scopeBadge);
+    caps.append(scopeChip);
     if (item.webdav_access && item.webdav_access !== "none") {
-      const davBadge = document.createElement("small");
-      davBadge.className = "sharing-badge is-inherited";
-      localizeValue(davBadge, () => translate(item.webdav_access === "readwrite" ? "WebDAV 读写" : "WebDAV 只读"));
-      head.append(davBadge);
+      const davChip = document.createElement("span");
+      davChip.className = "token-cap-chip";
+      localizeValue(davChip, () => translate(item.webdav_access === "readwrite" ? "WebDAV 读写" : "WebDAV 只读"));
+      caps.append(davChip);
     }
+    identity.append(head, caps);
 
-    const meta = document.createElement("div");
-    meta.className = "token-meta";
+    const dirCol = document.createElement("div");
+    dirCol.className = "token-col-dir";
+    const dirIcon = document.createElement("span");
+    dirIcon.className = "icon icon-folder";
+    dirIcon.setAttribute("aria-hidden", "true");
     const dirSpan = document.createElement("span");
+    dirSpan.className = "token-dir-text" + (item.default_folder_id && !item.default_folder_valid ? " is-invalid" : "");
     localizeValue(dirSpan, () => {
-      const folderText = item.default_folder_id
-        ? (item.default_folder_valid
-          ? "/" + folderPath(item.default_folder_id).map((f) => f.name).join("/")
-          : `${item.default_folder_name || item.default_folder_id}${translate("（原目录已失效）")}`)
-        : translate("不限目录");
-      return translate("默认目录：{dir}", { dir: folderText });
+      if (!item.default_folder_id) return translate("不限目录");
+      return item.default_folder_valid
+        ? "/" + folderPath(item.default_folder_id).map((f) => f.name).join("/")
+        : `${item.default_folder_name || item.default_folder_id}${translate("（原目录已失效）")}`;
     });
+    dirCol.append(dirIcon, dirSpan);
+
+    const usageCol = document.createElement("div");
+    usageCol.className = "token-col-usage";
     const dailySpan = document.createElement("span");
+    dailySpan.className = "token-usage-primary";
     localizeValue(dailySpan, () => {
       const unlimited = translate("不限");
       const dailyCountText = item.daily_max_count !== null
@@ -1100,6 +1166,7 @@ async function refreshTokens() {
       return translate("今日({date})：{count} 次 · {bytes}", { date: todayUtc, count: dailyCountText, bytes: dailyBytesText });
     });
     const totalSpan = document.createElement("span");
+    totalSpan.className = "token-usage-secondary";
     localizeValue(totalSpan, () => {
       const lastUsedText = item.last_used_at ? formatEntryDate(item.last_used_at) : translate("尚未使用");
       return translate("累计：{count} 次 · {bytes} · 最近：{last}", {
@@ -1108,11 +1175,24 @@ async function refreshTokens() {
         last: lastUsedText
       });
     });
-    meta.append(dirSpan, dailySpan, totalSpan);
-    info.append(head, meta);
+    usageCol.append(dailySpan);
+    if (item.daily_max_count !== null || item.daily_max_bytes !== null) {
+      const countRatio = item.daily_max_count ? item.daily_upload_count / item.daily_max_count : 0;
+      const bytesRatio = item.daily_max_bytes ? item.daily_bytes / item.daily_max_bytes : 0;
+      const pct = Math.min(100, Math.round(Math.max(countRatio, bytesRatio) * 100));
+      const meter = document.createElement("div");
+      meter.className = "token-quota-meter";
+      meter.setAttribute("aria-hidden", "true");
+      const fill = document.createElement("span");
+      fill.className = "token-quota-fill" + (pct >= 90 ? " is-high" : "");
+      fill.style.width = `${pct}%`;
+      meter.append(fill);
+      usageCol.append(meter);
+    }
+    usageCol.append(totalSpan);
 
     const actions = document.createElement("div");
-    actions.className = "row actions links-actions";
+    actions.className = "row actions links-actions token-col-actions";
     actions.append(localizedButton("编辑", () => openTokenDialog(item)));
     const details = document.createElement("details");
     const summary = document.createElement("summary");
@@ -1163,15 +1243,16 @@ async function refreshTokens() {
     details.append(summary, menu);
     attachFloatingActionMenu(details, summary, menu);
     actions.append(details);
-    row.append(info, actions);
+    row.append(identity, dirCol, usageCol, actions);
     return row;
   }));
   $("tokens-empty").hidden = tokens.length > 0;
 }
 
-async function showWorkspaceView() {
+async function showWorkspaceView({ fromHistory = false, forceRefresh = false } = {}) {
   if ($("manager").hidden) return;
-  const view = location.hash === "#links" ? "links" : location.hash === "#tokens" ? "tokens" : "files";
+  const route = parseWorkspaceHash();
+  const view = route.view;
   $("file-view").hidden = view !== "files";
   $("links-view").hidden = view !== "links";
   $("tokens-view").hidden = view !== "tokens";
@@ -1181,8 +1262,22 @@ async function showWorkspaceView() {
     await Promise.all([loadFolderTree(), refreshLinks()]);
   } else if (view === "tokens") {
     await Promise.all([loadFolderTree(), refreshTokens()]);
-  } else if (!filesLoaded) {
-    await refresh();
+  } else {
+    let folderChanged = false;
+    if (fromHistory && route.folderId !== currentFolder()) {
+      const restored = route.folderId ? folderPath(route.folderId) : [];
+      if (route.folderId && !restored.length) {
+        folders = [];
+        syncWorkspaceLocation("", { replace: true });
+      } else {
+        folders = restored;
+      }
+      resetFilters();
+      folderChanged = true;
+    }
+    if (forceRefresh || folderChanged || !filesLoaded) {
+      await refresh();
+    }
   }
 }
 
@@ -1211,7 +1306,7 @@ async function remove(item, refreshAfter = true) {
   if (originalUnconfirmed) message += translate("，{count} 条原始消息未确认删除，请到原位置检查", { count: originalUnconfirmed });
   notice(message, originalUnconfirmed > 0 ? "warning" : "success");
   if (refreshAfter) {
-    if (item.kind === "folder") await loadFolderTree();
+    if (item.kind === "folder" || folderIndex.has(item.id)) await loadFolderTree();
     await refresh();
   }
   return true;
@@ -1288,7 +1383,7 @@ async function runBatch(items, label, progressKey, operation) {
       ? "error"
       : (failures.length > 0 || cancelled ? "warning" : "success");
     notice([summaryLine, ...failures].join("\n"), batchLevel);
-    if (completed && items.some(item => item.kind === "folder")) await loadFolderTree();
+    if (completed && items.some(item => item.kind === "folder" || folderIndex.has(item.id))) await loadFolderTree();
     await refresh();
   } finally {
     progressToast.close();
@@ -1422,7 +1517,9 @@ function renderItem(item, entries) {
     size.textContent = formatEntrySize(item.size);
     statsRow.append(size);
   }
-  const directUrl = !folder && isImageHostFolder(item.parent_id) ? directImageAddress(item) : null;
+  const inImageHost = !folder && isImageHostFolder(item.parent_id);
+  const directUrl = inImageHost ? directImageAddress(item) : null;
+  if (inImageHost) statsRow.classList.add("is-image-host-stats");
   if (folder && item.referer_allowlist !== null && item.referer_allowlist !== undefined) {
     const refBadge = document.createElement("small");
     refBadge.className = "sharing-badge is-inherited";
@@ -1645,27 +1742,37 @@ async function refresh(focus = null, folderTree = null) {
     crumbs.replaceChildren();
   } else {
     const root = button("/", goRoot);
+    root.className = "breadcrumb-root";
     root.setAttribute("aria-label", "/");
     moveTarget(root, null, "/");
     crumbs.replaceChildren(root);
+    const makeSep = () => {
+      const sep = document.createElement("span");
+      sep.className = "breadcrumb-sep";
+      sep.setAttribute("aria-hidden", "true");
+      sep.textContent = "/";
+      return sep;
+    };
     for (const [index, folder] of folders.entries()) {
-      if (index > 0) crumbs.append(" / ");
+      if (index > 0) crumbs.append(makeSep());
       const crumb = button(folder.name, async () => {
         folders = folders.slice(0, index + 1);
         resetFilters();
+        syncWorkspaceLocation(folderHash(currentFolder()));
         await refresh();
       });
+      crumb.className = "breadcrumb-segment";
       crumb.title = folder.name;
       moveTarget(crumb, folder.id, folder.name);
       crumbs.append(crumb);
     }
     if (query || tag) {
-      if (folders.length > 0) crumbs.append(" / ");
-      const label = document.createTextNode("");
-      localizeValue(label, () => translate("全局搜索"), "data");
+      if (folders.length > 0) crumbs.append(makeSep());
+      const label = document.createElement("span");
+      label.className = "breadcrumb-label";
+      localizeValue(label, () => translate("全局搜索"));
       crumbs.append(label);
     }
-    crumbs.scrollLeft = crumbs.scrollWidth;
   }
   const entries = $("entries");
   stopCovers?.disconnect();
@@ -1938,14 +2045,21 @@ $("login").addEventListener("submit", async (event) => {
     loginButton.disabled = false;
   }
 });
+function navigateWorkspace(view) {
+  const hash = view === "links" ? "#links" : view === "tokens" ? "#tokens" : folderHash(currentFolder());
+  syncWorkspaceLocation(hash);
+  void action(() => showWorkspaceView())();
+}
 $("logout").addEventListener("click", () => { loggedOut(); notice(); });
-$("manage-files").addEventListener("click", () => { location.hash = ""; });
-$("manage-links").addEventListener("click", () => { location.hash = "links"; });
-$("manage-tokens").addEventListener("click", () => { location.hash = "tokens"; });
-$("back-to-files").addEventListener("click", () => { location.hash = ""; });
-$("back-from-tokens").addEventListener("click", () => { location.hash = ""; });
-window.addEventListener("hashchange", action(showWorkspaceView));
+$("manage-files").addEventListener("click", () => navigateWorkspace("files"));
+$("manage-links").addEventListener("click", () => navigateWorkspace("links"));
+$("manage-tokens").addEventListener("click", () => navigateWorkspace("tokens"));
+$("back-to-files").addEventListener("click", () => navigateWorkspace("files"));
+$("back-from-tokens").addEventListener("click", () => navigateWorkspace("files"));
+window.addEventListener("popstate", action(() => showWorkspaceView({ fromHistory: true })));
+window.addEventListener("hashchange", action(() => showWorkspaceView({ fromHistory: true })));
 $("create-token").addEventListener("click", () => openTokenDialog(null));
+$("tokens-empty-create")?.addEventListener("click", () => openTokenDialog(null));
 $("copy-webdav-url")?.addEventListener("click", () => {
   const davUrl = $("webdav-endpoint-url")?.textContent || `${location.origin}/dav`;
   void copyLinkText(davUrl, (msg) => notice(msg), "已复制 WebDAV 地址");
@@ -2220,11 +2334,15 @@ for (const input of searchForm.querySelectorAll('input[type="search"]')) {
 $("file-type").addEventListener("change", () => searchForm.requestSubmit());
 searchForm.elements.sort.addEventListener("change", () => searchForm.requestSubmit());
 $("new-folder").addEventListener("click", action(async () => {
+  const pathPrefix = folders.length ? "/" + folders.map((f) => f.name).join("/") + "/" : "/";
   const name = await promptInput({
     title: translate("新建目录"),
-    label: translate("目录名称"),
-    placeholder: translate("目录名称"),
-    confirmLabel: translate("新建目录"),
+    ariaLabel: translate("目录名称"),
+    prefix: pathPrefix,
+    prefixIcon: "folder",
+    placeholder: translate("输入新目录名称"),
+    confirmLabel: translate("创建"),
+    compact: true,
     validate: (val) => val ? "" : translate("目录名称不能为空。")
   }, translate);
   if (name === null) return;
@@ -2322,11 +2440,11 @@ for (const close of document.querySelectorAll("[data-close]")) {
   close.addEventListener("click", () => close.closest("dialog").close());
 }
 async function goRoot() {
-  if (location.hash === "#links" || location.hash === "#tokens") location.hash = "";
   folders = [];
   resetFilters();
   setAdminSidebarOpen(false);
-  await refresh();
+  syncWorkspaceLocation("");
+  await showWorkspaceView({ forceRefresh: true });
 }
 
 api("/api/config").then(applyConfig).catch(() => {});
