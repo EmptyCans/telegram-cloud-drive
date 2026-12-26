@@ -492,6 +492,19 @@ const messages = new Map([
   ["无法打开预览，请尝试下载原文件。",["Could not load preview. Download the original file instead.","미리보기를 불러올 수 없습니다. 원본 파일을 다운로드하세요.","プレビューを読み込めませんでした。元のファイルをダウンロードしてください。"]],
   ["请求超时，请重试。",["Request timed out. Try again.","요청 시간이 초과되었습니다. 다시 시도하세요.","リクエストがタイムアウトしました。再試行してください。"]],
   ["请求过于频繁，请稍后重试。",["Too many requests. Try again shortly.","요청이 너무 많습니다. 잠시 후 다시 시도하세요.","リクエストが多すぎます。しばらくしてから再試行してください。"]],
+  ["添加文件、目录或便签",["Add files, folders, or notes","파일, 폴더 또는 메모 추가","ファイル・フォルダー・メモを追加"]],
+  ["快速添加",["Quick add","빠른 추가","クイック追加"]],
+  ["便签",["Note","메모","メモ"]],
+  ["文件名",["File name","파일 이름","ファイル名"]],
+  ["例如：备忘.txt",["e.g. memo.txt","예: memo.txt","例：memo.txt"]],
+  ["文件名不能为空，且不能包含 / 或 \\",["File name cannot be empty or contain / or \\","파일 이름은 비워 둘 수 없으며 / 또는 \\를 포함할 수 없습니다","ファイル名は空にできず、/ や \\ を含められません"]],
+  ["文本内容",["Content","내용","内容"]],
+  ["输入或粘贴文字…",["Write or paste a note…","텍스트를 입력하거나 붙여넣으세요…","メモを入力または貼り付け…"]],
+  ["请输入文本内容",["Please enter text content","텍스트 내용을 입력하세요","テキスト内容を入力してください"]],
+  ["文本大小不能超过 {limit} MiB",["Text cannot exceed {limit} MiB","텍스트 크기는 {limit} MiB를 초과할 수 없습니다","テキストサイズは {limit} MiB を超えることはできません"]],
+  ["Ctrl+Enter 保存 · {limit} MiB 内",["Ctrl+Enter to save · Max {limit} MiB","Ctrl+Enter 저장 · 최대 {limit} MiB","Ctrl+Enter で保存 · {limit} MiB まで"]],
+  ["支持拖放或 Ctrl+V 粘贴上传",["Or drag & drop / Ctrl+V paste","드래그 앤 드롭 또는 Ctrl+V 붙여넣기","ドラッグ＆ドロップまたは Ctrl+V でアップロード"]],
+  ["拖放或粘贴到这里，或从右上角「添加」开始。",["Drop or paste here, or use Add in the top right.","여기에 끌어 놓거나 붙여넣고, 오른쪽 위 '추가'에서 시작하세요.","ここにドロップまたは貼り付けるか、右上の「追加」から始められます。"]],
 ]);
 
 function preferredLanguage() {

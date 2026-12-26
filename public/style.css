@@ -699,8 +699,191 @@ input::placeholder, textarea::placeholder { color: var(--placeholder); opacity: 
   gap: 6px;
   margin-left: auto;
 }
-.workspace-head-actions > :is(button, .view-switch) { min-height: 34px; }
+.workspace-head-actions > :is(button, .view-switch),
+.add-dock > .add-trigger { min-height: 34px; }
 .workspace-head-actions > button { padding: 5px 12px; font-size: 13px; }
+.workspace-head-actions > button.mkdir-button {
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  display: inline-grid;
+  place-items: center;
+  color: var(--muted);
+  flex: none;
+}
+.workspace-head-actions > button.mkdir-button:hover:not(:disabled) { color: var(--text); }
+
+.add-dock { position: relative; display: inline-flex; flex: none; }
+.add-dock > .add-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 13px 5px 11px;
+  font-size: 13px;
+  font-weight: 560;
+  border-radius: 8px;
+}
+.add-dock > .add-trigger svg {
+  flex: none;
+  transition: transform 160ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.add-dock > .add-trigger[aria-expanded="true"] svg { transform: rotate(45deg); }
+
+.action-panel.add-speed-dial {
+  min-width: 248px;
+  padding: 8px;
+  gap: 0;
+  overflow: visible;
+}
+.action-panel.add-speed-dial::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -12px;
+  height: 14px;
+}
+.add-dial-grid {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(74px, 1fr);
+  gap: 6px;
+}
+.action-panel button.add-dial-tile {
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  gap: 5px;
+  padding: 11px 8px 9px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+  text-align: center;
+  font-size: 12.5px;
+  font-weight: 560;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, transform 120ms ease;
+}
+.action-panel button.add-dial-tile svg { color: var(--muted); transition: color 120ms ease; }
+.action-panel button.add-dial-tile:hover:not(:disabled),
+.action-panel button.add-dial-tile:focus-visible:not(:disabled) {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 44%, var(--border));
+  color: var(--accent-strong);
+  transform: translateY(-1px);
+  outline: none;
+}
+.action-panel button.add-dial-tile:hover:not(:disabled) svg,
+.action-panel button.add-dial-tile:focus-visible:not(:disabled) svg {
+  color: var(--accent);
+}
+.add-dial-foot {
+  display: grid;
+  gap: 1px;
+  margin-top: 7px;
+  padding: 6px 4px 1px;
+  border-top: 1px solid var(--border-subtle);
+  text-align: center;
+}
+.add-dial-foot .upload-limit-hint {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.action-panel.note-popover {
+  width: min(calc(100vw - 16px), 348px);
+  padding: 10px 12px 11px;
+  gap: 0;
+}
+.note-popover-form { display: grid; gap: 8px; }
+.note-popover-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.note-popover-icon { color: var(--muted); flex: none; }
+.note-popover .note-popover-head > input.note-popover-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  padding: 3px 6px;
+  font-size: 12.5px;
+  font-weight: 560;
+  color: var(--text);
+  box-shadow: none;
+}
+.note-popover .note-popover-head > input.note-popover-name:hover:not(:disabled):not(:focus),
+.note-popover .note-popover-head > input.note-popover-name:focus {
+  background: var(--surface-subtle);
+  outline: none;
+}
+.action-panel button.note-popover-close {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 7px;
+  color: var(--muted);
+  text-align: center;
+}
+.action-panel button.note-popover-close:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--hover);
+}
+textarea.note-popover-body {
+  width: 100%;
+  min-height: 132px;
+  max-height: 240px;
+  resize: vertical;
+  border: 1px solid var(--border-subtle);
+  border-radius: 9px;
+  padding: 8px 10px;
+  font: 13.5px/1.55 inherit;
+  color: var(--text);
+  background: var(--surface);
+}
+textarea.note-popover-body:focus {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  outline: none;
+}
+.note-popover-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.note-popover-hint {
+  font-size: 11px;
+  color: var(--muted);
+  min-width: 0;
+}
+.action-panel button.primary.note-popover-save {
+  min-height: 30px;
+  padding: 5px 14px;
+  border: 1px solid var(--primary);
+  border-radius: 7px;
+  background: var(--primary);
+  color: #ffffff;
+  box-shadow: var(--primary-shadow);
+  font-size: 12.5px;
+  font-weight: 560;
+  text-align: center;
+}
+.action-panel button.primary.note-popover-save:hover:not(:disabled) {
+  background: var(--primary-hover);
+  border-color: var(--primary-hover);
+}
+.action-panel button.primary.note-popover-save:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
 .workspace-filters { justify-content: space-between; gap: 8px; }
 .toolbar-filters { gap: 6px; }
 #search .toolbar-filters > :is(.ui-select, select, input),
@@ -718,7 +901,7 @@ input::placeholder, textarea::placeholder { color: var(--placeholder); opacity: 
   padding: 5px 10px 5px 11px;
   font-size: 13px;
 }
-#toggle-image-host { padding: 4px 10px; font-size: 12.5px; min-height: 30px; flex: none; }
+#toggle-image-host, .image-config-toggle { padding: 4px 10px; font-size: 12.5px; min-height: 30px; flex: none; }
 :is(#search, #inbox-search) .search-field { flex: 1 1 220px; min-width: min(160px, 100%); min-height: 34px; }
 :is(#search, #inbox-search) .search-field input { font-size: 13px; padding-block: 5px; }
 .search-field {
@@ -842,7 +1025,7 @@ input::placeholder, textarea::placeholder { color: var(--placeholder); opacity: 
   flex: none;
   overflow-x: hidden;
 }
-#manager .upload-target {
+#manager .upload-target, .inbox-panel .upload-target {
   outline: 2px dashed var(--accent);
   outline-offset: -2px;
   background: color-mix(in srgb, var(--accent-soft) 72%, var(--surface));
@@ -1400,7 +1583,8 @@ input::placeholder, textarea::placeholder { color: var(--placeholder); opacity: 
 .sharing-badge.is-inherited { color: var(--muted); background: var(--surface-subtle); border-color: var(--border); }
 .sharing-badge.is-expired { color: var(--muted); background: var(--surface); border-color: var(--border-strong); border-style: dashed; }
 .sharing-badge.is-image-host { color: var(--text); background: var(--surface-input); border-color: var(--border-strong); font-weight: 600; }
-#toggle-image-host[aria-pressed="true"] {
+#toggle-image-host[aria-pressed="true"],
+.image-config-toggle[aria-expanded="true"] {
   color: var(--image-host-text);
   background: var(--image-host-background);
   border-color: var(--image-host-border);
@@ -1710,15 +1894,6 @@ input::placeholder, textarea::placeholder { color: var(--placeholder); opacity: 
 #inbox-start-message { font-size: 14.5px; font-weight: 600; color: var(--text); max-width: 38ch; }
 .inbox-toolbar .inbox-breadcrumbs { flex: 1 1 120px; }
 .inbox-toolbar > select { padding: 6px 10px; font-size: 13px; min-height: 34px; }
-button.mkdir-button, #search > .mkdir-button {
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 34px;
-  height: 34px;
-  padding: 0;
-  border-radius: 8px;
-}
 
 .inbox-readonly-note {
   margin: 0 0 10px;
@@ -1776,47 +1951,7 @@ button.mkdir-button, #search > .mkdir-button {
 .inbox-path-menu .action-panel a { overflow-wrap: anywhere; }
 .inbox-panel :is(a, strong) { overflow-wrap: anywhere; }
 
-.upload-toolbar {
-  display: grid;
-  gap: 8px;
-  margin-top: 0;
-  padding: 12px 0 0;
-  border-top: 1px solid var(--border);
-  border-radius: 0;
-  background: transparent;
-  transition: border-color 150ms ease, background-color 150ms ease;
-}
-.upload-primary-bar { justify-content: space-between; gap: 8px 12px; }
-.upload-actions-group { gap: 6px; }
-.upload-actions-group button { min-height: 32px; padding: 4px 11px; font-size: 12.5px; }
-button[aria-expanded="true"]#admin-note-toggle,
-button[aria-expanded="true"]#inbox-note-toggle {
-  color: var(--accent-strong);
-  border-color: var(--notice-border);
-  background: var(--accent-soft);
-}
 .upload-limit-hint { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
-#inbox-form.inbox-dragging {
-  outline: 2px dashed var(--accent);
-  outline-offset: -2px;
-  background: var(--accent-soft);
-}
-.upload-note { display: flex; align-items: center; gap: 8px; }
-.upload-note textarea {
-  flex: 1;
-  min-width: 0;
-  min-height: 36px;
-  max-height: 88px;
-  resize: vertical;
-  padding: 7px 11px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--surface);
-  color: var(--text);
-  font-size: 13.5px;
-  transition: border-color 140ms ease, box-shadow 140ms ease;
-}
-.upload-note > button { min-height: 36px; padding-inline: 14px; border-radius: 10px; font-size: 13px; }
 
 .inbox-grid {
   display: grid;
@@ -2343,17 +2478,18 @@ dialog.media-preview {
   mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='3' width='18' height='18' rx='3'/%3E%3Ccircle cx='8.5' cy='8.5' r='1.6'/%3E%3Cpath d='m21 15-4.6-4.6a1.5 1.5 0 0 0-2.1 0L6 19'/%3E%3C/svg%3E") center / contain no-repeat;
 }
 
-/* Compact Image-Host bar & Post-upload results */
-.image-bed-dropzone {
+/* Collapsible Image-Host config strip & Post-upload results */
+.image-bed-config-bar {
   display: grid;
-  gap: 8px;
+  gap: 10px;
   margin-bottom: 10px;
-  padding: 9px 13px;
+  padding: 11px 13px;
   border: 1px solid var(--image-host-border);
   border-radius: 10px;
-  background: var(--image-host-background);
+  background: color-mix(in srgb, var(--image-host-background) 46%, var(--surface));
+  animation: pop-in 140ms cubic-bezier(0.16, 1, 0.3, 1);
 }
-.image-bed-top {
+.image-bed-config-head {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -2387,19 +2523,6 @@ dialog.media-preview {
   cursor: pointer;
 }
 .webp-switch input { width: 15px; height: 15px; margin: 0; cursor: pointer; }
-.image-bed-config-drawer summary {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 3px 8px;
-  border: 0;
-  border-radius: 7px;
-  color: var(--image-host-text);
-  font-size: 12px;
-  font-weight: 600;
-}
-.image-bed-config-drawer summary:hover { background: color-mix(in srgb, var(--image-host-background) 75%, var(--surface)); }
-.image-bed-drawer-body { display: grid; gap: 8px; margin-top: 8px; }
 .image-api-bar { flex: 1 0 100%; gap: 8px; }
 .image-api-url {
   flex: 1 1 200px;
@@ -2567,17 +2690,22 @@ dialog.image-api-dialog { width: min(92vw, 540px); }
   }
   .sidebar-mobile-head button { display: grid; place-items: center; width: 44px; height: 44px; padding: 0; border-radius: 10px; }
 
-  .mkdir-button, .workspace-head-actions > button {
-    min-width: 40px;
+  .workspace-head-actions > :is(button, .view-switch),
+  .add-dock > .add-trigger {
+    min-width: 34px;
     min-height: 40px;
   }
+  .workspace-head-actions > button.mkdir-button {
+    width: 40px;
+    height: 40px;
+  }
+  .action-panel button.add-dial-tile { padding: 12px 10px 10px; }
   .toast-stack.is-top-right { top: 66px; }
   .toast-stack.is-bottom-right { bottom: 12px; }
   .github-project, .admin-session-utils button {
     min-width: 36px;
     min-height: 36px;
   }
-  .upload-actions-group button, .upload-note > button { min-height: 40px; }
   .toolbar-filters { width: 100%; }
   .toolbar-filters > :is(.ui-select, select, input),
   :is(#search, #inbox-search) .toolbar-filters > :is(.ui-select, select, input) { flex: 1 1 110px; min-height: 40px; }
@@ -2591,7 +2719,7 @@ dialog.image-api-dialog { width: min(92vw, 540px); }
   .rename-input,
   #admin-image-subpath,
   #admin-image-tags { font-size: 16px !important; }
-  #token, .upload-note textarea { font-size: 16px; }
+  #token { font-size: 16px; }
 }
 
 @media (max-width: 420px) {

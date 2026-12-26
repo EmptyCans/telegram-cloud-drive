@@ -7,13 +7,9 @@ import { formatEntryDate, entryExtension, formatEntryKind, formatEntrySize, popu
 import { bindViewSwitch } from "./view-switch.js";
 import { createUploadFeedback, droppedItems, pastedFiles, selectedDirectoryItems, uploadDirectories, uploadFile } from "./uploads.js";
 import { bindImageApiBar, bindWebpToggle, compressImageForUpload, copyLinkText, directImageAddress, formatImageLinks, isHostableImageFile } from "./image-bed.js";
-import { bindFilterDrawer, bindNoteDrawer, bindSidebarTreeToggle, choiceDialog, confirmAction, createCloseIcon, createMoreIcon, createToastManager, editTagsDialog, enhanceSelects, promptInput, setAlertBox, setFieldInvalid, syncHeaderHeight } from "./ui-feedback.js";
+import { bindAddDock, bindFilterDrawer, bindSidebarTreeToggle, choiceDialog, confirmAction, createCloseIcon, createMoreIcon, createToastManager, editTagsDialog, enhanceSelects, promptInput, setAlertBox, setFieldInvalid, syncHeaderHeight } from "./ui-feedback.js";
 
 const $ = (id) => document.getElementById(id);
-const uploadForm = $("upload-form");
-const uploadNote = $("upload-note");
-const sendNote = $("send-note");
-const setAdminNoteOpen = bindNoteDrawer($("admin-note-toggle"), $("admin-note-panel"), uploadNote);
 bindFilterDrawer($("admin-filter-toggle"), $("admin-toolbar-filters"));
 const searchForm = $("search");
 localizeDrive();
@@ -24,6 +20,14 @@ const MiB = 1024 * 1024;
 const pageSize = 50;
 let token = sessionStorage.getItem("cloud-drive-token") ?? "";
 let config = { title: "云盘", description: "", maxUploadMiB: 20 };
+const directoryInput = $("directory-input");
+const addDock = bindAddDock($("admin-add-wrap"), $("admin-add-trigger"), $("admin-add-menu"), {
+  translate,
+  maxUploadMiB: config.maxUploadMiB,
+  onPickFiles: () => $("file-input").click(),
+  onPickDirectory: () => directoryInput.click(),
+  onSaveNote: async (file) => (await upload([file])) > 0
+});
 let folders = [];
 let folderIndex = new Map();
 const expandedFolders = new Set();
@@ -236,6 +240,7 @@ function applyConfig(value) {
   $("description").hidden = !value.description;
   localizeValue(document.querySelector("title"), title);
   updateUploadLimitText();
+  addDock.setMaxUploadMiB(config.maxUploadMiB);
 }
 updateUploadLimitText();
 
@@ -255,10 +260,11 @@ function loggedOut() {
   stopCovers?.disconnect();
   stopCovers = undefined;
   closeActiveActionMenu();
-  $("admin-image-bar").hidden = true;
+  addDock.close({ reset: true });
+  $("admin-image-config").hidden = true;
+  $("admin-image-config-toggle").hidden = true;
+  $("admin-image-config-toggle").setAttribute("aria-expanded", "false");
   $("toggle-image-host").hidden = true;
-  $("choose-files").hidden = false;
-  setAdminNoteOpen(false);
   $("entries").replaceChildren();
   $("folder-tree").replaceChildren();
   const wasActiveSession = !$("manager").hidden || !$("session-loading").hidden;
@@ -455,14 +461,22 @@ function imageHostBadge(item) {
   return badge;
 }
 
+function setImageConfigOpen(open) {
+  const configPanel = $("admin-image-config");
+  const configToggle = $("admin-image-config-toggle");
+  const show = Boolean(open) && !configToggle.hidden;
+  configPanel.hidden = !show;
+  configToggle.setAttribute("aria-expanded", String(show));
+}
+
 function updateImageHostToolbar() {
   const activeId = currentFolder();
   const toggle = $("toggle-image-host");
-  const bar = $("admin-image-bar");
+  const configToggle = $("admin-image-config-toggle");
   if (!activeId || query || tag) {
     toggle.hidden = true;
-    bar.hidden = true;
-    $("choose-files").hidden = false;
+    configToggle.hidden = true;
+    setImageConfigOpen(false);
     return;
   }
   const folder = folderIndex.get(activeId);
@@ -473,9 +487,12 @@ function updateImageHostToolbar() {
   toggle.disabled = inherited;
   toggle.setAttribute("aria-pressed", String(enabled));
   localizeValue(toggle, () => translate(inherited ? "随上级图床" : direct ? "关闭图床" : "设为图床"));
-  bar.hidden = !enabled;
-  $("choose-files").hidden = enabled;
-  if (enabled && folder) {
+  configToggle.hidden = !enabled;
+  if (!enabled) {
+    setImageConfigOpen(false);
+    return;
+  }
+  if (folder) {
     const apiInfo = folderImageApiInfo(folder);
     updateAdminApiBar(apiInfo);
     const effective = effectiveFolderAllowlist(folder.id, true);
@@ -1653,6 +1670,7 @@ async function refresh(focus = null, folderTree = null) {
   const entries = $("entries");
   stopCovers?.disconnect();
   closeActiveActionMenu();
+  addDock.close({ reset: true });
   visibleEntries = result.entries;
   const hasViewsColumn = Boolean(currentFolder() && isImageHostFolder(currentFolder())) ||
     visibleEntries.some((entry) => entry.kind !== "folder" && isImageHostFolder(entry.parent_id) && Boolean(directImageAddress(entry)));
@@ -1682,7 +1700,8 @@ async function refresh(focus = null, folderTree = null) {
       const uploadBtn = localizedButton("上传文件", () => $("file-input").click());
       uploadBtn.className = "primary";
       const mkdirBtn = localizedButton("新建文件夹", () => $("new-folder").click());
-      emptyActions.append(uploadBtn, mkdirBtn);
+      const noteBtn = localizedButton("文本便签", () => addDock.openNote());
+      emptyActions.append(uploadBtn, mkdirBtn, noteBtn);
     }
   }
   $("pagination").hidden = !page && !result.hasMore;
@@ -1695,17 +1714,11 @@ function upload(files) {
   if (files.length) return uploadItems(files.map(file => ({ file, path: [] })));
 }
 
-function updateSendNote() {
-  sendNote.disabled = uploading || !uploadNote.value.trim();
-}
-
 function setUploadBusy(busy) {
   uploading = busy;
-  $("choose-files").disabled = $("choose-directory").disabled = busy;
-  $("admin-pick-images").disabled = $("admin-image-input").disabled = $("admin-webp").disabled = busy;
-  $("admin-image-subpath").disabled = $("admin-image-tags").disabled = busy;
-  uploadNote.readOnly = busy;
-  updateSendNote();
+  addDock.setBusy(busy);
+  $("new-folder").disabled = $("choose-directory").disabled = busy;
+  $("admin-webp").disabled = $("admin-image-subpath").disabled = $("admin-image-tags").disabled = busy;
 }
 
 async function uploadItems(items, parent = currentFolder()) {
@@ -1804,19 +1817,6 @@ async function uploadItems(items, parent = currentFolder()) {
     setUploadBusy(false);
   }
 }
-
-uploadNote.addEventListener("input", updateSendNote);
-uploadForm.addEventListener("submit", action(async event => {
-  event.preventDefault();
-  if (sendNote.disabled) return;
-  const timestamp = new Date().toISOString().replaceAll(":", "-");
-  const file = new File([uploadNote.value], timestamp + ".txt", { type: "text/plain" });
-  if (await upload([file])) {
-    uploadNote.value = "";
-    updateSendNote();
-    setAdminNoteOpen(false);
-  }
-}));
 
 $("batch-toggle").addEventListener("click", () => {
   const enabled = $("batch-toolbar").hidden;
@@ -2133,12 +2133,9 @@ $("toggle-image-host").addEventListener("click", action(async () => {
   await update(folder, { image_host: next });
   notice(translate(next ? "已开启「{name}」的图床权限" : "已关闭「{name}」的图床权限", { name: folder.name }), next ? "success" : "info");
 }));
-$("admin-pick-images").addEventListener("click", () => $("admin-image-input").click());
-$("admin-image-input").addEventListener("change", action(async (event) => {
-  const files = Array.from(event.target.files);
-  event.target.value = "";
-  await upload(files);
-}));
+$("admin-image-config-toggle").addEventListener("click", () => {
+  setImageConfigOpen($("admin-image-config").hidden);
+});
 const directoryScroll = $("directory-scroll");
 directoryScroll?.addEventListener("click", action(async (event) => {
   if ((event.target === directoryScroll || event.target === $("folder-tree")) && currentFolder()) {
@@ -2238,10 +2235,7 @@ $("new-folder").addEventListener("click", action(async () => {
 }));
 $("previous").addEventListener("click", action(async () => { page -= 1; await refresh(); }));
 $("next").addEventListener("click", action(async () => { page += 1; await refresh(); }));
-const directoryInput = $("directory-input");
-$("choose-files").addEventListener("click", () => $("file-input").click());
 $("choose-directory").hidden = !("webkitdirectory" in directoryInput);
-$("choose-directory").addEventListener("click", () => directoryInput.click());
 directoryInput.addEventListener("change", action(async () => {
   const items = selectedDirectoryItems(directoryInput.files);
   directoryInput.value = "";
@@ -2267,7 +2261,7 @@ $("manager").addEventListener("dragover", (event) => {
   if (draggedItem || !event.dataTransfer.types.includes("Files")) return;
   event.preventDefault();
   event.dataTransfer.dropEffect = uploading ? "none" : "copy";
-  const target = folderUnderPointer(event) ?? event.target.closest("#upload-form") ?? $("drop-zone");
+  const target = folderUnderPointer(event) ?? $("drop-zone");
   showUploadTarget(uploading ? undefined : target);
 });
 $("manager").addEventListener("dragleave", (event) => {

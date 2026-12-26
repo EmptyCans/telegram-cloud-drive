@@ -612,18 +612,459 @@ export async function copyTextSafely(text, notify, labelKey, translate) {
   }
 }
 
+const textNoteMimeTypes = new Map([
+  ["md", "text/markdown"],
+  ["markdown", "text/markdown"],
+  ["json", "application/json"],
+  ["csv", "text/csv"],
+  ["xml", "application/xml"],
+  ["yml", "text/plain"],
+  ["yaml", "text/plain"],
+  ["log", "text/plain"],
+  ["txt", "text/plain"]
+]);
+
+function defaultTextNoteName() {
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}-${pad(d.getMinutes())}-${pad(d.getSeconds())}.txt`;
+}
+
+function normalizeTextNoteFilename(raw) {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed || /[\\/]/.test(trimmed)) return "";
+  return /\.[^.\s]+$/.test(trimmed) ? trimmed : `${trimmed}.txt`;
+}
+
+function positionAnchoredPanel(panel, anchor) {
+  panel.classList.add("action-panel-floating");
+  const rect = anchor.getBoundingClientRect();
+  const panelRect = panel.getBoundingClientRect();
+  const left = Math.max(8, Math.min(rect.right - panelRect.width, window.innerWidth - panelRect.width - 8));
+  const spaceBelow = window.innerHeight - rect.bottom - 12;
+  const spaceAbove = rect.top - 12;
+  const top = panelRect.height <= spaceBelow || spaceBelow >= spaceAbove
+    ? Math.min(rect.bottom + 6, Math.max(8, window.innerHeight - panelRect.height - 8))
+    : Math.max(8, rect.top - panelRect.height - 6);
+  panel.style.left = `${Math.round(left)}px`;
+  panel.style.top = `${Math.round(top)}px`;
+}
+
+let activeDockClose = null;
+
 /**
- * Toggles an expandable inline drawer panel cleanly with ARIA state.
+ * Binds the unified "+ Add" hover/click speed-dial and transitions seamlessly into an anchored note popover.
  */
-export function bindNoteDrawer(toggle, panel, textarea) {
-  if (!toggle || !panel) return () => {};
-  const setOpen = (open) => {
-    panel.hidden = !open;
-    toggle.setAttribute("aria-expanded", String(open));
-    if (open && textarea) queueMicrotask(() => textarea.focus());
+export function bindAddDock(
+  wrap,
+  trigger,
+  menu,
+  {
+    translate,
+    maxUploadMiB = 20,
+    onPickFiles,
+    onPickDirectory,
+    onSaveNote
+  } = {}
+) {
+  const noop = {
+    openMenu() {},
+    openNote() {},
+    close() {},
+    setBusy() {},
+    setMaxUploadMiB() {}
   };
-  toggle.addEventListener("click", () => setOpen(panel.hidden));
-  return setOpen;
+  if (!wrap || !trigger || !menu) return noop;
+
+  let mode = "closed";
+  let busy = false;
+  let saving = false;
+  let currentMaxMiB = Number(maxUploadMiB) || 20;
+  let openTimer = 0;
+  let closeTimer = 0;
+  let openedViaHoverAt = 0;
+
+  const hoverFineQuery = window.matchMedia?.("(hover: hover) and (pointer: fine)");
+  const prefersHover = () => Boolean(hoverFineQuery?.matches);
+
+  const notePopover = document.createElement("div");
+  notePopover.className = "action-panel note-popover";
+  notePopover.hidden = true;
+  notePopover.setAttribute("role", "dialog");
+  notePopover.setAttribute("aria-modal", "false");
+  localizeValue(notePopover, () => translate("文本便签"), "@aria-label");
+
+  const noteForm = document.createElement("form");
+  noteForm.className = "note-popover-form";
+  noteForm.noValidate = true;
+
+  const noteHead = document.createElement("div");
+  noteHead.className = "note-popover-head";
+  const noteIcon = svgIcon(
+    ["M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z", "M14 2v6h6"],
+    15
+  );
+  noteIcon.classList.add("note-popover-icon");
+
+  const nameInput = document.createElement("input");
+  nameInput.className = "note-popover-name";
+  nameInput.type = "text";
+  nameInput.maxLength = 180;
+  localizeValue(nameInput, () => translate("文件名"), "@aria-label");
+  localizeValue(nameInput, () => translate("例如：备忘.txt"), "@placeholder");
+
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.className = "note-popover-close";
+  localizeValue(closeBtn, () => translate("关闭"), "@aria-label");
+  closeBtn.append(createCloseIcon(14));
+  noteHead.append(noteIcon, nameInput, closeBtn);
+
+  const bodyInput = document.createElement("textarea");
+  bodyInput.className = "note-popover-body";
+  bodyInput.rows = 6;
+  localizeValue(bodyInput, () => translate("文本内容"), "@aria-label");
+  localizeValue(bodyInput, () => translate("输入或粘贴文字…"), "@placeholder");
+
+  const errorEl = document.createElement("p");
+  errorEl.className = "ui-modal-error";
+  errorEl.hidden = true;
+
+  const noteFoot = document.createElement("div");
+  noteFoot.className = "note-popover-foot";
+  const hintEl = document.createElement("span");
+  hintEl.className = "note-popover-hint";
+  localizeValue(hintEl, () => translate("Ctrl+Enter 保存 · {limit} MiB 内", { limit: currentMaxMiB }));
+
+  const saveBtn = document.createElement("button");
+  saveBtn.type = "submit";
+  saveBtn.className = "primary note-popover-save";
+  localizeValue(saveBtn, () => translate("保存"));
+  noteFoot.append(hintEl, saveBtn);
+
+  noteForm.append(noteHead, bodyInput, errorEl, noteFoot);
+  notePopover.append(noteForm);
+  wrap.append(notePopover);
+
+  function clearTimers() {
+    if (openTimer) {
+      clearTimeout(openTimer);
+      openTimer = 0;
+    }
+    if (closeTimer) {
+      clearTimeout(closeTimer);
+      closeTimer = 0;
+    }
+  }
+
+  function menuButtons() {
+    return [...menu.querySelectorAll("button[data-add-kind]:not(:disabled):not([hidden])")];
+  }
+
+  function clearNoteError() {
+    if (!errorEl.hidden) setAlertBox(errorEl, "");
+    setFieldInvalid(nameInput, false);
+    setFieldInvalid(bodyInput, false);
+  }
+
+  function showNoteError(msg, field) {
+    setAlertBox(errorEl, msg, { error: true });
+    if (field) {
+      setFieldInvalid(field, true);
+      field.focus();
+    }
+  }
+
+  function showLayer(panel) {
+    if (typeof panel.showPopover === "function") panel.popover = "manual";
+    panel.hidden = false;
+    try {
+      if (typeof panel.showPopover === "function") panel.showPopover();
+    } catch {}
+    positionAnchoredPanel(panel, trigger);
+  }
+
+  function hideLayer(panel) {
+    if (panel.hidden) return;
+    panel.hidden = true;
+    panel.style.left = "";
+    panel.style.top = "";
+    try {
+      if (typeof panel.hidePopover === "function") panel.hidePopover();
+    } catch {}
+  }
+
+  function bindGlobalListeners() {
+    document.addEventListener("pointerdown", onDocPointerDown, true);
+    document.addEventListener("keydown", onWindowKeydown, true);
+    window.addEventListener("scroll", onScrollOrResize, true);
+    window.addEventListener("resize", onScrollOrResize);
+  }
+
+  function unbindGlobalListeners() {
+    document.removeEventListener("pointerdown", onDocPointerDown, true);
+    document.removeEventListener("keydown", onWindowKeydown, true);
+    window.removeEventListener("scroll", onScrollOrResize, true);
+    window.removeEventListener("resize", onScrollOrResize);
+  }
+
+  function syncStateClasses() {
+    wrap.classList.toggle("is-menu-open", mode === "menu");
+    wrap.classList.toggle("is-note-open", mode === "note");
+    trigger.setAttribute("aria-expanded", String(mode !== "closed"));
+  }
+
+  function close({ restoreFocus = false, reset = false } = {}) {
+    clearTimers();
+    if (reset) {
+      bodyInput.value = "";
+      nameInput.value = "";
+    }
+    clearNoteError();
+    if (mode === "closed") return;
+    hideLayer(menu);
+    hideLayer(notePopover);
+    mode = "closed";
+    openedViaHoverAt = 0;
+    syncStateClasses();
+    unbindGlobalListeners();
+    if (activeDockClose === close) activeDockClose = null;
+    if (restoreFocus && trigger.isConnected && !trigger.disabled) trigger.focus({ preventScroll: true });
+  }
+
+  function onDocPointerDown(event) {
+    if (mode === "closed" || saving) return;
+    if (wrap.contains(event.target) || menu.contains(event.target) || notePopover.contains(event.target)) return;
+    if (mode === "note" && bodyInput.value.trim()) return;
+    close({ restoreFocus: false });
+  }
+
+  function onWindowKeydown(event) {
+    if (mode === "closed") return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!saving) close({ restoreFocus: true });
+    }
+  }
+
+  function onScrollOrResize(event) {
+    if (mode === "closed") return;
+    if (mode === "menu") {
+      if (event.type === "scroll" && menu.contains(event.target)) return;
+      close({ restoreFocus: false });
+      return;
+    }
+    if (event.type === "scroll" && notePopover.contains(event.target)) return;
+    if (!trigger.isConnected || wrap.hidden) {
+      close({ restoreFocus: false });
+      return;
+    }
+    positionAnchoredPanel(notePopover, trigger);
+  }
+
+  function openMenu({ source = "click", focusFirst = false } = {}) {
+    if (busy || saving || trigger.disabled || !trigger.isConnected || wrap.hidden) return;
+    clearTimers();
+    if (activeDockClose && activeDockClose !== close) activeDockClose({ restoreFocus: false });
+    hideLayer(notePopover);
+    mode = "menu";
+    openedViaHoverAt = source === "hover" ? performance.now() : 0;
+    showLayer(menu);
+    syncStateClasses();
+    activeDockClose = close;
+    bindGlobalListeners();
+    if (focusFirst) {
+      queueMicrotask(() => {
+        if (mode === "menu") menuButtons()[0]?.focus({ preventScroll: true });
+      });
+    }
+  }
+
+  function openNote({ fileName = "", body = "" } = {}) {
+    if (busy || saving || trigger.disabled || !trigger.isConnected || wrap.hidden) return;
+    clearTimers();
+    if (activeDockClose && activeDockClose !== close) activeDockClose({ restoreFocus: false });
+    hideLayer(menu);
+    clearNoteError();
+    if (fileName) nameInput.value = fileName;
+    else if (!bodyInput.value.trim() || !nameInput.value.trim()) nameInput.value = defaultTextNoteName();
+    if (body) bodyInput.value = body;
+    mode = "note";
+    openedViaHoverAt = 0;
+    showLayer(notePopover);
+    syncStateClasses();
+    activeDockClose = close;
+    bindGlobalListeners();
+    queueMicrotask(() => {
+      if (mode === "note") bodyInput.focus({ preventScroll: true });
+    });
+  }
+
+  function scheduleHoverClose() {
+    clearTimers();
+    if (mode !== "menu") return;
+    closeTimer = setTimeout(() => {
+      closeTimer = 0;
+      if (mode === "menu" && !menu.contains(document.activeElement)) close({ restoreFocus: false });
+    }, 180);
+  }
+
+  trigger.addEventListener("pointerenter", (event) => {
+    if (event.pointerType !== "mouse" || !prefersHover() || busy || saving || trigger.disabled) return;
+    clearTimers();
+    if (mode !== "closed") return;
+    openTimer = setTimeout(() => {
+      openTimer = 0;
+      openMenu({ source: "hover" });
+    }, 45);
+  });
+
+  trigger.addEventListener("pointerleave", (event) => {
+    if (event.pointerType !== "mouse" || !prefersHover()) return;
+    scheduleHoverClose();
+  });
+
+  menu.addEventListener("pointerenter", (event) => {
+    if (event.pointerType === "mouse") clearTimers();
+  });
+
+  menu.addEventListener("pointerleave", (event) => {
+    if (event.pointerType !== "mouse" || !prefersHover()) return;
+    scheduleHoverClose();
+  });
+
+  trigger.addEventListener("click", (event) => {
+    event.stopPropagation();
+    clearTimers();
+    if (busy || saving || trigger.disabled) return;
+    if (mode === "menu") {
+      if (openedViaHoverAt && performance.now() - openedViaHoverAt < 260) {
+        openedViaHoverAt = 0;
+        return;
+      }
+      close({ restoreFocus: false });
+      return;
+    }
+    if (mode === "note") {
+      if (!saving) close({ restoreFocus: false });
+      return;
+    }
+    openMenu({ source: "click" });
+  });
+
+  trigger.addEventListener("keydown", (event) => {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      openMenu({ source: "keyboard", focusFirst: true });
+    }
+  });
+
+  menu.addEventListener("keydown", (event) => {
+    const items = menuButtons();
+    if (!items.length) return;
+    const idx = items.indexOf(document.activeElement);
+    if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+      event.preventDefault();
+      items[(idx + 1) % items.length].focus();
+    } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+      event.preventDefault();
+      items[(idx - 1 + items.length) % items.length].focus();
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      items[0].focus();
+    } else if (event.key === "End") {
+      event.preventDefault();
+      items.at(-1).focus();
+    } else if (event.key === "Tab") {
+      close({ restoreFocus: false });
+    }
+  });
+
+  menu.addEventListener("click", (event) => {
+    const item = event.target.closest("button[data-add-kind]");
+    if (!item || item.disabled) return;
+    const kind = item.dataset.addKind;
+    if (kind === "note") {
+      openNote();
+      return;
+    }
+    close({ restoreFocus: false });
+    if (kind === "files") onPickFiles?.();
+    else if (kind === "directory") onPickDirectory?.();
+  });
+
+  closeBtn.addEventListener("click", () => {
+    if (!saving) close({ restoreFocus: true });
+  });
+  nameInput.addEventListener("input", clearNoteError);
+  bodyInput.addEventListener("input", clearNoteError);
+  bodyInput.addEventListener("keydown", (event) => {
+    if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && !event.isComposing) {
+      event.preventDefault();
+      if (!saving && !saveBtn.disabled) noteForm.requestSubmit();
+    }
+  });
+
+  noteForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (saving || busy) return;
+    clearNoteError();
+    const fileName = normalizeTextNoteFilename(nameInput.value);
+    if (!fileName || fileName.length > 180) {
+      showNoteError(translate("文件名不能为空，且不能包含 / 或 \\"), nameInput);
+      return;
+    }
+    if (!bodyInput.value.trim()) {
+      showNoteError(translate("请输入文本内容"), bodyInput);
+      return;
+    }
+    const ext = fileName.split(".").pop()?.toLowerCase() ?? "txt";
+    const type = textNoteMimeTypes.get(ext) ?? "text/plain";
+    const file = new File([bodyInput.value], fileName, { type });
+    if (file.size > currentMaxMiB * 1024 * 1024) {
+      showNoteError(translate("文本大小不能超过 {limit} MiB", { limit: currentMaxMiB }), bodyInput);
+      return;
+    }
+    saving = true;
+    saveBtn.disabled = true;
+    nameInput.disabled = true;
+    bodyInput.disabled = true;
+    saveBtn.setAttribute("aria-busy", "true");
+    try {
+      const saved = await onSaveNote?.(file);
+      if (saved) close({ restoreFocus: false, reset: true });
+    } finally {
+      saving = false;
+      saveBtn.disabled = busy;
+      nameInput.disabled = busy;
+      bodyInput.disabled = busy;
+      saveBtn.removeAttribute("aria-busy");
+    }
+  });
+
+  return {
+    openMenu: () => openMenu({ source: "api", focusFirst: true }),
+    openNote,
+    close,
+    setBusy(nextBusy) {
+      busy = Boolean(nextBusy);
+      trigger.disabled = busy;
+      for (const btn of menu.querySelectorAll("button[data-add-kind]")) btn.disabled = busy;
+      if (!saving) {
+        saveBtn.disabled = busy;
+        nameInput.disabled = busy;
+        bodyInput.disabled = busy;
+      }
+      if (busy && mode === "menu") close({ restoreFocus: false });
+    },
+    setMaxUploadMiB(nextLimit) {
+      const parsed = Number(nextLimit);
+      if (!Number.isFinite(parsed) || parsed <= 0) return;
+      currentMaxMiB = parsed;
+      localizeValue(hintEl, () => translate("Ctrl+Enter 保存 · {limit} MiB 内", { limit: currentMaxMiB }));
+    }
+  };
 }
 
 /**

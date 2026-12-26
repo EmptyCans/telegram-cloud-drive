@@ -7,18 +7,19 @@
   <meta name="referrer" content="same-origin">
   <title>云盘</title>
   <link rel="icon" type="image/svg+xml" href="/logo.svg">
-  <link rel="stylesheet" href="/style.css?v=20261225-3">
-  <link rel="modulepreload" href="/drive-i18n.js">
-  <link rel="modulepreload" href="/media-preview.js">
+  <link rel="stylesheet" href="/style.css?v=20261225-6">
+  <script type="importmap">{"imports":{"/drive-i18n.js":"/drive-i18n.js?v=20261225-5","/ui-feedback.js":"/ui-feedback.js?v=20261225-5","/entry-format.js":"/entry-format.js?v=20261225-5","/media-preview.js":"/media-preview.js?v=20261225-5","/image-bed.js":"/image-bed.js?v=20261225-5"}}</script>
+  <link rel="modulepreload" href="/drive-i18n.js?v=20261225-5">
+  <link rel="modulepreload" href="/media-preview.js?v=20261225-5">
   <link rel="modulepreload" href="/media-types.js">
   <link rel="modulepreload" href="/media-covers.js">
   <link rel="modulepreload" href="/file-icons.js">
-  <link rel="modulepreload" href="/entry-format.js">
+  <link rel="modulepreload" href="/entry-format.js?v=20261225-5">
   <link rel="modulepreload" href="/view-switch.js">
   <link rel="modulepreload" href="/uploads.js">
-  <link rel="modulepreload" href="/image-bed.js">
-  <link rel="modulepreload" href="/ui-feedback.js">
-  <script type="module" src="/app.js?v=20261225-3"></script>
+  <link rel="modulepreload" href="/image-bed.js?v=20261225-5">
+  <link rel="modulepreload" href="/ui-feedback.js?v=20261225-5">
+  <script type="module" src="/app.js?v=20261225-5"></script>
 </head>
 <body class="admin-page">
   <header class="site-header">
@@ -115,6 +116,7 @@
               </button>
               <nav id="breadcrumbs" aria-label="目录路径" tabindex="0"></nav>
               <button id="toggle-image-host" type="button" aria-pressed="false" hidden>设为图床</button>
+              <button id="admin-image-config-toggle" class="image-config-toggle" type="button" aria-expanded="false" aria-controls="admin-image-config" hidden>图床配置</button>
             </div>
             <div class="row workspace-head-actions">
               <div id="entry-view-switch" class="view-switch" role="group" aria-label="文件视图">
@@ -128,7 +130,32 @@
                   <path d="M12 10v6M9 13h6"/>
                 </svg>
               </button>
-              <button id="choose-files" class="primary" type="button">上传文件</button>
+              <div id="admin-add-wrap" class="add-dock">
+                <button id="admin-add-trigger" class="primary add-trigger" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="admin-add-menu" aria-label="添加文件、目录或便签">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+                  <span>添加</span>
+                </button>
+                <div id="admin-add-menu" class="action-panel add-speed-dial" role="menu" aria-label="快速添加" hidden>
+                  <div class="add-dial-grid">
+                    <button type="button" class="add-dial-tile" role="menuitem" data-add-kind="files">
+                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><path d="M14 2v6h6"/><path d="M12 18v-6"/><path d="m9.5 14.5 2.5-2.5 2.5 2.5"/></svg>
+                      <span>文件</span>
+                    </button>
+                    <button id="choose-directory" type="button" class="add-dial-tile" role="menuitem" data-add-kind="directory">
+                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/><path d="M12 10v6"/><path d="m9 13 3-3 3 3"/></svg>
+                      <span>目录</span>
+                    </button>
+                    <button type="button" class="add-dial-tile" role="menuitem" data-add-kind="note">
+                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>
+                      <span>便签</span>
+                    </button>
+                  </div>
+                  <div class="add-dial-foot">
+                    <span id="admin-upload-limit" class="upload-limit-hint"></span>
+                    <span class="upload-limit-hint">支持拖放或 Ctrl+V 粘贴上传</span>
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
           <div class="row workspace-filters">
@@ -181,32 +208,25 @@
             <button id="batch-delete" type="button">批量删除</button>
           </div>
         </div>
-        <section id="admin-image-bar" class="image-bed-dropzone admin-image-bar" aria-label="图床模式" hidden>
-          <input id="admin-image-input" type="file" accept="image/jpeg,image/png,image/gif,image/webp,image/avif" multiple hidden>
-          <div class="image-bed-top">
+        <section id="admin-image-config" class="image-bed-config-bar" aria-label="图床配置" hidden>
+          <div class="image-bed-config-head">
             <div class="image-bed-prompt">
               <span class="image-bed-mark" aria-hidden="true"><span class="icon icon-image"></span></span>
               <div class="image-bed-copy">
-                <strong id="admin-image-title">图床模式</strong>
-                <p id="admin-image-hint">上传图片自动生成带后缀的高速直链</p>
+                <strong id="admin-image-title">图床目录</strong>
+                <p id="admin-image-hint"></p>
               </div>
             </div>
             <div class="row image-bed-controls">
               <label class="row webp-switch"><input id="admin-webp" type="checkbox" checked> <span>自动压缩为 WebP</span></label>
               <button id="admin-referer-btn" type="button">白名单</button>
-              <button id="admin-pick-images" class="primary" type="button">上传图片</button>
             </div>
           </div>
-          <details class="image-bed-config-drawer">
-            <summary>图床配置</summary>
-            <div class="image-bed-drawer-body">
-              <div class="row admin-image-extras">
-                <input id="admin-image-subpath" type="text" placeholder="子目录（可选，如 2026/12）" aria-label="上传子目录" maxlength="200">
-                <input id="admin-image-tags" type="text" placeholder="标签（可选，逗号分隔）" aria-label="上传标签" maxlength="200">
-              </div>
-              <div id="admin-api-bar" class="row image-api-bar"></div>
-            </div>
-          </details>
+          <div class="row admin-image-extras">
+            <input id="admin-image-subpath" type="text" placeholder="子目录（可选，如 2026/12）" aria-label="上传子目录" maxlength="200">
+            <input id="admin-image-tags" type="text" placeholder="标签（可选，逗号分隔）" aria-label="上传标签" maxlength="200">
+          </div>
+          <div id="admin-api-bar" class="row image-api-bar"></div>
         </section>
         <section id="admin-image-results" class="image-results-panel" aria-live="polite" hidden>
           <div class="row image-results-header">
@@ -219,6 +239,8 @@
           </div>
           <ul id="admin-image-results-list" class="image-results-list"></ul>
         </section>
+        <input id="file-input" type="file" multiple hidden>
+        <input id="directory-input" type="file" webkitdirectory multiple hidden>
         <div id="drop-zone">
           <div id="entries-heading" class="list-heading" aria-hidden="true">
             <span>名称</span><span class="list-column">创建时间</span><span class="list-column">类型</span>
@@ -236,21 +258,6 @@
         <div id="pagination" class="row" hidden>
           <button id="previous">上一页</button><span id="page"></span><button id="next">下一页</button>
         </div>
-        <form id="upload-form" class="upload-toolbar">
-          <input id="file-input" type="file" multiple hidden>
-          <input id="directory-input" type="file" webkitdirectory multiple hidden>
-          <div class="row upload-primary-bar">
-            <div id="upload-options" class="row upload-actions-group">
-              <button id="choose-directory" type="button">上传文件夹</button>
-              <button id="admin-note-toggle" type="button" aria-expanded="false" aria-controls="admin-note-panel">文本便签</button>
-            </div>
-            <span id="admin-upload-limit" class="upload-limit-hint"></span>
-          </div>
-          <div id="admin-note-panel" class="upload-note" hidden>
-            <textarea id="upload-note" rows="1" placeholder="输入文字保存为 .txt 文件" aria-label="输入文字保存为 .txt 文件"></textarea>
-            <button id="send-note" type="submit" disabled>保存文本</button>
-          </div>
-        </form>
       </div>
       <section id="links-view" class="workspace" aria-labelledby="links-title" hidden>
         <div class="toolbar workspace-heading">
@@ -333,7 +340,7 @@
       <dt>分享和收集文件</dt>
       <dd>在文件或文件夹的更多菜单中创建分享短链。公开文件夹的访客可以浏览、下载、上传和新建目录。</dd>
       <dt>图床与防盗链</dt>
-      <dd>在目录工具栏开启「设为图床」后可自动压缩 WebP、生成 /i/ 短链，并按子目录继承或收缩 Referer 白名单。</dd>
+      <dd>在目录工具栏开启「设为图床」后可通过「图床配置」调整 WebP 压缩、子目录/标签、API 地址与 Referer 白名单；上传入口与普通目录保持一致。</dd>
       <dt>API 凭证与 WebDAV</dt>
       <dd>在侧栏「凭证」创建分权密钥供 PicGo/ShareX 上传或 Rclone/播放器挂载 /dav；快捷键：/ 搜索、F2 重命名、Esc 退出批量。</dd>
       <dt>链接管理和设置</dt>

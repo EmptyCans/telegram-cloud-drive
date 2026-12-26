@@ -7,19 +7,20 @@
   <meta name="referrer" content="same-origin">
   <title>公开文件夹</title>
   <link rel="icon" type="image/svg+xml" href="/logo.svg">
-  <link rel="stylesheet" href="/style.css?v=20261225-3">
-  <link rel="modulepreload" href="/drive-i18n.js">
+  <link rel="stylesheet" href="/style.css?v=20261225-6">
+  <script type="importmap">{"imports":{"/drive-i18n.js":"/drive-i18n.js?v=20261225-5","/ui-feedback.js":"/ui-feedback.js?v=20261225-5","/entry-format.js":"/entry-format.js?v=20261225-5","/media-preview.js":"/media-preview.js?v=20261225-5"}}</script>
+  <link rel="modulepreload" href="/drive-i18n.js?v=20261225-5">
   <link rel="modulepreload" href="/share-menu.js">
-  <link rel="modulepreload" href="/media-preview.js">
+  <link rel="modulepreload" href="/media-preview.js?v=20261225-5">
   <link rel="modulepreload" href="/media-types.js">
   <link rel="modulepreload" href="/media-covers.js">
   <link rel="modulepreload" href="/file-icons.js">
-  <link rel="modulepreload" href="/entry-format.js">
+  <link rel="modulepreload" href="/entry-format.js?v=20261225-5">
   <link rel="modulepreload" href="/view-switch.js">
   <link rel="modulepreload" href="/uploads.js">
   <link rel="modulepreload" href="/image-bed.js">
-  <link rel="modulepreload" href="/ui-feedback.js">
-  <script type="module" src="/inbox.js?v=20261225-3"></script>
+  <link rel="modulepreload" href="/ui-feedback.js?v=20261225-5">
+  <script type="module" src="/inbox.js?v=20261225-5"></script>
 </head>
 <body class="inbox-page">
   <header class="site-header">
@@ -80,13 +81,38 @@
                 <button type="button" data-view="list" aria-pressed="false">列表</button>
                 <button type="button" data-view="grid" aria-pressed="true">网格</button>
               </div>
-              <button id="inbox-mkdir" class="mkdir-button" type="button" aria-label="新建文件夹" title="新建文件夹">
+              <button id="inbox-mkdir" class="mkdir-button" type="button" aria-label="新建文件夹" title="新建文件夹" hidden>
                 <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/>
                   <path d="M12 10v6M9 13h6"/>
                 </svg>
               </button>
-              <button id="inbox-submit" class="primary" type="button" hidden>上传文件</button>
+              <div id="inbox-add-wrap" class="add-dock" hidden>
+                <button id="inbox-add-trigger" class="primary add-trigger" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="inbox-add-menu" aria-label="添加文件、目录或便签">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+                  <span>添加</span>
+                </button>
+                <div id="inbox-add-menu" class="action-panel add-speed-dial" role="menu" aria-label="快速添加" hidden>
+                  <div class="add-dial-grid">
+                    <button type="button" class="add-dial-tile" role="menuitem" data-add-kind="files">
+                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><path d="M14 2v6h6"/><path d="M12 18v-6"/><path d="m9.5 14.5 2.5-2.5 2.5 2.5"/></svg>
+                      <span>文件</span>
+                    </button>
+                    <button id="inbox-choose-directory" type="button" class="add-dial-tile" role="menuitem" data-add-kind="directory">
+                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/><path d="M12 10v6"/><path d="m9 13 3-3 3 3"/></svg>
+                      <span>目录</span>
+                    </button>
+                    <button type="button" class="add-dial-tile" role="menuitem" data-add-kind="note">
+                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>
+                      <span>便签</span>
+                    </button>
+                  </div>
+                  <div class="add-dial-foot">
+                    <span id="inbox-upload-limit" class="upload-limit-hint" hidden></span>
+                    <span class="upload-limit-hint">支持拖放或 Ctrl+V 粘贴上传</span>
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
           <div class="row workspace-filters">
@@ -123,6 +149,8 @@
           <p id="inbox-status" role="status"></p>
           <div id="inbox-status-actions" class="row"></div>
         </div>
+        <input id="inbox-files" type="file" multiple hidden>
+        <input id="inbox-directory" type="file" webkitdirectory multiple hidden>
         <div class="inbox-file-list">
           <div class="inbox-list-heading list-heading" aria-hidden="true">
             <span>名称</span><span>创建时间</span><span>类型</span><span>大小</span><span>操作</span>
@@ -137,21 +165,6 @@
             <button id="inbox-more-retry" type="button" hidden>重试</button>
           </div>
         </div>
-        <form id="inbox-form" class="upload-toolbar" hidden>
-          <input id="inbox-files" type="file" multiple hidden>
-          <input id="inbox-directory" type="file" webkitdirectory multiple hidden>
-          <div class="row upload-primary-bar">
-            <div id="inbox-upload-options" class="row upload-actions-group">
-              <button id="inbox-choose-directory" type="button">上传文件夹</button>
-              <button id="inbox-note-toggle" type="button" aria-expanded="false" aria-controls="inbox-note-panel">文本便签</button>
-            </div>
-            <span id="inbox-upload-limit" class="upload-limit-hint" hidden></span>
-          </div>
-          <div id="inbox-note-panel" class="upload-note" hidden>
-            <textarea id="inbox-note" rows="1" placeholder="输入文字保存为 .txt 文件" aria-label="输入文字保存为 .txt 文件"></textarea>
-            <button id="inbox-send-note" type="submit" disabled>保存文本</button>
-          </div>
-        </form>
       </section>
     </div>
   </main>

@@ -7,7 +7,7 @@ import { formatEntryDate, formatEntryKind, formatEntrySize, populateDisplayName,
 import { clearLocalizedValue, localizeDrive, localizeValue, translate } from "./drive-i18n.js";
 import { bindViewSwitch } from "./view-switch.js";
 import { createUploadFeedback, droppedItems, pastedFiles, selectedDirectoryItems, uploadDirectories, uploadFile } from "./uploads.js";
-import { bindFilterDrawer, bindNoteDrawer, bindSidebarTreeToggle, createToastManager, enhanceSelects, promptInput, setAlertBox, syncHeaderHeight } from "./ui-feedback.js";
+import { bindAddDock, bindFilterDrawer, bindSidebarTreeToggle, createToastManager, enhanceSelects, promptInput, setAlertBox, syncHeaderHeight } from "./ui-feedback.js";
 
 const $ = (id) => document.getElementById(id);
 localizeDrive();
@@ -15,16 +15,20 @@ enhanceSelects();
 syncHeaderHeight();
 const toasts = createToastManager(translate);
 let folderCode = folderCodeFromPath(location.pathname);
-const form = $("inbox-form");
+const dropZone = document.querySelector(".inbox-file-list");
 const sortSelect = $("inbox-search").elements.sort;
-const note = $("inbox-note");
-const sendNote = $("inbox-send-note");
-const setInboxNoteOpen = bindNoteDrawer($("inbox-note-toggle"), $("inbox-note-panel"), note);
+const input = $("inbox-files");
+const directoryInput = $("inbox-directory");
+const addWrap = $("inbox-add-wrap");
+const addTrigger = $("inbox-add-trigger");
+const addDock = bindAddDock(addWrap, addTrigger, $("inbox-add-menu"), {
+  translate,
+  onPickFiles: () => input.click(),
+  onPickDirectory: () => directoryInput.click(),
+  onSaveNote: async (file) => (await uploadFiles([file])) > 0
+});
 bindFilterDrawer($("inbox-filter-toggle"), $("inbox-toolbar-filters"));
 const panel = $("inbox-panel");
-const input = $("inbox-files");
-const submit = $("inbox-submit");
-const directoryInput = $("inbox-directory");
 const chooseDirectory = $("inbox-choose-directory");
 const mkdir = $("inbox-mkdir");
 const status = $("inbox-status");
@@ -460,6 +464,7 @@ async function loadFolder(target = folderCode, offsetPage = 0, historyMode, filt
   page = offsetPage;
   if (data.maxUploadMiB !== undefined) {
     maxUploadMiB = data.maxUploadMiB;
+    addDock.setMaxUploadMiB(maxUploadMiB);
     uploadLimit.hidden = false;
     localizeValue(uploadLimit, () => translate("单文件上限 {limit} MiB", { limit: maxUploadMiB }));
   }
@@ -512,14 +517,17 @@ async function loadFolder(target = folderCode, offsetPage = 0, historyMode, filt
       mkdirBtn.type = "button";
       localizeValue(mkdirBtn, () => translate("新建文件夹"));
       mkdirBtn.addEventListener("click", () => mkdir.click());
-      emptyActions.append(uploadBtn, mkdirBtn);
+      const noteBtn = document.createElement("button");
+      noteBtn.type = "button";
+      localizeValue(noteBtn, () => translate("文本便签"));
+      noteBtn.addEventListener("click", () => addDock.openNote());
+      emptyActions.append(uploadBtn, mkdirBtn, noteBtn);
     }
   }
   hasMore = data.hasMore;
   showMore(hasMore);
-  form.hidden = isImageHost;
-  submit.hidden = isImageHost;
-  if (isImageHost) setInboxNoteOpen(false);
+  addDock.close({ reset: true });
+  addWrap.hidden = isImageHost;
   $("inbox-search").hidden = false;
   setSidebarOpen(false);
 }
@@ -547,7 +555,7 @@ panel.addEventListener("click", event => {
   const link = event.target.closest("a[data-folder-link]");
   if (!link || event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
   event.preventDefault();
-  if (submit.disabled) return;
+  if (addTrigger.disabled) return;
   const target = folderCodeFromPath(new URL(link.href).pathname);
   if (target && (target !== folderCode || navigating)) void navigateFolder(target, "push");
 });
@@ -567,9 +575,11 @@ function folderError(error) {
     onRetry: is404 ? null : () => { void loadFolder().catch(folderError); }
   });
   if (is404) {
+    addDock.close({ reset: true });
     sidebar.hidden = true;
     if (treeToggle) treeToggle.hidden = true;
-    form.hidden = true;
+    mkdir.hidden = true;
+    addWrap.hidden = true;
     $("inbox-search").hidden = true;
     imageHostNotice.hidden = true;
     covers?.disconnect();
@@ -591,17 +601,12 @@ async function createFolder(name, target = folderCode) {
 }
 
 function setUploadBusy(busy) {
-  input.disabled = directoryInput.disabled = submit.disabled = chooseDirectory.disabled = mkdir.disabled = busy;
-  note.readOnly = busy;
-  updateSendNote();
+  input.disabled = directoryInput.disabled = chooseDirectory.disabled = mkdir.disabled = busy;
+  addDock.setBusy(busy);
 }
 
 function canAcceptUploads() {
-  return !isImageHost && !form.hidden && !submit.disabled && !navigating;
-}
-
-function updateSendNote() {
-  sendNote.disabled = submit.disabled || !note.value.trim();
+  return !isImageHost && !addWrap.hidden && !addTrigger.disabled && !navigating;
 }
 
 async function uploadItems(items) {
@@ -660,7 +665,7 @@ async function uploadItems(items) {
       : (failures.length > 0 || uploadAbort?.signal.aborted ? "warning" : "success");
     setInboxStatus(message, { error: uploadLevel === "error", level: uploadLevel });
     feedback.finish();
-    if ((completed || created) && !form.hidden && !navigating) await loadFolder().catch(folderError);
+    if ((completed || created) && !addWrap.hidden && !navigating) await loadFolder().catch(folderError);
   } catch (error) {
     feedback.finish(error.message, true);
     folderError(error);
@@ -673,21 +678,9 @@ async function uploadItems(items) {
   return completed;
 }
 
-note.addEventListener("input", updateSendNote);
-form.addEventListener("submit", async event => {
-  event.preventDefault();
-  if (sendNote.disabled || form.hidden || navigating) return;
-  const timestamp = new Date().toISOString().replaceAll(":", "-");
-  const file = new File([note.value], timestamp + ".txt", { type: "text/plain" });
-  if (await uploadItems([{ file, path: [] }])) {
-    note.value = "";
-    updateSendNote();
-    setInboxNoteOpen(false);
-  }
-});
-
 function uploadFiles(files) {
-  if (files.length) void uploadItems(files.map(file => ({ file, path: [] })));
+  if (!files.length) return Promise.resolve(0);
+  return uploadItems(files.map(file => ({ file, path: [] })));
 }
 
 document.addEventListener("click", event => {
@@ -700,10 +693,8 @@ $("inbox-path").addEventListener("keydown", event => {
   menu.open = false;
   menu.querySelector("summary").focus();
 });
-submit.addEventListener("click", () => input.click());
 input.addEventListener("change", () => uploadFiles(Array.from(input.files)));
 chooseDirectory.hidden = !("webkitdirectory" in directoryInput);
-chooseDirectory.addEventListener("click", () => directoryInput.click());
 directoryInput.addEventListener("change", () => {
   const items = selectedDirectoryItems(directoryInput.files);
   if (items.length) void uploadItems(items);
@@ -746,17 +737,17 @@ window.addEventListener("dragover", (event) => {
   event.preventDefault();
   const ready = canAcceptUploads() && !$("inbox-preview").open;
   event.dataTransfer.dropEffect = ready ? "copy" : "none";
-  form.classList.toggle("inbox-dragging", ready && !form.hidden);
+  dropZone?.classList.toggle("upload-target", ready);
 });
 window.addEventListener("dragleave", (event) => {
   if (!event.relatedTarget) {
-    form.classList.remove("inbox-dragging");
+    dropZone?.classList.remove("upload-target");
   }
 });
 window.addEventListener("drop", (event) => {
   if (!isFileDrag(event)) return;
   event.preventDefault();
-  form.classList.remove("inbox-dragging");
+  dropZone?.classList.remove("upload-target");
   if (canAcceptUploads() && !$("inbox-preview").open) {
     void uploadItems(droppedItems(event.dataTransfer));
   }
