@@ -47,6 +47,24 @@ type Engine struct {
 
 	bindMu    sync.Mutex
 	bindWaits map[int64]chan peerCaptured
+
+	changeMu       sync.RWMutex
+	onStorageEvent func(reason string)
+}
+
+func (e *Engine) SetOnStorageEvent(fn func(reason string)) {
+	e.changeMu.Lock()
+	e.onStorageEvent = fn
+	e.changeMu.Unlock()
+}
+
+func (e *Engine) emitStorageEvent(reason string) {
+	e.changeMu.RLock()
+	fn := e.onStorageEvent
+	e.changeMu.RUnlock()
+	if fn != nil {
+		fn(reason)
+	}
 }
 
 func NewEngine(cfg *config.Config, st *store.Store) (*Engine, error) {
@@ -106,12 +124,25 @@ func (e *Engine) Start(ctx context.Context) error {
 			e.notifyBindWaiter(peerCaptured{chatID: chatID, accessHash: ch.AccessHash, title: ch.Title})
 		}
 	}
-	dispatcher.OnNewChannelMessage(func(uctx context.Context, entities tg.Entities, _ *tg.UpdateNewChannelMessage) error {
+	dispatcher.OnNewChannelMessage(func(uctx context.Context, entities tg.Entities, u *tg.UpdateNewChannelMessage) error {
 		captureEntities(uctx, entities)
+		if u != nil {
+			if msg, ok := u.Message.(*tg.Message); ok {
+				if peer, ok := msg.PeerID.(*tg.PeerChannel); ok && ChatIDFromChannelID(peer.ChannelID) == e.cfg.Telegram.StorageChatID {
+					e.emitStorageEvent(fmt.Sprintf("new_message#%d", msg.ID))
+				}
+			}
+		}
 		return nil
 	})
 	dispatcher.OnEditChannelMessage(func(uctx context.Context, entities tg.Entities, _ *tg.UpdateEditChannelMessage) error {
 		captureEntities(uctx, entities)
+		return nil
+	})
+	dispatcher.OnDeleteChannelMessages(func(_ context.Context, _ tg.Entities, u *tg.UpdateDeleteChannelMessages) error {
+		if u != nil && ChatIDFromChannelID(u.ChannelID) == e.cfg.Telegram.StorageChatID {
+			e.emitStorageEvent(fmt.Sprintf("delete_messages(%d)", len(u.Messages)))
+		}
 		return nil
 	})
 

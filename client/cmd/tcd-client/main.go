@@ -642,6 +642,9 @@ func runServe(ctx context.Context, cfg *config.Config, st *store.Store, args []s
 			if err != nil {
 				return err
 			}
+			eng.SetOnStorageEvent(func(reason string) {
+				sy.TriggerDebounced(ctx, 1500*time.Millisecond, reason)
+			})
 			log.Printf("[serve] 正在连接 Telegram MTProto...")
 			if err := eng.Start(ctx); err != nil {
 				return fmt.Errorf("MTProto 启动失败: %w", err)

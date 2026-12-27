@@ -24,6 +24,9 @@ type Syncer struct {
 	store    *store.Store
 	pageSize int
 	mu       sync.Mutex
+
+	trigMu    sync.Mutex
+	trigTimer *time.Timer
 }
 
 func New(cloudClient *cloud.Client, st *store.Store, pageSize int) *Syncer {
@@ -80,6 +83,33 @@ func (s *Syncer) SyncOnce(ctx context.Context) (Result, error) {
 	}
 	res.Elapsed = time.Since(start)
 	return res, nil
+}
+
+func (s *Syncer) TriggerDebounced(ctx context.Context, delay time.Duration, reason string) {
+	if delay <= 0 {
+		delay = 1500 * time.Millisecond
+	}
+	s.trigMu.Lock()
+	defer s.trigMu.Unlock()
+	if s.trigTimer != nil {
+		s.trigTimer.Stop()
+	}
+	s.trigTimer = time.AfterFunc(delay, func() {
+		if ctx.Err() != nil {
+			return
+		}
+		res, err := s.SyncOnce(ctx)
+		if err != nil {
+			if ctx.Err() == nil {
+				log.Printf("[sync] 事件触发同步失败 (%s): %v", reason, err)
+			}
+			return
+		}
+		if res.AppliedRows > 0 {
+			log.Printf("[sync] 收到频道事件 (%s)，已实时同步 %d 条变更 (seq=%d, 耗时 %s)",
+				reason, res.AppliedRows, res.LastSeq, res.Elapsed.Round(time.Millisecond))
+		}
+	})
 }
 
 func (s *Syncer) StartBackground(ctx context.Context, interval time.Duration) {
