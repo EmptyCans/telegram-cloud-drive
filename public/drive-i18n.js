@@ -537,6 +537,13 @@ const messages = new Map([
   ["切换",["Switch","전환","切替"]],
   ["点击隐藏提示",["Click to hide hints","클릭하여 힌트 숨기기","クリックしてヒントを非表示"]],
   ["点击隐藏快捷键提示",["Click to dismiss keyboard shortcuts","클릭하여 단축키 힌트 닫기","クリックしてショートカットヒントを閉じる"]],
+  ["刷新",["Refresh","새로고침","更新"]],
+  ["已刷新",["Refreshed","새로고침됨","更新しました"]],
+  ["返回根目录",["Go to root","루트로 이동","ルートに戻る"]],
+  ["名称不能为空。",["Name cannot be empty.","이름을 입력하세요.","名前を入力してください。"]],
+  ["在文件中定位",["Locate in files","파일에서 위치 보기","ファイルで場所を表示"]],
+  ["打开绑定目录",["Open bound folder","연결된 폴더 열기","バインド先フォルダーを開く"]],
+  ["复制 WebDAV 地址",["Copy WebDAV URL","WebDAV 주소 복사","WebDAV URL をコピー"]],
 ]);
 
 function preferredLanguage() {

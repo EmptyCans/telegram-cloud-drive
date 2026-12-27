@@ -2049,7 +2049,7 @@ async function handle(request, env, ctx) {
   }
   if (pathname === "/api/entries" && method === "GET") return list(db, url);
   if (pathname === "/api/folders" && method === "GET") {
-    const { results } = await db.prepare(`SELECT id, parent_id, kind, name,
+    const { results } = await db.prepare(`SELECT id, parent_id, kind, name, tags,
       share_code, share_expires_at, image_host, referer_allowlist FROM entries
       WHERE kind = 'folder' AND deleted_at IS NULL ORDER BY name COLLATE NOCASE, id`).all();
     const withCodes = await addFolderEntryCodes(db, results);
@@ -2057,7 +2057,8 @@ async function handle(request, env, ctx) {
       folders: withCodes.map(({ kind: _kind, ...item }) => ({
         ...item,
         image_host: Boolean(item.image_host),
-        referer_allowlist: parseAllowlistColumn(item.referer_allowlist)
+        referer_allowlist: parseAllowlistColumn(item.referer_allowlist),
+        tags: JSON.parse(item.tags || "[]")
       }))
     });
   }

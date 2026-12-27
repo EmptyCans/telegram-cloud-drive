@@ -1532,7 +1532,7 @@ export function syncHeaderHeight() {
 /**
  * Coordinates viewport-clamped floating row/card action menus with Escape, arrow, and outside-click close.
  */
-export function createFloatingActionMenuController() {
+export function createFloatingActionMenuController({ onBeforeOpen } = {}) {
   let active = null;
 
   function restore(entry) {
@@ -1587,6 +1587,7 @@ export function createFloatingActionMenuController() {
     details.addEventListener("toggle", () => {
       if (details.open) {
         if (active && active !== entry) close(false);
+        onBeforeOpen?.();
         active = entry;
         position(entry);
         queueMicrotask(() => {
@@ -1621,4 +1622,206 @@ export function createFloatingActionMenuController() {
   }
 
   return { attach, close };
+}
+
+export function createMenuSeparator() {
+  const hr = document.createElement("hr");
+  hr.className = "menu-separator";
+  return hr;
+}
+
+export function joinMenuGroups(groups) {
+  const result = [];
+  for (const group of groups) {
+    const items = (group ?? []).filter(Boolean);
+    if (!items.length) continue;
+    if (result.length) result.push(createMenuSeparator());
+    result.push(...items);
+  }
+  return result;
+}
+
+export function createContextMenuController({ onBeforeOpen } = {}) {
+  let menuEl = null;
+  let targetEl = null;
+  let previousFocus = null;
+
+  function close(restoreFocus = false) {
+    if (menuEl) {
+      menuEl.remove();
+      menuEl = null;
+    }
+    if (targetEl) {
+      targetEl.classList.remove("is-context-target");
+      targetEl = null;
+    }
+    if (restoreFocus && previousFocus?.isConnected) {
+      previousFocus.focus({ preventScroll: true });
+    }
+    previousFocus = null;
+  }
+
+  function open(event, items, highlightTarget = null) {
+    if (event.target?.closest?.("input, textarea, select, [contenteditable]")) return;
+    const sel = window.getSelection?.();
+    if (sel && !sel.isCollapsed && String(sel).trim()) return;
+    const nodes = (items ?? []).filter(Boolean);
+    if (!nodes.length) return;
+
+    event.preventDefault();
+    event.stopPropagation();
+    close(false);
+    onBeforeOpen?.();
+
+    previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    targetEl = highlightTarget ?? null;
+    targetEl?.classList.add("is-context-target");
+
+    const panel = document.createElement("div");
+    panel.className = "action-panel action-panel-floating context-menu";
+    panel.setAttribute("role", "menu");
+    for (const node of nodes) panel.append(node);
+    document.body.append(panel);
+    menuEl = panel;
+
+    const rect = panel.getBoundingClientRect();
+    const pad = 8;
+    const keyboard = event.clientX === 0 && event.clientY === 0;
+    const anchorRect = keyboard && highlightTarget ? highlightTarget.getBoundingClientRect() : null;
+    const x = anchorRect ? anchorRect.left + Math.min(24, anchorRect.width / 2) : event.clientX;
+    const y = anchorRect ? anchorRect.bottom : event.clientY;
+    const left = x + rect.width + pad <= window.innerWidth
+      ? Math.max(pad, x + 2)
+      : Math.max(pad, Math.min(x - rect.width - 2, window.innerWidth - rect.width - pad));
+    const top = y + rect.height + pad <= window.innerHeight
+      ? Math.max(pad, y + 2)
+      : Math.max(pad, Math.min(y - rect.height - 2, window.innerHeight - rect.height - pad));
+    panel.style.left = `${Math.round(left)}px`;
+    panel.style.top = `${Math.round(top)}px`;
+
+    panel.addEventListener("contextmenu", (e) => e.preventDefault());
+    panel.addEventListener("keydown", (e) => {
+      const focusable = [...panel.querySelectorAll(":is(button, a):not(:disabled)")];
+      if (!focusable.length) return;
+      const idx = focusable.indexOf(document.activeElement);
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        focusable[(idx + 1) % focusable.length].focus();
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        focusable[(idx - 1 + focusable.length) % focusable.length].focus();
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        focusable[0].focus();
+      } else if (e.key === "End") {
+        e.preventDefault();
+        focusable.at(-1).focus();
+      }
+    });
+    panel.addEventListener("click", (e) => {
+      if (e.target.closest("button, a")) {
+        queueMicrotask(() => close(false));
+      }
+    });
+    queueMicrotask(() => {
+      if (menuEl === panel) panel.querySelector(":is(button, a):not(:disabled)")?.focus({ preventScroll: true });
+    });
+  }
+
+  document.addEventListener("pointerdown", (event) => {
+    if (menuEl && !menuEl.contains(event.target)) close(false);
+  });
+  document.addEventListener("contextmenu", (event) => {
+    if (menuEl && !menuEl.contains(event.target)) close(false);
+  }, { capture: true });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && menuEl) {
+      event.preventDefault();
+      close(true);
+    }
+  });
+  window.addEventListener("resize", () => { if (menuEl) close(false); });
+  window.addEventListener("scroll", (event) => {
+    if (menuEl && !menuEl.contains(event.target)) close(false);
+  }, { capture: true, passive: true });
+
+  return { open, close };
+}
+
+const refreshRevealTimers = new WeakMap();
+const refreshDoneTimers = new WeakMap();
+
+export async function runVisualRefresh({
+  surfaces = [],
+  content = [],
+  reveal = [],
+  revealBlocks = [],
+  task,
+  minDuration = 280,
+  onSuccess = null
+} = {}) {
+  const resolveList = (input) => (typeof input === "function" ? input() : input) ?? [];
+  const activeSurfaces = resolveList(surfaces).filter((el) => el && el.isConnected && !el.hidden);
+  const activeContent = resolveList(content).filter((el) => el && el.isConnected && !el.hidden);
+
+  for (const el of activeSurfaces) {
+    const doneTimer = refreshDoneTimers.get(el);
+    if (doneTimer) {
+      clearTimeout(doneTimer);
+      refreshDoneTimers.delete(el);
+    }
+    el.classList.add("refresh-surface", "is-refreshing");
+    el.classList.remove("is-refresh-done");
+    el.setAttribute("aria-busy", "true");
+  }
+  for (const el of activeContent) {
+    el.classList.add("is-refreshing-content");
+  }
+
+  const started = performance.now();
+  let succeeded = false;
+  try {
+    await task();
+    const remaining = minDuration - (performance.now() - started);
+    if (remaining > 0) {
+      await new Promise((resolve) => setTimeout(resolve, remaining));
+    }
+    succeeded = true;
+  } finally {
+    for (const el of activeSurfaces) {
+      el.classList.remove("is-refreshing");
+      el.removeAttribute("aria-busy");
+      if (succeeded) {
+        void el.offsetWidth;
+        el.classList.add("is-refresh-done");
+        const timer = setTimeout(() => {
+          el.classList.remove("is-refresh-done");
+          refreshDoneTimers.delete(el);
+        }, 380);
+        refreshDoneTimers.set(el, timer);
+      }
+    }
+    for (const el of activeContent) {
+      el.classList.remove("is-refreshing-content");
+    }
+  }
+
+  if (succeeded) {
+    const triggerReveal = (el, cls) => {
+      if (!el || !el.isConnected || el.hidden) return;
+      const prev = refreshRevealTimers.get(el);
+      if (prev) clearTimeout(prev);
+      el.classList.remove(cls);
+      void el.offsetWidth;
+      el.classList.add(cls);
+      const timer = setTimeout(() => {
+        el.classList.remove(cls);
+        refreshRevealTimers.delete(el);
+      }, 480);
+      refreshRevealTimers.set(el, timer);
+    };
+    for (const el of resolveList(reveal)) triggerReveal(el, "is-refresh-reveal");
+    for (const el of resolveList(revealBlocks)) triggerReveal(el, "is-refresh-reveal-block");
+    onSuccess?.();
+  }
 }
