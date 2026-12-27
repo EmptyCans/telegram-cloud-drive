@@ -1454,6 +1454,10 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	autoRename := q.Get("auto_rename") != "0"
 	forceMTProto := q.Get("mode") == "mtproto"
 	rawTags := strings.TrimSpace(q.Get("tags"))
+	txID := strings.TrimSpace(q.Get("tx_id"))
+	if txID == "" || len(txID) > 128 {
+		txID = fmt.Sprintf("tx-%d", time.Now().UnixNano())
+	}
 
 	tempDir := filepath.Join(snap.cfg.DataDir, "tmp")
 	if err := os.MkdirAll(tempDir, 0o755); err != nil {
@@ -1511,15 +1515,39 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	expectedSize := r.ContentLength
+	if expectedSize < 0 {
+		expectedSize = 0
+	}
+	s.setTransfer(&TransferState{
+		ID:     txID,
+		Name:   name,
+		Size:   expectedSize,
+		Status: "receiving",
+	})
+	markTransferErr := func(msg string) {
+		s.updateTransfer(txID, func(t *TransferState) {
+			t.Status = "error"
+			t.Error = msg
+		})
+	}
+
 	size, err := io.Copy(tmp, fileReader)
 	if err != nil {
+		markTransferErr("接收文件数据失败: " + err.Error())
 		writeErr(w, http.StatusBadRequest, "接收文件数据失败: "+err.Error())
 		return
 	}
 	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		markTransferErr(err.Error())
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.updateTransfer(txID, func(t *TransferState) {
+		t.Size = size
+		t.Uploaded = 0
+		t.Status = "uploading"
+	})
 
 	siteCfg, err := snap.cloud.GetConfig(r.Context(), false)
 	cloudLimitMiB := 20
@@ -1530,32 +1558,34 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 
 	if inImageHost {
 		if size > int64(cloudLimitMiB)*miBBytes {
-			writeErr(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("图床目录单文件不能超过 %d MiB", cloudLimitMiB))
+			msg := fmt.Sprintf("图床目录单文件不能超过 %d MiB", cloudLimitMiB)
+			markTransferErr(msg)
+			writeErr(w, http.StatusRequestEntityTooLarge, msg)
 			return
 		}
-		s.proxySmallUploadToCloud(w, r, snap, tmp, size, reqContentType)
+		s.proxySmallUploadToCloud(w, r, snap, tmp, size, reqContentType, txID)
 		return
 	}
 
 	if !forceMTProto && size > 0 && size <= int64(cloudLimitMiB)*miBBytes {
-		if s.proxySmallUploadToCloud(w, r, snap, tmp, size, reqContentType) {
+		if s.proxySmallUploadToCloud(w, r, snap, tmp, size, reqContentType, txID) {
 			return
 		}
 		return
 	}
 
 	if size > int64(maxLocalUploadMiB)*miBBytes {
-		writeErr(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("单文件不能超过 %d MiB", maxLocalUploadMiB))
+		msg := fmt.Sprintf("单文件不能超过 %d MiB", maxLocalUploadMiB)
+		markTransferErr(msg)
+		writeErr(w, http.StatusRequestEntityTooLarge, msg)
 		return
 	}
 	if snap.media == nil {
-		writeErr(w, http.StatusServiceUnavailable, "未启用 Telegram MTProto 引擎，请在「设置 → 本地客户端」中完善 Telegram 配置")
+		msg := "未启用 Telegram MTProto 引擎，请在「客户端设置 → Telegram 通道」中完善配置"
+		markTransferErr(msg)
+		writeErr(w, http.StatusServiceUnavailable, msg)
 		return
 	}
-
-	txID := fmt.Sprintf("tx-%d", time.Now().UnixNano())
-	tx := &TransferState{ID: txID, Name: name, Size: size, Status: "uploading"}
-	s.setTransfer(tx)
 
 	mimeType := mime.TypeByExtension(filepath.Ext(name))
 	if mimeType == "" {
@@ -1564,15 +1594,19 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 
 	upRes, err := snap.media.UploadStream(r.Context(), snap.cfg.Telegram.StorageChatID, name, mimeType, tmp, size, func(uploaded, total int64) {
 		s.updateTransfer(txID, func(t *TransferState) {
-			t.Uploaded = uploaded
-			t.Size = total
+			if uploaded > t.Uploaded {
+				t.Uploaded = uploaded
+			}
+			if total > 0 {
+				t.Size = total
+			}
+			if t.Size > 0 && t.Uploaded >= t.Size {
+				t.Status = "registering"
+			}
 		})
 	})
 	if err != nil {
-		s.updateTransfer(txID, func(t *TransferState) {
-			t.Status = "error"
-			t.Error = err.Error()
-		})
+		markTransferErr(err.Error())
 		writeErr(w, http.StatusBadGateway, "MTProto 上传失败: "+err.Error())
 		return
 	}
@@ -1626,21 +1660,89 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, regResp)
 }
 
-func (s *Server) proxySmallUploadToCloud(w http.ResponseWriter, r *http.Request, snap runtimeSnapshot, tmp *os.File, size int64, contentType string) bool {
+type progressReader struct {
+	r        io.Reader
+	total    int64
+	uploaded int64
+	onRead   func(uploaded, total int64)
+}
+
+func (p *progressReader) Read(b []byte) (int, error) {
+	n, err := p.r.Read(b)
+	if n > 0 {
+		p.uploaded += int64(n)
+		if p.onRead != nil {
+			p.onRead(p.uploaded, p.total)
+		}
+	}
+	return n, err
+}
+
+func (s *Server) proxySmallUploadToCloud(w http.ResponseWriter, r *http.Request, snap runtimeSnapshot, tmp *os.File, size int64, contentType string, txID string) bool {
 	clone := r.Clone(r.Context())
+	if clone.URL != nil {
+		q := clone.URL.Query()
+		if q.Has("tx_id") {
+			q.Del("tx_id")
+			u := *clone.URL
+			u.RawQuery = q.Encode()
+			clone.URL = &u
+		}
+	}
 	if contentType != "" && !strings.HasPrefix(strings.ToLower(contentType), "multipart/form-data") {
 		clone.Header.Set("Content-Type", contentType)
 	} else {
 		clone.Header.Set("Content-Type", "application/octet-stream")
 	}
+	var body io.Reader = tmp
+	if txID != "" && size > 0 {
+		body = &progressReader{
+			r:     tmp,
+			total: size,
+			onRead: func(uploaded, total int64) {
+				s.updateTransfer(txID, func(t *TransferState) {
+					t.Uploaded = uploaded
+					t.Size = total
+					if total > 0 && uploaded >= total {
+						t.Status = "registering"
+					}
+				})
+			},
+		}
+	}
 	rec := newBodyRecorder()
-	status, err := snap.cloud.ProxyRequest(rec, clone, tmp, size)
+	status, err := snap.cloud.ProxyRequest(rec, clone, body, size)
 	if err != nil {
+		if txID != "" {
+			s.updateTransfer(txID, func(t *TransferState) {
+				t.Status = "error"
+				t.Error = err.Error()
+			})
+		}
 		writeErr(w, http.StatusBadGateway, "上传到云端失败: "+err.Error())
 		return true
 	}
-	if status >= 200 && status < 300 && snap.syncer != nil {
-		_, _ = snap.syncer.SyncOnce(r.Context())
+	if status >= 200 && status < 300 {
+		if txID != "" {
+			s.updateTransfer(txID, func(t *TransferState) {
+				t.Uploaded = size
+				t.Status = "registering"
+			})
+		}
+		if snap.syncer != nil {
+			_, _ = snap.syncer.SyncOnce(r.Context())
+		}
+		if txID != "" {
+			s.updateTransfer(txID, func(t *TransferState) {
+				t.Uploaded = size
+				t.Status = "done"
+			})
+		}
+	} else if txID != "" {
+		s.updateTransfer(txID, func(t *TransferState) {
+			t.Status = "error"
+			t.Error = fmt.Sprintf("HTTP %d", status)
+		})
 	}
 	rec.writeTo(w)
 	return true
@@ -1649,6 +1751,21 @@ func (s *Server) proxySmallUploadToCloud(w http.ResponseWriter, r *http.Request,
 func (s *Server) handleTransfers(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if id := strings.TrimSpace(r.URL.Query().Get("id")); id != "" {
+		s.txMu.RLock()
+		tx, ok := s.transfers[id]
+		var copyTx TransferState
+		if ok && tx != nil {
+			copyTx = *tx
+		}
+		s.txMu.RUnlock()
+		if !ok {
+			writeJSON(w, http.StatusOK, map[string]any{"transfer": nil})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"transfer": copyTx})
 		return
 	}
 	s.txMu.RLock()
@@ -1904,6 +2021,17 @@ func (s *Server) serveEntryMedia(w http.ResponseWriter, r *http.Request, id stri
 		w.Header().Set("Cache-Control", "private, no-cache")
 	}
 
+	// Fast path for HEAD metadata probes (html-preview.js & external players):
+	// return headers directly from local SQLite without hitting MTProto or Cloud.
+	if r.Method == http.MethodHead && r.Header.Get("Range") == "" && entry.Size != nil && *entry.Size >= 0 {
+		setMediaHeaders()
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("Content-Length", strconv.FormatInt(entry.FileSize(), 10))
+		w.Header().Set("Last-Modified", entry.CreatedTime().UTC().Format(http.TimeFormat))
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
 	cacheKey := fmt.Sprintf("%s-%d", entry.ID, entry.SyncSeq)
 	if snap.mediaCache != nil {
 		if data, ok := snap.mediaCache.Get(cacheKey); ok {
@@ -1914,7 +2042,7 @@ func (s *Server) serveEntryMedia(w http.ResponseWriter, r *http.Request, id stri
 	}
 
 	// Optional fast path: <=20 MiB direct files prefer Cloudflare edge egress when enabled.
-	if snap.cfg.Server.PreferCloudPreview && entry.StorageMode == "direct" && snap.cloud != nil &&
+	if r.Method == http.MethodGet && snap.cfg.Server.PreferCloudPreview && entry.StorageMode == "direct" && snap.cloud != nil &&
 		entry.FileSize() > 0 && entry.FileSize() <= 20*miBBytes && r.Header.Get("Range") == "" {
 		if data, _, cerr := snap.cloud.FetchEntryMedia(r.Context(), entry.ID, inline, 20*miBBytes); cerr == nil && len(data) > 0 {
 			if snap.mediaCache != nil {

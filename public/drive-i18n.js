@@ -733,6 +733,10 @@ const messages = new Map([
   ["浏览…",["Browse…","찾아보기…","参照…"]],
   ["选择外部播放器",["Select external player","외부 플레이어 선택","外部プレーヤーを選択"]],
   ["用于桌面端预览中「用系统应用打开」音视频文件时直接流式秒播；留空时自动检测系统默认播放器",["Used to stream audio/video directly from desktop preview; leave blank to detect the system default player automatically.","데스크톱 미리보기에서 오디오/비디오를 바로 스트리밍 재생할 때 사용합니다. 비워 두면 시스템 기본 플레이어를 자동 감지합니다.","デスクトッププレビューから音声・動画を直接ストリーミング再生する際に使用します。空欄時は既定のプレーヤーを自動検出します。"]],
+  ["正在准备上传 · {name}",["Preparing upload · {name}","업로드 준비 중 · {name}","アップロード準備中 · {name}"]],
+  ["正在准备上传（总进度 {overall}%）· {name}",["Preparing upload (total {overall}%) · {name}","업로드 준비 중 (전체 {overall}%) · {name}","アップロード準備中（全体 {overall}%）· {name}"]],
+  ["正在上传 {percent}%（{detail}）· {name}",["Uploading {percent}% ({detail}) · {name}","업로드 중 {percent}% ({detail}) · {name}","アップロード中 {percent}%（{detail}）· {name}"]],
+  ["正在上传 {percent}%（{detail} · 总进度 {overall}%）· {name}",["Uploading {percent}% ({detail} · total {overall}%) · {name}","업로드 중 {percent}% ({detail} · 전체 {overall}%) · {name}","アップロード中 {percent}%（{detail} · 全体 {overall}%）· {name}"]],
 ]);
 
 function preferredLanguage() {

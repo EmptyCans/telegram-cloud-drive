@@ -52,27 +52,115 @@ export function uploadDirectories(parent, createFolder) {
   };
 }
 
-export function uploadFile(path, file, headers, update, translate = null, signal = null) {
+function formatTransferBytes(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return "0 B";
+  const units = ["B", "KiB", "MiB", "GiB"];
+  let value = n;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return (unit === 0 ? Math.round(value) : value.toFixed(value >= 100 ? 0 : 1)) + " " + units[unit];
+}
+
+export function uploadFile(path, file, headers, update, translate = null, signal = null, options = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(Object.assign(new Error(translate?.("上传已取消。") ?? "上传已取消。"), { aborted: true }));
       return;
     }
+    const transferPollUrl = options?.transferPollUrl || "";
     const request = new XMLHttpRequest();
-    const onAbort = () => request.abort();
+    let pollStopped = false;
+    let pollTimer = 0;
+    let pollController = null;
+    let lastSampleTime = 0;
+    let lastSampleBytes = 0;
+    let smoothedBps = 0;
+
+    const stopPolling = () => {
+      pollStopped = true;
+      if (pollTimer) {
+        clearTimeout(pollTimer);
+        pollTimer = 0;
+      }
+      pollController?.abort();
+      pollController = null;
+    };
+
+    const onAbort = () => {
+      stopPolling();
+      request.abort();
+    };
     signal?.addEventListener("abort", onAbort, { once: true });
-    const cleanup = () => signal?.removeEventListener("abort", onAbort);
+    const cleanup = () => {
+      stopPolling();
+      signal?.removeEventListener("abort", onAbort);
+    };
+
+    const schedulePoll = (delay = 250) => {
+      if (!transferPollUrl || pollStopped) return;
+      pollTimer = setTimeout(async () => {
+        if (pollStopped) return;
+        pollController = new AbortController();
+        try {
+          const resp = await fetch(transferPollUrl, {
+            headers,
+            credentials: "same-origin",
+            cache: "no-store",
+            signal: pollController.signal
+          });
+          if (resp.ok && !pollStopped) {
+            const data = await resp.json().catch(() => null);
+            const tx = data?.transfer;
+            if (!tx || tx.status === "receiving") {
+              update({ phase: "preparing", percent: 0 });
+            } else if (tx.status === "uploading") {
+              const totalBytes = Number(tx.size || file.size || 0);
+              const uploaded = Math.max(0, Math.min(totalBytes || Infinity, Number(tx.uploaded || 0)));
+              const now = performance.now();
+              if (lastSampleTime > 0 && uploaded > lastSampleBytes) {
+                const dt = (now - lastSampleTime) / 1000;
+                if (dt > 0.05) {
+                  const inst = (uploaded - lastSampleBytes) / dt;
+                  smoothedBps = smoothedBps > 0 ? (smoothedBps * 0.65 + inst * 0.35) : inst;
+                  lastSampleTime = now;
+                  lastSampleBytes = uploaded;
+                }
+              } else if (lastSampleTime === 0 && uploaded > 0) {
+                lastSampleTime = now;
+                lastSampleBytes = uploaded;
+              }
+              const percent = totalBytes > 0 ? Math.min(99, Math.floor((uploaded / totalBytes) * 100)) : 0;
+              update({ phase: "uploading", percent, uploaded, totalBytes, speedBps: smoothedBps });
+            } else if (tx.status === "registering" || tx.status === "done") {
+              const totalBytes = Number(tx.size || file.size || 0);
+              update({ phase: "saving", percent: 100, uploaded: totalBytes, totalBytes, speedBps: 0 });
+            }
+          }
+        } catch {}
+        if (!pollStopped) schedulePoll(250);
+      }, delay);
+    };
 
     request.open("POST", path);
     for (const [name, value] of Object.entries(headers)) request.setRequestHeader(name, value);
     request.setRequestHeader("Content-Type", file.type || "application/octet-stream");
-    request.upload.addEventListener("progress", (event) => {
-      if (event.lengthComputable) update(Math.min(100, Math.floor(event.loaded / event.total * 100)));
-    });
-    request.upload.addEventListener("load", () => update(100));
+    if (transferPollUrl) {
+      update({ phase: "preparing", percent: 0 });
+      schedulePoll(120);
+    } else {
+      request.upload.addEventListener("progress", (event) => {
+        if (event.lengthComputable) update(Math.min(100, Math.floor(event.loaded / event.total * 100)));
+      });
+      request.upload.addEventListener("load", () => update(100));
+    }
     request.addEventListener("load", () => {
       cleanup();
       if (request.status >= 200 && request.status < 300) {
+        update(transferPollUrl ? { phase: "saving", percent: 100 } : 100);
         resolve(request.response);
         return;
       }
@@ -99,14 +187,38 @@ function showUploadProgress(panel, file, index, total, translate) {
   const label = panel.querySelector("span");
   const bar = panel.querySelector("progress");
   const name = (index + 1) + "/" + total + " · " + file.name;
-  function update(percent) {
+  function update(progress) {
+    const state = typeof progress === "object" && progress !== null
+      ? progress
+      : { phase: progress === 100 ? "saving" : "uploading", percent: Number(progress) || 0 };
+    const percent = Math.max(0, Math.min(100, Number(state.percent) || 0));
     const overall = total > 0 ? Math.min(100, Math.round(((index + percent / 100) / total) * 100)) : percent;
     bar.hidden = false;
+    if (state.phase === "preparing") {
+      if (total <= 1) bar.removeAttribute("value");
+      else bar.value = Math.min(100, Math.round((index / total) * 100));
+      const msgKey = total > 1 ? "正在准备上传（总进度 {overall}%）· {name}" : "正在准备上传 · {name}";
+      localizeValue(label, () => translate(msgKey, { name, overall }));
+      return;
+    }
     bar.value = overall;
-    const message = percent === 100
-      ? "正在保存（总进度 {overall}%）· {name}"
-      : "正在上传 {percent}%（总进度 {overall}%）· {name}";
-    localizeValue(label, () => translate(message, { name, percent, overall }));
+    if (state.phase === "saving" || percent === 100) {
+      localizeValue(label, () => translate("正在保存（总进度 {overall}%）· {name}", { name, percent: 100, overall }));
+      return;
+    }
+    if (state.totalBytes > 0) {
+      const uploadedText = formatTransferBytes(state.uploaded || 0);
+      const sizeText = formatTransferBytes(state.totalBytes);
+      const detail = state.speedBps > 0
+        ? `${uploadedText}/${sizeText} · ${formatTransferBytes(state.speedBps)}/s`
+        : `${uploadedText}/${sizeText}`;
+      const msgKey = total > 1
+        ? "正在上传 {percent}%（{detail} · 总进度 {overall}%）· {name}"
+        : "正在上传 {percent}%（{detail}）· {name}";
+      localizeValue(label, () => translate(msgKey, { name, percent, detail, overall }));
+      return;
+    }
+    localizeValue(label, () => translate("正在上传 {percent}%（总进度 {overall}%）· {name}", { name, percent, overall }));
   }
   update(0);
   if (panel) panel.hidden = false;
