@@ -29,6 +29,7 @@ type Options struct {
 	DesktopApp     bool
 	CloudOnly      bool
 	ListenOverride string
+	PickFile       func(ctx context.Context, title string) (string, error)
 	OnStateChange  func(StateSnapshot)
 }
 
@@ -112,10 +113,12 @@ func (m *Manager) Start(ctx context.Context) error {
 	m.store = st
 
 	m.webServer = webui.NewServer(m.cfg, m.store, nil, nil, nil, webui.Options{
-		WebDir:        m.opts.WebDir,
-		DesktopApp:    m.opts.DesktopApp,
-		InternalToken: m.internalToken,
-		Controller:    m,
+		WebDir:         m.opts.WebDir,
+		DesktopApp:     m.opts.DesktopApp,
+		InternalToken:  m.internalToken,
+		InternalOrigin: m.InternalOrigin,
+		PickFile:       m.opts.PickFile,
+		Controller:     m,
 	})
 
 	// 1. Initialize cloud client & background syncer when configured.

@@ -4,7 +4,7 @@
 
 ## 核心能力
 
-- **原生桌面窗口 + 系统托盘（`tcd-desktop.exe`）**：基于 Wails v3 + Windows WebView2，无黑框控制台，单实例运行（重复启动自动唤醒已有窗口），禁用原生浏览器右键菜单并完整保留应用内自定义右键菜单，支持 `F5` / `Ctrl+R` / `Ctrl+Shift+R` 刷新界面。
+- **原生桌面窗口 + 系统托盘（`tcd-desktop.exe`）**：基于 Wails v3 + Windows WebView2，无黑框控制台，单实例运行（重复启动自动唤醒已有窗口），禁用原生浏览器右键菜单并完整保留应用内自定义右键菜单，支持 `F5` / `Ctrl+R` / `Ctrl+Shift+R` 刷新界面，预览弹窗支持一键「用系统应用打开」（音视频经本机内存单文件流令牌直连默认或自定义外部播放器秒播，文档/图片优先复用本地缓存后拉起默认应用）。
 - **全窗口沉浸式图形化设置页**：点击顶栏「设置」或托盘「打开客户端设置」后，整个窗口切换为四分类设置中心（**云端与同步**、**Telegram 通道**、**网络与加速**、**本地服务与桌面**），左侧常驻运行状态遥测（`MTProto` / `存储频道` / `外部端口` / `config.toml` 路径），支持脏状态悬浮保存条、`Ctrl+S` 快捷保存、`Esc` 安全返回与即时热重载，无需重启程序。
 - **独立控制外部服务端口**：桌面窗口始终通过私有回环通道（`127.0.0.1:0` + `HttpOnly` `tcd_desktop` Cookie）通信；外部端口（默认 `127.0.0.1:8788`）可随时独立开关「外部浏览器 Web UI（`enable_web_ui`）」与「本地 WebDAV 与流媒体（`enable_webdav`）」，两项均关闭时自动释放外部监听端口。
 - **MTProto 直连 Telegram（≤ 2 GiB）**：使用独立 Bot B 直连 Telegram 协议，彻底绕过官方 Bot API 的 20 MiB 下载 / 50 MiB 上传限制与 Worker 流量限制；支持并发分片上传、媒体专用 DC 连接池、批量 `channels.getMessages` 元数据预取及 4 分片流水线并发预读。
@@ -92,6 +92,7 @@ go -C client build -o bin/tcd-client.exe ./cmd/tcd-client
 | `server.media_cache_max_mib` | `200` | 本地媒体磁盘 LRU 缓存上限（`0–4096 MiB`，`0` 为禁用） |
 | `desktop.close_to_tray` | `true` | 点击关闭按钮时最小化到系统托盘而非退出 |
 | `desktop.start_minimized` | `false` | 启动时自动隐藏到系统托盘 |
+| `desktop.external_player` | `""` | 可选：自定义外部音视频播放器可执行文件路径，留空时自动检测系统默认桌面播放器 |
 
 ## 5. 命令行工具（`tcd-client`）
 

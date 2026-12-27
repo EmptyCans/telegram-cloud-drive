@@ -8,9 +8,9 @@
   <title>云盘</title>
   <link rel="icon" type="image/svg+xml" href="/logo.svg">
   <link rel="stylesheet" href="/style.css?v=20261227-14">
-  <script type="importmap">{"imports":{"/drive-i18n.js":"/drive-i18n.js?v=20261227-12","/ui-feedback.js":"/ui-feedback.js?v=20261227-4","/entry-format.js":"/entry-format.js?v=20261226-33","/media-preview.js":"/media-preview.js?v=20261226-27","/media-covers.js":"/media-covers.js?v=20261227-7","/image-bed.js":"/image-bed.js?v=20261226-6"}}</script>
-  <link rel="modulepreload" href="/drive-i18n.js?v=20261227-12">
-  <link rel="modulepreload" href="/media-preview.js?v=20261226-27">
+  <script type="importmap">{"imports":{"/drive-i18n.js":"/drive-i18n.js?v=20261227-15","/ui-feedback.js":"/ui-feedback.js?v=20261227-4","/entry-format.js":"/entry-format.js?v=20261226-33","/media-preview.js":"/media-preview.js?v=20261227-15","/media-covers.js":"/media-covers.js?v=20261227-7","/image-bed.js":"/image-bed.js?v=20261226-6"}}</script>
+  <link rel="modulepreload" href="/drive-i18n.js?v=20261227-15">
+  <link rel="modulepreload" href="/media-preview.js?v=20261227-15">
   <link rel="modulepreload" href="/media-types.js">
   <link rel="modulepreload" href="/media-covers.js?v=20261227-7">
   <link rel="modulepreload" href="/file-icons.js">
@@ -19,7 +19,7 @@
   <link rel="modulepreload" href="/uploads.js">
   <link rel="modulepreload" href="/image-bed.js?v=20261226-6">
   <link rel="modulepreload" href="/ui-feedback.js?v=20261227-4">
-  <script type="module" src="/app.js?v=20261227-14"></script>
+  <script type="module" src="/app.js?v=20261227-15"></script>
 </head>
 <body class="admin-page">
   <header class="site-header">
@@ -745,6 +745,16 @@
                         <input id="local-start-minimized" type="checkbox" role="switch" name="desktop_start_minimized">
                         <span class="settings-switch-track" aria-hidden="true"></span>
                       </label>
+                    </div>
+                  </div>
+                  <div class="settings-item is-stacked">
+                    <div class="settings-field">
+                      <label class="settings-label" for="local-external-player">自定义外部播放器</label>
+                      <div class="settings-input-action">
+                        <input id="local-external-player" name="desktop_external_player" type="text" class="mono-input" placeholder="留空自动拉起系统默认程序（支持 PotPlayer / VLC / mpv）" autocomplete="off">
+                        <button type="button" id="local-pick-player" class="settings-btn" hidden>浏览…</button>
+                      </div>
+                      <p class="settings-field-hint">用于桌面端预览中「用系统应用打开」音视频文件时直接流式秒播；留空时自动检测系统默认播放器</p>
                     </div>
                   </div>
                 </div>

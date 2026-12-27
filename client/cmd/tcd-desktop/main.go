@@ -91,11 +91,25 @@ func main() {
 		trayMenu.Update()
 	}
 
+	var app *application.App
 	mgr, err := runtime.NewManager(runtime.Options{
-		ConfigPath:    *cfgPath,
-		WebDir:        *webDir,
-		DesktopApp:    true,
-		CloudOnly:     *cloudOnly,
+		ConfigPath: *cfgPath,
+		WebDir:     *webDir,
+		DesktopApp: true,
+		CloudOnly:  *cloudOnly,
+		PickFile: func(_ context.Context, title string) (string, error) {
+			if app == nil {
+				return "", nil
+			}
+			dlg := app.Dialog.OpenFile().
+				SetTitle(title).
+				AddFilter("可执行文件 (*.exe)", "*.exe").
+				AddFilter("所有文件 (*.*)", "*.*")
+			if mainWin != nil {
+				dlg.AttachToWindow(mainWin)
+			}
+			return dlg.PromptForSingleSelection()
+		},
 		OnStateChange: syncTray,
 	})
 	if err != nil {
@@ -107,7 +121,7 @@ func main() {
 
 	// Create Wails app BEFORE mgr.Start() so SingleInstance acquires the lock
 	// immediately and exits without touching SQLite or binding ports if already running.
-	app := application.New(application.Options{
+	app = application.New(application.Options{
 		Name:        "Telegram Cloud Drive",
 		Description: "Telegram Cloud Drive 本地桌面客户端",
 		Icon:        appIconPNG,

@@ -67,8 +67,9 @@ type ServerConfig struct {
 }
 
 type DesktopConfig struct {
-	CloseToTray    *bool `toml:"close_to_tray"`
-	StartMinimized bool  `toml:"start_minimized"`
+	CloseToTray    *bool  `toml:"close_to_tray"`
+	StartMinimized bool   `toml:"start_minimized"`
+	ExternalPlayer string `toml:"external_player"`
 }
 
 func BoolPtr(v bool) *bool {
@@ -237,6 +238,7 @@ func (c *Config) Normalize() {
 	c.Proxy.URL = strings.TrimSpace(c.Proxy.URL)
 	c.Server.Listen = strings.TrimSpace(c.Server.Listen)
 	c.Server.WebDAVUsername = strings.TrimSpace(c.Server.WebDAVUsername)
+	c.Desktop.ExternalPlayer = strings.TrimSpace(c.Desktop.ExternalPlayer)
 	if c.Server.Listen == "" {
 		c.Server.Listen = "127.0.0.1:8788"
 	}

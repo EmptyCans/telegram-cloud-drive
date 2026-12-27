@@ -90,10 +90,13 @@ type TransferState struct {
 }
 
 type Options struct {
-	WebDir        string
-	DesktopApp    bool
-	InternalToken string
-	Controller    Controller
+	WebDir         string
+	DesktopApp     bool
+	InternalToken  string
+	InternalOrigin func() string
+	PickFile       func(ctx context.Context, title string) (string, error)
+	Opener         SystemOpener
+	Controller     Controller
 }
 
 type runtimeSnapshot struct {
@@ -107,12 +110,15 @@ type runtimeSnapshot struct {
 }
 
 type Server struct {
-	store         *store.Store
-	webFS         fs.FS
-	webLabel      string
-	desktopApp    bool
-	internalToken string
-	ctrl          Controller
+	store            *store.Store
+	webFS            fs.FS
+	webLabel         string
+	desktopApp       bool
+	internalToken    string
+	internalOriginFn func() string
+	pickFileFn       func(ctx context.Context, title string) (string, error)
+	sysOpener        SystemOpener
+	ctrl             Controller
 
 	siteCfgRefreshing atomic.Bool
 
@@ -121,6 +127,9 @@ type Server struct {
 
 	txMu      sync.RWMutex
 	transfers map[string]*TransferState
+
+	stMu         sync.Mutex
+	streamTokens map[string]streamToken
 }
 
 func NewServer(cfg *config.Config, st *store.Store, cl *cloud.Client, sy *syncer.Syncer, media dav.MediaBackend, opts ...Options) *Server {
@@ -130,13 +139,17 @@ func NewServer(cfg *config.Config, st *store.Store, cl *cloud.Client, sy *syncer
 	}
 	webFS, label := resolveWebAssets(cfg, opt.WebDir)
 	s := &Server{
-		store:         st,
-		webFS:         webFS,
-		webLabel:      label,
-		desktopApp:    opt.DesktopApp,
-		internalToken: opt.InternalToken,
-		ctrl:          opt.Controller,
-		transfers:     make(map[string]*TransferState),
+		store:            st,
+		webFS:            webFS,
+		webLabel:         label,
+		desktopApp:       opt.DesktopApp,
+		internalToken:    opt.InternalToken,
+		internalOriginFn: opt.InternalOrigin,
+		pickFileFn:       opt.PickFile,
+		sysOpener:        opt.Opener,
+		ctrl:             opt.Controller,
+		transfers:        make(map[string]*TransferState),
+		streamTokens:     make(map[string]streamToken),
 	}
 	s.UpdateRuntime(cfg, cl, sy, media)
 	return s
@@ -248,7 +261,7 @@ func (s *Server) HandlerWithMode(mode HandlerMode) http.Handler {
 	// Cloud-compatible API routes (local SQLite fast reads + MTProto large transfers + cloud proxy)
 	mux.HandleFunc("/api/health", s.handleHealth)
 	mux.HandleFunc("/api/session", s.handleSession)
-	mux.HandleFunc("/api/config", s.handleConfig)
+	mux.HandleFunc("/api/config", s.handleConfig(mode))
 	mux.HandleFunc("/api/entries", s.handleEntries)
 	mux.HandleFunc("/api/entries/", s.handleEntryByID)
 	mux.HandleFunc("/api/folders", s.handleFolders)
@@ -268,6 +281,8 @@ func (s *Server) HandlerWithMode(mode HandlerMode) http.Handler {
 	mux.HandleFunc("/api/local/test-cloud", s.handleTestCloud(mode))
 	mux.HandleFunc("/api/local/bind-channel", s.handleBindChannel(mode))
 	mux.HandleFunc("/api/local/clear-cache", s.handleClearCache(mode))
+	mux.HandleFunc("/api/local/open-entry", s.handleOpenEntry(mode))
+	mux.HandleFunc("/api/local/pick-file", s.handlePickFile(mode))
 
 	// Unified public/ frontend pages & static assets
 	fileServer := http.FileServer(http.FS(s.webFS))
@@ -307,6 +322,12 @@ func (s *Server) HandlerWithMode(mode HandlerMode) http.Handler {
 			if r.URL.Path == "/_desktop_auth" {
 				s.handleDesktopAuth(w, r)
 				return
+			}
+			if strings.HasPrefix(r.URL.Path, "/stream/") {
+				if s.validateStreamToken(r, extractStreamEntryID(r.URL.Path)) {
+					mux.ServeHTTP(w, r)
+					return
+				}
 			}
 			if s.internalToken != "" && !s.validDesktopAuth(r) {
 				writeErr(w, http.StatusForbidden, "仅允许桌面客户端内部访问")
@@ -509,7 +530,7 @@ func (s *Server) isChannelBound(ctx context.Context, cfg *config.Config) bool {
 	return false
 }
 
-func (s *Server) configPayload(ctx context.Context, snap runtimeSnapshot, siteCfg *cloud.SiteConfig) map[string]any {
+func (s *Server) configPayload(ctx context.Context, mode HandlerMode, snap runtimeSnapshot, siteCfg *cloud.SiteConfig) map[string]any {
 	if siteCfg == nil {
 		siteCfg = &cloud.SiteConfig{Title: "云盘", Description: "", MaxUploadMiB: 20}
 	}
@@ -524,7 +545,7 @@ func (s *Server) configPayload(ctx context.Context, snap runtimeSnapshot, siteCf
 		"description":       siteCfg.Description,
 		"maxUploadMiB":      siteCfg.MaxUploadMiB,
 		"localClient":       true,
-		"desktopApp":        s.desktopApp,
+		"desktopApp":        s.desktopApp && mode == ModeInternal,
 		"configured": map[string]bool{
 			"cloud":    snap.cfg.CloudConfigured(),
 			"telegram": snap.cfg.TelegramConfigured(),
@@ -616,42 +637,44 @@ func (s *Server) refreshSiteConfigAsync(cl *cloud.Client) {
 	}()
 }
 
-func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
-	snap := s.snapshot()
-	switch r.Method {
-	case http.MethodGet:
-		siteCfg := s.getSiteConfigFast(r.Context(), snap)
-		writeJSON(w, http.StatusOK, s.configPayload(r.Context(), snap, siteCfg))
+func (s *Server) handleConfig(mode HandlerMode) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		snap := s.snapshot()
+		switch r.Method {
+		case http.MethodGet:
+			siteCfg := s.getSiteConfigFast(r.Context(), snap)
+			writeJSON(w, http.StatusOK, s.configPayload(r.Context(), mode, snap, siteCfg))
 
-	case http.MethodPut:
-		if snap.cloud == nil {
-			writeErr(w, http.StatusServiceUnavailable, "请先在本地客户端设置中配置云端地址与管理员密钥")
-			return
-		}
-		raw, err := io.ReadAll(io.LimitReader(r.Body, 16384))
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, "读取请求体失败")
-			return
-		}
-		rec := newBodyRecorder()
-		status, err := snap.cloud.ProxyRequest(rec, r, bytes.NewReader(raw), int64(len(raw)))
-		if err != nil {
-			writeErr(w, http.StatusBadGateway, "保存设置到云端失败: "+err.Error())
-			return
-		}
-		if status >= 200 && status < 300 {
-			snap.cloud.InvalidateConfigCache()
-			var saved cloud.SiteConfig
-			if json.Unmarshal(rec.body.Bytes(), &saved) == nil {
-				s.saveSiteConfigCache(&saved)
-				writeJSON(w, http.StatusOK, s.configPayload(r.Context(), snap, &saved))
+		case http.MethodPut:
+			if snap.cloud == nil {
+				writeErr(w, http.StatusServiceUnavailable, "请先在本地客户端设置中配置云端地址与管理员密钥")
 				return
 			}
-		}
-		rec.writeTo(w)
+			raw, err := io.ReadAll(io.LimitReader(r.Body, 16384))
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, "读取请求体失败")
+				return
+			}
+			rec := newBodyRecorder()
+			status, err := snap.cloud.ProxyRequest(rec, r, bytes.NewReader(raw), int64(len(raw)))
+			if err != nil {
+				writeErr(w, http.StatusBadGateway, "保存设置到云端失败: "+err.Error())
+				return
+			}
+			if status >= 200 && status < 300 {
+				snap.cloud.InvalidateConfigCache()
+				var saved cloud.SiteConfig
+				if json.Unmarshal(rec.body.Bytes(), &saved) == nil {
+					s.saveSiteConfigCache(&saved)
+					writeJSON(w, http.StatusOK, s.configPayload(r.Context(), mode, snap, &saved))
+					return
+				}
+			}
+			rec.writeTo(w)
 
-	default:
-		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		default:
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		}
 	}
 }
 
@@ -718,14 +741,15 @@ func (s *Server) buildLocalConfigView(ctx context.Context, snap runtimeSnapshot)
 		chatIDStr = strconv.FormatInt(cfg.Telegram.StorageChatID, 10)
 	}
 	dispListen := displayListenAddress(cfg.Server.Listen)
-	var thumbCount, mediaCount int
-	var thumbBytes, mediaBytes int64
+	var thumbCount, mediaCount, openCount int
+	var thumbBytes, mediaBytes, openBytes int64
 	if snap.thumbCache != nil {
 		thumbCount, thumbBytes = snap.thumbCache.Stats()
 	}
 	if snap.mediaCache != nil {
 		mediaCount, mediaBytes = snap.mediaCache.Stats()
 	}
+	openCount, openBytes = openCacheStats(cfg)
 	return map[string]any{
 		"config_path": cfg.ConfigPath,
 		"data_dir":    cfg.DataDir,
@@ -745,8 +769,8 @@ func (s *Server) buildLocalConfigView(ctx context.Context, snap runtimeSnapshot)
 			"external_addr":      rtStatus.ExternalAddr,
 			"external_error":     rtStatus.ExternalError,
 			"local_webdav_url":   "http://" + dispListen + "/dav/",
-			"cache_files":        thumbCount + mediaCount,
-			"cache_bytes":        thumbBytes + mediaBytes,
+			"cache_files":        thumbCount + mediaCount + openCount,
+			"cache_bytes":        thumbBytes + mediaBytes + openBytes,
 		},
 		"cloud": map[string]any{
 			"base_url":           cfg.Cloud.BaseURL,
@@ -784,6 +808,7 @@ func (s *Server) buildLocalConfigView(ctx context.Context, snap runtimeSnapshot)
 		"desktop": map[string]any{
 			"close_to_tray":   cfg.Desktop.CloseToTrayEnabled(),
 			"start_minimized": cfg.Desktop.StartMinimized,
+			"external_player": cfg.Desktop.ExternalPlayer,
 		},
 	}
 }
@@ -821,8 +846,9 @@ type localConfigPatch struct {
 		MediaCacheMaxMiB    *int    `json:"media_cache_max_mib"`
 	} `json:"server"`
 	Desktop *struct {
-		CloseToTray    *bool `json:"close_to_tray"`
-		StartMinimized *bool `json:"start_minimized"`
+		CloseToTray    *bool   `json:"close_to_tray"`
+		StartMinimized *bool   `json:"start_minimized"`
+		ExternalPlayer *string `json:"external_player"`
 	} `json:"desktop"`
 }
 
@@ -971,6 +997,9 @@ func (s *Server) handleLocalConfig(mode HandlerMode) http.HandlerFunc {
 				}
 				if patch.Desktop.StartMinimized != nil {
 					next.Desktop.StartMinimized = *patch.Desktop.StartMinimized
+				}
+				if patch.Desktop.ExternalPlayer != nil {
+					next.Desktop.ExternalPlayer = strings.TrimSpace(*patch.Desktop.ExternalPlayer)
 				}
 			}
 
@@ -1249,6 +1278,7 @@ func (s *Server) handleClearCache(mode HandlerMode) http.HandlerFunc {
 		if snap.mediaCache != nil {
 			_ = snap.mediaCache.Clear()
 		}
+		clearOpenCache(snap.cfg)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "cache_files": 0, "cache_bytes": 0})
 	}
 }

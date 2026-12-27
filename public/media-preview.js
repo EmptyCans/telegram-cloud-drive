@@ -15,7 +15,7 @@ function writeStorage(key, value) {
   try { localStorage.setItem(key, value); } catch {}
 }
 
-export function createMediaPreview(dialog, { load, download, address, openTab, translate, isLocalMode = () => false }) {
+export function createMediaPreview(dialog, { load, download, address, openTab, translate, isLocalMode = () => false, isDesktopApp = () => false }) {
   const title = dialog.querySelector("h2");
   const details = dialog.querySelector(".media-details");
   const counter = dialog.querySelector(".media-position");
@@ -26,6 +26,7 @@ export function createMediaPreview(dialog, { load, download, address, openTab, t
   const previous = dialog.querySelector("[data-previous]");
   const next = dialog.querySelector("[data-next]");
   const openFull = dialog.querySelector("[data-preview-full]");
+  const openFullLabel = openFull?.querySelector("span") ?? openFull;
   const downloadButton = dialog.querySelector("[data-preview-download]");
   let items = [];
   let index = 0;
@@ -110,6 +111,7 @@ export function createMediaPreview(dialog, { load, download, address, openTab, t
     request = controller;
     const { item, type } = items[index];
     const localMode = Boolean(isLocalMode());
+    const desktopApp = Boolean(isDesktopApp());
     const clientOnly = !localMode && isClientOnlyFile(item);
     const largeNonMedia = localMode && Boolean(type) && !/^(audio|video)\//.test(type) && Number(item.size ?? 0) > 20 * 1024 * 1024;
     if (fileMark) fileMark.replaceChildren(fileIcon(item.name, type));
@@ -120,7 +122,12 @@ export function createMediaPreview(dialog, { load, download, address, openTab, t
     counter.textContent = (index + 1) + " / " + items.length;
     previous.disabled = index === 0;
     next.disabled = index === items.length - 1;
-    openFull.hidden = clientOnly || largeNonMedia || !type;
+    openFull.hidden = desktopApp ? false : (clientOnly || largeNonMedia || !type);
+    openFull.disabled = false;
+    const openActionKey = desktopApp ? "用系统应用打开" : "在新标签页查看";
+    if (openFullLabel) localizeValue(openFullLabel, () => translate(openActionKey));
+    localizeValue(openFull, () => translate(openActionKey), "@aria-label");
+    localizeValue(openFull, () => translate(openActionKey), "title");
     if (downloadButton) {
       downloadButton.hidden = clientOnly;
       downloadButton.disabled = clientOnly;
@@ -138,11 +145,15 @@ export function createMediaPreview(dialog, { load, download, address, openTab, t
       return;
     }
     if (largeNonMedia) {
-      localizeValue(status, () => translate("文件超过 20 MiB，请下载后用本地软件打开。"));
+      localizeValue(status, () => translate(desktopApp
+        ? "文件超过 20 MiB，可点击「用系统应用打开」或下载后查看。"
+        : "文件超过 20 MiB，请下载后用本地软件打开。"));
       return;
     }
     if (!type) {
-      localizeValue(status, () => translate("浏览器无法预览此文件，请下载后打开。"));
+      localizeValue(status, () => translate(desktopApp
+        ? "内置预览暂不支持此格式，可点击「用系统应用打开」或下载。"
+        : "浏览器无法预览此文件，请下载后打开。"));
       return;
     }
     try {
@@ -196,14 +207,35 @@ export function createMediaPreview(dialog, { load, download, address, openTab, t
   next.addEventListener("click", () => show(index + 1));
   dialog.querySelector("[data-preview-close]").addEventListener("click", () => dialog.close());
   openFull.addEventListener("click", () => {
-    const { item, type } = items[index];
-    if (!type) return;
-    try {
-      openTab(item);
-    } catch (error) {
-      clearLocalizedValue(status);
-      status.textContent = error.message;
+    if (openFull.disabled) return;
+    const desktopApp = Boolean(isDesktopApp());
+    const selected = items[index];
+    if (!selected || (!desktopApp && !selected.type)) return;
+    if (!desktopApp) {
+      try {
+        openTab(selected.item);
+      } catch (error) {
+        clearLocalizedValue(status);
+        status.textContent = error.message;
+      }
+      return;
     }
+    const current = request;
+    openFull.disabled = true;
+    if (openFullLabel) localizeValue(openFullLabel, () => translate("正在打开…"));
+    Promise.resolve(openTab(selected.item))
+      .catch((error) => {
+        if (dialog.open && current === request) {
+          clearLocalizedValue(status);
+          status.textContent = error.message;
+        }
+      })
+      .finally(() => {
+        if (current === request) {
+          openFull.disabled = false;
+          if (openFullLabel) localizeValue(openFullLabel, () => translate("用系统应用打开"));
+        }
+      });
   });
   downloadButton.addEventListener("click", async () => {
     if (downloadButton.disabled) return;

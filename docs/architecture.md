@@ -50,6 +50,7 @@ flowchart LR
 | `client/internal/syncer/` | 云端 `GET /api/sync` 增量拉取与全量重建引擎 |
 | `client/internal/tg/` | 基于 `gotd/td` 的 MTProto Bot B 客户端、自动代理检测、频道 `access_hash` 捕获、批量消息预取、原生缩略图拉取与 4 分片流水线预读流 |
 | `client/internal/cache/` | 线程安全磁盘 LRU 缓存与纯 Go JPEG 缩略图缩放器 |
+| `client/internal/sysopen/` | Windows 默认关联播放器检测（`AssocQueryStringW`）、自定义播放器命令解析与 `ShellExecuteW` 系统应用拉起 |
 | `client/internal/dav/` | 本地 `/dav/` WebDAV 服务（≤2 GiB 流式读写与 Range 拖动） |
 | `client/internal/webui/` | 兼容云端 API 的本地服务端、本地配置管理 API、媒体预览缓存管线与流媒体分发 |
 
@@ -164,7 +165,9 @@ D1 的 `entries` 表保存全部文件与目录元数据，根级项目的 `pare
 | GET / PUT | `/api/local/config` | 读取脱敏后的 `config.toml` 与运行状态 / 原子保存并热生效 |
 | POST | `/api/local/test-cloud` | 测试云端 Worker 地址与 `ADMIN_TOKEN` 连通性 |
 | POST | `/api/local/bind-channel` | 触发 MTProto 频道绑定并持久化 `access_hash` |
-| POST | `/api/local/clear-cache` | 清空本地磁盘缩略图与媒体预览缓存 |
+| POST | `/api/local/clear-cache` | 清空本地磁盘缩略图、媒体预览与系统打开缓存 |
+| POST | `/api/local/open-entry` | 仅桌面内部通道：音视频签发内存单文件临时流令牌直连外部/默认播放器秒播，普通文件复用缓存或落盘 `<data_dir>/cache/open/` 后调用系统默认应用打开 |
+| POST | `/api/local/pick-file` | 仅桌面内部通道：唤起 Wails 原生文件选择框选取外部播放器 `.exe` |
 | POST | `/api/local/sync`（`?full=1`） | 立即触发增量同步或全量重建镜像 |
 | GET | `/api/local/status` | 查看镜像统计、同步游标、MTProto 与代理状态 |
 | GET | `/api/local/transfers` | 查看当前大文件上传任务进度 |

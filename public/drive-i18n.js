@@ -720,6 +720,19 @@ const messages = new Map([
   ["放弃未保存的更改？",["Discard unsaved changes?","저장하지 않은 변경 사항을 버릴까요?","未保存の変更を破棄しますか？"]],
   ["你有尚未保存的客户端设置更改，离开后这些修改将丢失。",["You have unsaved client settings changes that will be lost if you leave.","저장하지 않은 클라이언트 설정 변경 사항이 있습니다. 나가면 변경 내용이 사라집니다.","未保存のクライアント設定があります。このまま戻ると変更は失われます。"]],
   ["放弃并返回",["Discard & leave","버리고 나가기","破棄して戻る"]],
+  ["用系统应用打开",["Open with system app","시스템 앱으로 열기","システムアプリで開く"]],
+  ["正在打开…",["Opening…","여는 중…","開いています…"]],
+  ["文件超过 20 MiB，可点击「用系统应用打开」或下载后查看。",["This file exceeds 20 MiB. Click \"Open with system app\" or download it to view.","파일이 20 MiB를 초과합니다. '시스템 앱으로 열기'를 누르거나 다운로드하여 확인하세요.","20 MiB を超えるファイルです。「システムアプリで開く」かダウンロードしてご覧ください。"]],
+  ["内置预览暂不支持此格式，可点击「用系统应用打开」或下载。",["Built-in preview doesn't support this format. Click \"Open with system app\" or download it.","내장 미리보기에서 지원하지 않는 형식입니다. '시스템 앱으로 열기'를 누르거나 다운로드하세요.","内蔵プレビュー非対応の形式です。「システムアプリで開く」かダウンロードしてください。"]],
+  ["正在准备并用系统应用打开「{name}」…",["Preparing \"{name}\" to open with system app…","시스템 앱으로 \"{name}\" 여는 중…","\"{name}\" をシステムアプリで開く準備をしています…"]],
+  ["已通过 {app} 流式打开「{name}」",["Streaming \"{name}\" in {app}","{app}에서 \"{name}\" 스트리밍 열기 완료","{app} で \"{name}\" のストリーミング再生を開始しました"]],
+  ["已用系统应用打开「{name}」",["Opened \"{name}\" with system app","시스템 앱으로 \"{name}\" 열기 완료","システムアプリで \"{name}\" を開きました"]],
+  ["已取消打开「{name}」",["Cancelled opening \"{name}\"","\"{name}\" 열기를 취소했습니다","\"{name}\" を開く操作をキャンセルしました"]],
+  ["自定义外部播放器",["Custom external player","사용자 지정 외부 플레이어","カスタム外部プレーヤー"]],
+  ["留空自动拉起系统默认程序（支持 PotPlayer / VLC / mpv）",["Leave blank to use system default (supports PotPlayer / VLC / mpv)","비워 두면 시스템 기본 앱 자동 실행 (PotPlayer / VLC / mpv 지원)","空欄でシステム既定アプリを使用（PotPlayer / VLC / mpv 対応）"]],
+  ["浏览…",["Browse…","찾아보기…","参照…"]],
+  ["选择外部播放器",["Select external player","외부 플레이어 선택","外部プレーヤーを選択"]],
+  ["用于桌面端预览中「用系统应用打开」音视频文件时直接流式秒播；留空时自动检测系统默认播放器",["Used to stream audio/video directly from desktop preview; leave blank to detect the system default player automatically.","데스크톱 미리보기에서 오디오/비디오를 바로 스트리밍 재생할 때 사용합니다. 비워 두면 시스템 기본 플레이어를 자동 감지합니다.","デスクトッププレビューから音声・動画を直接ストリーミング再生する際に使用します。空欄時は既定のプレーヤーを自動検出します。"]],
 ]);
 
 function preferredLanguage() {

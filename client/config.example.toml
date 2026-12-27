@@ -56,3 +56,5 @@ media_cache_max_mib = 200
 close_to_tray = true
 # 启动桌面客户端时默认最小化到托盘
 start_minimized = false
+# 可选：自定义外部音视频播放器可执行文件路径（如 PotPlayer / VLC / mpv），留空自动调用系统默认程序
+external_player = ""

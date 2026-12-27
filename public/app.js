@@ -21,6 +21,7 @@ const pageSize = 50;
 let token = sessionStorage.getItem("cloud-drive-token") ?? "";
 let config = { title: "云盘", description: "", maxUploadMiB: 20 };
 let isLocalClient = false;
+let isDesktopApp = false;
 const publicOrigin = () => config.cloudOrigin || location.origin;
 const isWebRestricted = (item) => !isLocalClient && isClientOnlyFile(item);
 const localStreamAddress = (item) => `${config.localStreamOrigin || location.origin}/stream/${encodeURIComponent(item.id)}/${encodeURIComponent(item.name)}`;
@@ -259,6 +260,9 @@ function updateUploadLimitText() {
 function applyConfig(value) {
   config = value;
   isLocalClient = Boolean(value.localClient);
+  isDesktopApp = Boolean(value.desktopApp);
+  const pickPlayerBtn = $("local-pick-player");
+  if (pickPlayerBtn) pickPlayerBtn.hidden = !isDesktopApp;
   const title = () => value.title === "云盘" ? translate("云盘") : value.title;
   localizeValue($("title"), title);
   $("description").textContent = value.description;
@@ -1243,7 +1247,50 @@ function previewAddress(item) {
   return url.href;
 }
 
+async function openWithSystemApp(item) {
+  const controller = new AbortController();
+  let pendingToast = null;
+  const timer = setTimeout(() => {
+    pendingToast = toasts.show(
+      translate("正在准备并用系统应用打开「{name}」…", { name: item.name }),
+      {
+        level: "info",
+        duration: 0,
+        actionLabel: translate("取消"),
+        onAction: () => {
+          controller.abort();
+          pendingToast?.close();
+        }
+      }
+    );
+  }, 320);
+  try {
+    const res = await api("/api/local/open-entry", {
+      method: "POST",
+      json: { id: item.id },
+      signal: controller.signal
+    });
+    clearTimeout(timer);
+    pendingToast?.close();
+    if (res?.mode === "stream" && res.app) {
+      if ($("preview-dialog")?.open) $("preview-dialog").close();
+      notice(translate("已通过 {app} 流式打开「{name}」", { app: res.app, name: item.name }));
+    } else {
+      notice(translate("已用系统应用打开「{name}」", { name: item.name }));
+    }
+  } catch (error) {
+    clearTimeout(timer);
+    pendingToast?.close();
+    if (error?.name === "AbortError") {
+      notice(translate("已取消打开「{name}」", { name: item.name }), "info");
+      return;
+    }
+    notice(error.message, true);
+  }
+}
+
 function openPreviewTab(item) {
+  if (isDesktopApp) return openWithSystemApp(item);
   const address = previewAddress(item);
   const tab = window.open("about:blank", "_blank");
   if (!tab) throw new Error(translate("浏览器拦截了新标签页，请允许弹出窗口后重试。"));
@@ -1258,6 +1305,7 @@ const preview = createMediaPreview($("preview-dialog"), {
   address: previewAddress,
   openTab: openPreviewTab,
   isLocalMode: () => isLocalClient,
+  isDesktopApp: () => isDesktopApp,
   translate
 });
 
@@ -3195,6 +3243,8 @@ function populateLocalConfigForm(data) {
   form.elements.namedItem("sync_page_size").value = String(data.sync?.page_size ?? 500);
   form.elements.namedItem("desktop_close_to_tray").checked = data.desktop?.close_to_tray !== false;
   form.elements.namedItem("desktop_start_minimized").checked = Boolean(data.desktop?.start_minimized);
+  const playerInput = form.elements.namedItem("desktop_external_player");
+  if (playerInput) playerInput.value = data.desktop?.external_player || "";
 
   for (const toggleBtn of form.querySelectorAll(".dialog-secret-toggle")) {
     toggleBtn.setAttribute("aria-pressed", "false");
@@ -3321,7 +3371,8 @@ function collectLocalConfigPayload() {
     server: serverPayload,
     desktop: {
       close_to_tray: form.elements.namedItem("desktop_close_to_tray").checked,
-      start_minimized: form.elements.namedItem("desktop_start_minimized").checked
+      start_minimized: form.elements.namedItem("desktop_start_minimized").checked,
+      external_player: (form.elements.namedItem("desktop_external_player")?.value || "").trim()
     }
   };
 }
@@ -3405,6 +3456,28 @@ for (const tab of settingsNavTabs) {
 $("local-copy-config-path")?.addEventListener("click", () => {
   const fullPath = localConfigData?.config_path;
   if (fullPath) void copyLinkText(fullPath, (msg) => notice(msg), "已复制配置文件路径");
+});
+$("local-pick-player")?.addEventListener("click", async () => {
+  const btn = $("local-pick-player");
+  btn.disabled = true;
+  try {
+    const res = await api("/api/local/pick-file", {
+      method: "POST",
+      json: { title: translate("选择外部播放器") },
+      signal: typeof AbortSignal?.timeout === "function" ? AbortSignal.timeout(120000) : undefined
+    });
+    if (res?.path) {
+      const input = $("local-settings-form")?.elements.namedItem("desktop_external_player");
+      if (input) {
+        input.value = res.path;
+        updateLocalSettingsDock();
+      }
+    }
+  } catch (error) {
+    notice(error.message, true);
+  } finally {
+    btn.disabled = false;
+  }
 });
 $("local-settings-form")?.addEventListener("input", (event) => {
   if (event.target?.hasAttribute?.("data-drive-language")) return;
