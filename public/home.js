@@ -4,16 +4,17 @@ import { observeCovers } from "./media-covers.js";
 import { createMediaPreview } from "./media-preview.js";
 import { bindListActionsSync, createScrollLineBox, entryExtension, formatEntryDate, formatEntryKind, formatEntrySize, populateDisplayName } from "./entry-format.js";
 import { localizeDrive, localizeValue, translate } from "./drive-i18n.js";
-import { bindShareMenu } from "./share-menu.js";
 import { bindViewSwitch } from "./view-switch.js";
-import { copyTextSafely, createFloatingActionMenuController, createMoreIcon, createToastManager, enhanceSelects, syncHeaderHeight } from "./ui-feedback.js";
+import { copyTextSafely, createContextMenuController, createFloatingActionMenuController, createMoreIcon, createToastManager, enhanceSelects, joinMenuGroups, runVisualRefresh, syncHeaderHeight } from "./ui-feedback.js";
 
 const $ = (id) => document.getElementById(id);
 localizeDrive();
 enhanceSelects();
 syncHeaderHeight();
 const toasts = createToastManager(translate);
-const actionMenus = createFloatingActionMenuController();
+let contextMenu;
+const actionMenus = createFloatingActionMenuController({ onBeforeOpen: () => contextMenu?.close(false) });
+contextMenu = createContextMenuController({ onBeforeOpen: () => actionMenus.close() });
 
 const zone = $("public-shares-zone");
 const heading = $("public-shares-heading");
@@ -24,8 +25,6 @@ const more = $("public-shares-more");
 let offset = 0;
 let loadedEntries = [];
 let covers = null;
-
-bindShareMenu(list, $("public-copy-share"), $("public-copy-status"));
 
 const syncHomeListColumns = bindListActionsSync(
   zone,
@@ -38,6 +37,7 @@ const syncHomeListColumns = bindListActionsSync(
 bindViewSwitch($("public-view-switch"), "cloud-drive-home-view", "grid", (view) => {
   const grid = view === "grid";
   actionMenus.close();
+  contextMenu.close(false);
   list.classList.toggle("entries-grid", grid);
   heading.hidden = grid || loadedEntries.length === 0;
   syncHomeListColumns();
@@ -242,6 +242,22 @@ function renderShare(item) {
     if (!list.classList.contains("entries-grid") && !event.target.closest(".entry-name-zone, .file-tile, .entry-title-wrap")) return;
     openItem();
   });
+  li.addEventListener("contextmenu", (event) => {
+    const primary = folder
+      ? [
+          localizedButton("打开", () => { location.href = href; }),
+          localizedButton("在新标签页打开", () => window.open(shareAddress(item), "_blank", "noopener,noreferrer"))
+        ]
+      : clientOnly
+        ? [localizedButton("查看说明", () => preview(item, loadedEntries))]
+        : [
+            localizedButton("预览", () => preview(item, loadedEntries)),
+            localizedButton("在新标签页打开", () => window.open(shareAddress(item), "_blank", "noopener,noreferrer")),
+            localizedButton("下载", () => void downloadSharedFile(item))
+          ];
+    const secondary = [localizedButton("复制链接", () => void copyShareUrl())];
+    contextMenu.open(event, joinMenuGroups([primary, secondary]), li);
+  });
   return li;
 }
 
@@ -310,6 +326,50 @@ async function loadConfig() {
   $("description").textContent = description;
   $("description").hidden = !description;
 }
+
+async function reloadShares() {
+  more.disabled = true;
+  try {
+    await runVisualRefresh({
+      surfaces: [zone],
+      content: [list, status],
+      reveal: () => [list],
+      revealBlocks: () => [status],
+      task: async () => {
+        const response = await fetch("/api/public-shares?offset=0", { credentials: "omit" });
+        if (!response.ok) throw new Error();
+        const { entries, hasMore } = await response.json();
+        clearSkeletons();
+        actionMenus.close();
+        contextMenu.close(false);
+        covers?.disconnect();
+        covers = null;
+        const normalized = entries.map((entry) => ({ ...entry, id: entry.id ?? entry.share_code }));
+        loadedEntries = normalized;
+        offset = entries.length;
+        list.replaceChildren(...normalized.map(renderShare));
+        updateCountBadge();
+        heading.hidden = list.classList.contains("entries-grid") || loadedEntries.length === 0;
+        status.hidden = offset > 0;
+        if (offset === 0) localizeValue(status, () => translate("暂无公开链接。"));
+        localizeValue(more, () => translate("加载更多"));
+        more.hidden = !hasMore;
+        covers = observeCovers(list);
+        syncHomeListColumns();
+      },
+      onSuccess: () => toasts.show(translate("已刷新"), { level: "info", duration: 1600 })
+    });
+  } catch {
+    toasts.show(translate("请求失败，请稍后重试。"), { level: "error" });
+  } finally {
+    more.disabled = false;
+  }
+}
+
+document.querySelector(".public-home")?.addEventListener("contextmenu", (event) => {
+  if (event.target.closest(".public-home-heading, #public-shares > li, #public-shares-heading, #public-shares-more, button, a, input, textarea, select")) return;
+  contextMenu.open(event, [localizedButton("刷新", () => void reloadShares())]);
+});
 
 more.addEventListener("click", loadShares);
 void loadShares();

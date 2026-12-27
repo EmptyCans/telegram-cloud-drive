@@ -543,6 +543,13 @@ const messages = new Map([
   ["该文件由本地客户端上传，请使用本地客户端下载或打开",["Uploaded via the local client. Open or download it in the local client.","로컬 클라이언트로 업로드된 파일입니다. 로컬 클라이언트에서 다운로드하거나 열어주세요.","ローカルクライアントでアップロードされたファイルです。ローカルクライアントから開くかダウンロードしてください。"]],
   ["该文件由本地客户端上传，请使用本地客户端下载或打开。",["Uploaded via the local client. Open or download it in the local client.","로컬 클라이언트로 업로드된 파일입니다. 로컬 클라이언트에서 다운로드하거나 열어주세요.","ローカルクライアントでアップロードされたファイルです。ローカルクライアントから開くかダウンロードしてください。"]],
   ["该文件由本地客户端上传，请使用本地客户端的 WebDAV 访问",["Uploaded via the local client. Access it via the local client's WebDAV server.","로컬 클라이언트로 업로드된 파일입니다. 로컬 클라이언트의 WebDAV로 접근하세요.","ローカルクライアントでアップロードされたファイルです。ローカルクライアントの WebDAV からアクセスしてください。"]],
+  ["刷新",["Refresh","새로고침","更新"]],
+  ["已刷新",["Refreshed","새로고침됨","更新しました"]],
+  ["返回根目录",["Go to root","루트로 이동","ルートに戻る"]],
+  ["名称不能为空。",["Name cannot be empty.","이름을 입력하세요.","名前を入力してください。"]],
+  ["在文件中定位",["Locate in files","파일에서 위치 보기","ファイルで場所を表示"]],
+  ["打开绑定目录",["Open bound folder","연결된 폴더 열기","バインド先フォルダーを開く"]],
+  ["复制 WebDAV 地址",["Copy WebDAV URL","WebDAV 주소 복사","WebDAV URL をコピー"]],
 ]);
 
 function preferredLanguage() {
