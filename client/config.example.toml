@@ -1,5 +1,5 @@
 # Telegram Cloud Drive 本地客户端配置示例
-# 复制为 client/config.toml 后填入实际参数（config.toml 已加入 .gitignore）
+# 复制为 client/config.toml 后填入实际参数（也可在桌面客户端「设置」页中直接图形化编辑并热生效）
 
 data_dir = "./data"
 
@@ -27,6 +27,8 @@ download_prefetch_mib = 4
 # 留空（或写 "auto"）自动读取环境变量与 Windows 系统代理；写 "direct" 强制直连
 # 也可手动指定：socks5://127.0.0.1:1080 / http://127.0.0.1:7890 / socks5://user:pass@127.0.0.1:1080
 url = ""
+# 云端 Cloudflare Worker 请求（同步、管理 API 与云端预览加速）是否同样走上述代理（默认 true）
+proxy_cloud = true
 
 [sync]
 # 守护进程后台增量同步间隔（秒）
@@ -35,8 +37,22 @@ interval_seconds = 30
 page_size = 500
 
 [server]
-# 本地守护进程监听地址（默认仅监听本机回环，安全起见勿直接暴露公网）
+# 本地外部服务监听地址（默认仅监听本机回环，安全起见勿直接暴露公网）
 listen = "127.0.0.1:8788"
+# 是否启用外部浏览器 Web UI（关闭后桌面客户端窗口仍可正常使用，仅禁止外部浏览器访问）
+enable_web_ui = true
+# 是否启用本地 WebDAV（/dav/）与外部播放器流媒体（/stream/）
+enable_webdav = true
 # 可选：为本地 WebDAV（/dav/）设置 Basic Auth 凭据；留空则本机免密访问
 webdav_username = ""
 webdav_password = ""
+# 可选：≤20 MiB 的云端直传小文件预览是否优先走 Cloudflare 边缘节点（网络不佳时自动回退本地 MTProto）
+prefer_cloud_preview = false
+# 本地媒体预览磁盘 LRU 缓存上限（单位 MiB，0 表示禁用，默认 200）
+media_cache_max_mib = 200
+
+[desktop]
+# 点击窗口关闭按钮时最小化到系统托盘（false 表示直接退出）
+close_to_tray = true
+# 启动桌面客户端时默认最小化到托盘
+start_minimized = false

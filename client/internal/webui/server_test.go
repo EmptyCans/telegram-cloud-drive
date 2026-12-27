@@ -89,6 +89,16 @@ func (m *mockMedia) DeleteMessages(_ context.Context, _ int64, ids []int) error 
 	return nil
 }
 
+func (m *mockMedia) FetchThumbnail(_ context.Context, _ int64, messageID int) ([]byte, string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.files[messageID]; !ok {
+		return nil, "", tg.ErrNoThumbnail
+	}
+	// Minimal JPEG header bytes for thumbnail test
+	return []byte{0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00}, "image/jpeg", nil
+}
+
 type mockCloud struct {
 	mu      sync.Mutex
 	seq     int64
@@ -350,5 +360,210 @@ func TestLocalWebDAVAndStreamRange(t *testing.T) {
 	media.mu.Unlock()
 	if deletedCount != 1 {
 		t.Fatalf("expected 1 deleted Telegram message, got %d", deletedCount)
+	}
+}
+
+func TestLocalConfigAPIAndModeGating(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.toml")
+	cfg, _, err := config.LoadOrDefault(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Cloud.BaseURL = "https://drive.example.com"
+	cfg.Cloud.AdminToken = "super-secret-token"
+	cfg.Telegram.APIID = 12345
+	cfg.Telegram.APIHash = "hash-secret-value"
+	cfg.Telegram.BotToken = "12345:bot-secret-token"
+	cfg.Telegram.StorageChatID = -1001234567890
+	cfg.Normalize()
+
+	st, err := store.Open(filepath.Join(dir, "mirror.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	srv := NewServer(cfg, st, nil, nil, nil, Options{
+		DesktopApp:    true,
+		InternalToken: "desktop-secret-123",
+	})
+
+	intHandler := srv.HandlerWithMode(ModeInternal)
+	extHandler := srv.HandlerWithMode(ModeExternal)
+
+	// 1. Non-loopback remote on ModeExternal cannot read /api/local/config.
+	req := httptest.NewRequest(http.MethodGet, "/api/local/config", nil)
+	req.RemoteAddr = "192.168.1.50:54321"
+	rec := httptest.NewRecorder()
+	extHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-loopback /api/local/config, got %d", rec.Code)
+	}
+
+	// 2. GET /api/local/config masks secrets and never returns raw secrets.
+	req = httptest.NewRequest(http.MethodGet, "/api/local/config", nil)
+	req.Header.Set("X-Desktop-Token", "desktop-secret-123")
+	rec = httptest.NewRecorder()
+	intHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on internal GET /api/local/config, got %d", rec.Code)
+	}
+	body := rec.Body.String()
+	if bytes.Contains([]byte(body), []byte("super-secret-token")) || bytes.Contains([]byte(body), []byte("bot-secret-token")) {
+		t.Fatalf("GET /api/local/config leaked plaintext secret: %s", body)
+	}
+
+	// 3. PUT /api/local/config with empty secret fields preserves existing secrets and toggles enable_web_ui=false.
+	patch := `{
+		"cloud": {"base_url": "https://drive.example.com", "admin_token": ""},
+		"proxy": {"mode": "direct"},
+		"server": {"enable_web_ui": false, "enable_webdav": false}
+	}`
+	req = httptest.NewRequest(http.MethodPut, "/api/local/config", bytes.NewBufferString(patch))
+	req.Header.Set("X-Desktop-Token", "desktop-secret-123")
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	intHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/local/config failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	reloaded, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load saved config failed: %v", err)
+	}
+	if reloaded.Cloud.AdminToken != "super-secret-token" || reloaded.Telegram.BotToken != "12345:bot-secret-token" {
+		t.Fatalf("expected existing secrets preserved, got cloud=%q bot=%q", reloaded.Cloud.AdminToken, reloaded.Telegram.BotToken)
+	}
+	if reloaded.Proxy.URL != "direct" || reloaded.Server.WebUIEnabled() || reloaded.Server.WebDAVEnabled() {
+		t.Fatalf("unexpected saved flags: proxy=%q webUI=%v webDAV=%v", reloaded.Proxy.URL, reloaded.Server.WebUIEnabled(), reloaded.Server.WebDAVEnabled())
+	}
+
+	// 4. External handler now blocks /, /api/config, /dav/, and /stream/, while internal handler still serves /.
+	for _, path := range []string{"/", "/api/config", "/dav/", "/stream/abc"} {
+		r := httptest.NewRequest(http.MethodGet, path, nil)
+		r.RemoteAddr = "127.0.0.1:50000"
+		w := httptest.NewRecorder()
+		extHandler.ServeHTTP(w, r)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("expected external %s -> 403 when disabled, got %d", path, w.Code)
+		}
+	}
+
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.Header.Set("X-Desktop-Token", "desktop-secret-123")
+	w := httptest.NewRecorder()
+	intHandler.ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected internal / -> 200 even when external UI disabled, got %d", w.Code)
+	}
+
+	// 5. Internal preview with thumb=1 uses cookie auth, fetches Telegram thumbnail, and caches to disk.
+	size := int64(2048)
+	mimeType := "image/png"
+	chatStr := "-1001234567890"
+	msgStr := "1001"
+	media := newMockMedia()
+	media.files[1001] = make([]byte, 2048)
+	if err := st.ApplySyncBatch(context.Background(), []store.Entry{{
+		ID:                "11111111-1111-1111-1111-111111111111",
+		Kind:              "file",
+		Name:              "photo.png",
+		Mime:              &mimeType,
+		Size:              &size,
+		TelegramChatID:    &chatStr,
+		TelegramMessageID: &msgStr,
+		StorageMode:       "direct",
+		Tags:              []string{},
+		SyncSeq:           5,
+		CreatedAt:         time.Now().UTC().Format(time.RFC3339Nano),
+	}}, 5, "", 5, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	srv.UpdateRuntime(reloaded, nil, nil, media)
+
+	// Without cookie -> 403
+	unauthThumb := httptest.NewRequest(http.MethodGet, "/api/entries/11111111-1111-1111-1111-111111111111/preview?thumb=1", nil)
+	unauthW := httptest.NewRecorder()
+	intHandler.ServeHTTP(unauthW, unauthThumb)
+	if unauthW.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 without desktop cookie, got %d", unauthW.Code)
+	}
+
+	// With desktop cookie -> 200 image/jpeg + disk cache written
+	authThumb := httptest.NewRequest(http.MethodGet, "/api/entries/11111111-1111-1111-1111-111111111111/preview?thumb=1", nil)
+	authThumb.AddCookie(&http.Cookie{Name: desktopTokenCookie, Value: "desktop-secret-123"})
+	authW := httptest.NewRecorder()
+	intHandler.ServeHTTP(authW, authThumb)
+	if authW.Code != http.StatusOK || authW.Header().Get("Content-Type") != "image/jpeg" {
+		t.Fatalf("expected 200 image/jpeg thumbnail, got status=%d ct=%q", authW.Code, authW.Header().Get("Content-Type"))
+	}
+	// Delete backend message to prove second request is served from local disk cache!
+	_ = media.DeleteMessages(context.Background(), -1001234567890, []int{1001})
+	cachedW := httptest.NewRecorder()
+	intHandler.ServeHTTP(cachedW, authThumb)
+	if cachedW.Code != http.StatusOK || cachedW.Body.Len() == 0 {
+		t.Fatalf("expected cached 200 thumbnail from disk, got status=%d len=%d", cachedW.Code, cachedW.Body.Len())
+	}
+
+	// 6. Early ETag 304 short-circuit on both thumb and full preview without hitting backend.
+	etagReq := httptest.NewRequest(http.MethodGet, "/api/entries/11111111-1111-1111-1111-111111111111/preview?thumb=1", nil)
+	etagReq.AddCookie(&http.Cookie{Name: desktopTokenCookie, Value: "desktop-secret-123"})
+	etagReq.Header.Set("If-None-Match", cachedW.Header().Get("ETag"))
+	etagW := httptest.NewRecorder()
+	intHandler.ServeHTTP(etagW, etagReq)
+	if etagW.Code != http.StatusNotModified {
+		t.Fatalf("expected 304 Not Modified on matching thumb ETag, got %d", etagW.Code)
+	}
+
+	mediaEtagReq := httptest.NewRequest(http.MethodGet, "/api/entries/11111111-1111-1111-1111-111111111111/preview", nil)
+	mediaEtagReq.AddCookie(&http.Cookie{Name: desktopTokenCookie, Value: "desktop-secret-123"})
+	mediaEtagReq.Header.Set("If-None-Match", `"11111111-1111-1111-1111-111111111111-5"`)
+	mediaEtagW := httptest.NewRecorder()
+	intHandler.ServeHTTP(mediaEtagW, mediaEtagReq)
+	if mediaEtagW.Code != http.StatusNotModified {
+		t.Fatalf("expected 304 Not Modified on matching full preview ETag before MTProto, got %d", mediaEtagW.Code)
+	}
+
+	// 7. POST /api/local/clear-cache clears disk cache.
+	clearReq := httptest.NewRequest(http.MethodPost, "/api/local/clear-cache", nil)
+	clearReq.Header.Set("X-Desktop-Token", "desktop-secret-123")
+	clearW := httptest.NewRecorder()
+	intHandler.ServeHTTP(clearW, clearReq)
+	if clearW.Code != http.StatusOK {
+		t.Fatalf("expected 200 on POST /api/local/clear-cache, got %d", clearW.Code)
+	}
+
+	// 8. Optional prefer_cloud_preview routes <=20 MiB direct previews through cloud Worker & caches to disk.
+	cloudPayload := []byte("fake-cloud-edge-image-bytes")
+	cloudPreviewSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/entries/11111111-1111-1111-1111-111111111111/preview" {
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(cloudPayload)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer cloudPreviewSrv.Close()
+
+	reloaded.Server.PreferCloudPreview = true
+	reloaded.Server.MediaCacheMaxMiB = 50
+	srv.UpdateRuntime(reloaded, cloud.New(cloudPreviewSrv.URL, "token-12345"), nil, media)
+
+	cloudReq := httptest.NewRequest(http.MethodGet, "/api/entries/11111111-1111-1111-1111-111111111111/preview", nil)
+	cloudReq.AddCookie(&http.Cookie{Name: desktopTokenCookie, Value: "desktop-secret-123"})
+	cloudW := httptest.NewRecorder()
+	intHandler.ServeHTTP(cloudW, cloudReq)
+	if cloudW.Code != http.StatusOK || !bytes.Equal(cloudW.Body.Bytes(), cloudPayload) {
+		t.Fatalf("expected cloud preview fast-path payload, got status=%d body=%q", cloudW.Code, cloudW.Body.String())
+	}
+
+	// Shut down cloud mock -> second request must still hit local disk LRU cache!
+	cloudPreviewSrv.Close()
+	cachedFullW := httptest.NewRecorder()
+	intHandler.ServeHTTP(cachedFullW, cloudReq)
+	if cachedFullW.Code != http.StatusOK || !bytes.Equal(cachedFullW.Body.Bytes(), cloudPayload) {
+		t.Fatalf("expected disk LRU cache hit after cloud closed, got status=%d", cachedFullW.Code)
 	}
 }

@@ -27,10 +27,12 @@ type peerCaptured struct {
 }
 
 type cachedDoc struct {
-	location  *tg.InputDocumentFileLocation
-	dcID      int
-	size      int64
-	expiresAt time.Time
+	location    *tg.InputDocumentFileLocation
+	dcID        int
+	size        int64
+	thumbSize   string
+	inlineThumb []byte
+	expiresAt   time.Time
 }
 
 type Engine struct {
@@ -42,8 +44,9 @@ type Engine struct {
 	runDone   chan struct{}
 	runErr    error
 
-	docMu    sync.RWMutex
-	docCache map[string]cachedDoc
+	docMu     sync.RWMutex
+	docCache  map[string]cachedDoc
+	docFlight map[string]chan struct{}
 
 	bindMu    sync.Mutex
 	bindWaits map[int64]chan peerCaptured
@@ -75,6 +78,7 @@ func NewEngine(cfg *config.Config, st *store.Store) (*Engine, error) {
 		cfg:       cfg,
 		store:     st,
 		docCache:  make(map[string]cachedDoc),
+		docFlight: make(map[string]chan struct{}),
 		bindWaits: make(map[int64]chan peerCaptured),
 	}, nil
 }

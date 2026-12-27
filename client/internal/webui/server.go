@@ -3,6 +3,7 @@ package webui
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"io/fs"
 	"log"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -18,8 +20,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/innboom/telegram-cloud-drive/client/internal/cache"
 	"github.com/innboom/telegram-cloud-drive/client/internal/cloud"
 	"github.com/innboom/telegram-cloud-drive/client/internal/config"
 	"github.com/innboom/telegram-cloud-drive/client/internal/dav"
@@ -32,9 +36,49 @@ import (
 var fallbackStaticAssets embed.FS
 
 const (
-	miBBytes          = 1024 * 1024
-	maxLocalUploadMiB = 2000
+	miBBytes           = 1024 * 1024
+	maxLocalUploadMiB  = 2000
+	desktopTokenCookie = "tcd_desktop"
 )
+
+type HandlerMode int
+
+const (
+	// ModeExternal serves the user-configured external address (cfg.Server.Listen)
+	// and enforces enable_web_ui and enable_webdav toggles.
+	ModeExternal HandlerMode = iota
+	// ModeInternal serves the private loopback desktop WebView channel (127.0.0.1:0)
+	// protected by an ephemeral desktop token and always keeps UI & config APIs available.
+	ModeInternal
+)
+
+type BindChannelResult struct {
+	ChatID     int64  `json:"chat_id"`
+	Title      string `json:"title"`
+	AccessHash int64  `json:"access_hash"`
+}
+
+type TestCloudResult struct {
+	OK           bool   `json:"ok"`
+	Title        string `json:"title"`
+	Description  string `json:"description"`
+	MaxUploadMiB int    `json:"maxUploadMiB"`
+}
+
+type RuntimeStatus struct {
+	MTProtoState      string `json:"mtproto_state"` // disabled | unconfigured | connecting | ready | error
+	MTProtoError      string `json:"mtproto_error,omitempty"`
+	ExternalListening bool   `json:"external_listening"`
+	ExternalAddr      string `json:"external_addr,omitempty"`
+	ExternalError     string `json:"external_error,omitempty"`
+}
+
+type Controller interface {
+	UpdateConfig(ctx context.Context, next *config.Config) (RuntimeStatus, error)
+	TestCloud(ctx context.Context, baseURL, adminToken string) (*TestCloudResult, error)
+	BindChannel(ctx context.Context, chatID int64) (*BindChannelResult, error)
+	RuntimeStatus() RuntimeStatus
+}
 
 type TransferState struct {
 	ID       string `json:"id"`
@@ -46,17 +90,34 @@ type TransferState struct {
 }
 
 type Options struct {
-	WebDir string
+	WebDir        string
+	DesktopApp    bool
+	InternalToken string
+	Controller    Controller
+}
+
+type runtimeSnapshot struct {
+	cfg        *config.Config
+	cloud      *cloud.Client
+	syncer     *syncer.Syncer
+	media      dav.MediaBackend
+	davHandler http.Handler
+	thumbCache *cache.DiskCache
+	mediaCache *cache.DiskCache
 }
 
 type Server struct {
-	cfg      *config.Config
-	store    *store.Store
-	cloud    *cloud.Client
-	syncer   *syncer.Syncer
-	media    dav.MediaBackend
-	webFS    fs.FS
-	webLabel string
+	store         *store.Store
+	webFS         fs.FS
+	webLabel      string
+	desktopApp    bool
+	internalToken string
+	ctrl          Controller
+
+	siteCfgRefreshing atomic.Bool
+
+	rtMu sync.RWMutex
+	rt   runtimeSnapshot
 
 	txMu      sync.RWMutex
 	transfers map[string]*TransferState
@@ -68,16 +129,63 @@ func NewServer(cfg *config.Config, st *store.Store, cl *cloud.Client, sy *syncer
 		opt = opts[0]
 	}
 	webFS, label := resolveWebAssets(cfg, opt.WebDir)
-	return &Server{
-		cfg:       cfg,
-		store:     st,
-		cloud:     cl,
-		syncer:    sy,
-		media:     media,
-		webFS:     webFS,
-		webLabel:  label,
-		transfers: make(map[string]*TransferState),
+	s := &Server{
+		store:         st,
+		webFS:         webFS,
+		webLabel:      label,
+		desktopApp:    opt.DesktopApp,
+		internalToken: opt.InternalToken,
+		ctrl:          opt.Controller,
+		transfers:     make(map[string]*TransferState),
 	}
+	s.UpdateRuntime(cfg, cl, sy, media)
+	return s
+}
+
+func (s *Server) UpdateRuntime(cfg *config.Config, cl *cloud.Client, sy *syncer.Syncer, media dav.MediaBackend) {
+	cfgCopy := cfg.Clone()
+	var davH http.Handler
+	if cfgCopy != nil && stNotNil(s.store) && cl != nil && sy != nil {
+		tempDir := filepath.Join(cfgCopy.DataDir, "tmp")
+		davH = dav.NewHandler(dav.Config{
+			Prefix:        "/dav",
+			TempDir:       tempDir,
+			StorageChatID: cfgCopy.Telegram.StorageChatID,
+			Username:      cfgCopy.Server.WebDAVUsername,
+			Password:      cfgCopy.Server.WebDAVPassword,
+			Store:         s.store,
+			Cloud:         cl,
+			Syncer:        sy,
+			Media:         media,
+		})
+	}
+	var thumbC, mediaC *cache.DiskCache
+	if cfgCopy != nil && cfgCopy.DataDir != "" {
+		thumbC = cache.NewDiskCache(filepath.Join(cfgCopy.DataDir, "cache", "thumbs"), 64*miBBytes)
+		mediaC = cache.NewDiskCache(filepath.Join(cfgCopy.DataDir, "cache", "media"), int64(cfgCopy.Server.MediaCacheMaxMiB)*miBBytes)
+	}
+	s.rtMu.Lock()
+	s.rt = runtimeSnapshot{
+		cfg:        cfgCopy,
+		cloud:      cl,
+		syncer:     sy,
+		media:      media,
+		davHandler: davH,
+		thumbCache: thumbC,
+		mediaCache: mediaC,
+	}
+	s.rtMu.Unlock()
+}
+
+func stNotNil(st *store.Store) bool {
+	return st != nil
+}
+
+func (s *Server) snapshot() runtimeSnapshot {
+	s.rtMu.RLock()
+	snap := s.rt
+	s.rtMu.RUnlock()
+	return snap
 }
 
 func (s *Server) WebAssetsLabel() string {
@@ -127,23 +235,14 @@ func resolveWebAssets(cfg *config.Config, explicitDir string) (fs.FS, string) {
 }
 
 func (s *Server) Handler() http.Handler {
+	return s.HandlerWithMode(ModeExternal)
+}
+
+func (s *Server) HandlerWithMode(mode HandlerMode) http.Handler {
 	mux := http.NewServeMux()
 
-	tempDir := filepath.Join(s.cfg.DataDir, "tmp")
-	davHandler := dav.NewHandler(dav.Config{
-		Prefix:        "/dav",
-		TempDir:       tempDir,
-		StorageChatID: s.cfg.Telegram.StorageChatID,
-		Username:      s.cfg.Server.WebDAVUsername,
-		Password:      s.cfg.Server.WebDAVPassword,
-		Store:         s.store,
-		Cloud:         s.cloud,
-		Syncer:        s.syncer,
-		Media:         s.media,
-	})
-	mux.Handle("/dav", davHandler)
-	mux.Handle("/dav/", davHandler)
-
+	mux.HandleFunc("/dav", s.handleDAV)
+	mux.HandleFunc("/dav/", s.handleDAV)
 	mux.HandleFunc("/stream/", s.handleStream)
 
 	// Cloud-compatible API routes (local SQLite fast reads + MTProto large transfers + cloud proxy)
@@ -165,6 +264,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/local/sync", s.handleSync)
 	mux.HandleFunc("/api/transfers", s.handleTransfers)
 	mux.HandleFunc("/api/local/transfers", s.handleTransfers)
+	mux.HandleFunc("/api/local/config", s.handleLocalConfig(mode))
+	mux.HandleFunc("/api/local/test-cloud", s.handleTestCloud(mode))
+	mux.HandleFunc("/api/local/bind-channel", s.handleBindChannel(mode))
+	mux.HandleFunc("/api/local/clear-cache", s.handleClearCache(mode))
 
 	// Unified public/ frontend pages & static assets
 	fileServer := http.FileServer(http.FS(s.webFS))
@@ -187,14 +290,119 @@ func (s *Server) Handler() http.Handler {
 			}
 		}
 		if strings.HasPrefix(p, "/s/") || strings.HasPrefix(p, "/i/") {
-			http.Redirect(w, r, s.cfg.Cloud.BaseURL+r.URL.RequestURI(), http.StatusTemporaryRedirect)
+			snap := s.snapshot()
+			if snap.cfg != nil && snap.cfg.Cloud.BaseURL != "" {
+				http.Redirect(w, r, snap.cfg.Cloud.BaseURL+r.URL.RequestURI(), http.StatusTemporaryRedirect)
+				return
+			}
+			writeErr(w, http.StatusServiceUnavailable, "尚未配置云端地址")
 			return
 		}
 		w.Header().Set("Cache-Control", "no-cache")
 		fileServer.ServeHTTP(w, r)
 	})
 
-	return mux
+	if mode == ModeInternal {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/_desktop_auth" {
+				s.handleDesktopAuth(w, r)
+				return
+			}
+			if s.internalToken != "" && !s.validDesktopAuth(r) {
+				writeErr(w, http.StatusForbidden, "仅允许桌面客户端内部访问")
+				return
+			}
+			mux.ServeHTTP(w, r)
+		})
+	}
+
+	// ModeExternal: dynamically enforce enable_web_ui and enable_webdav on every request.
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		if p == "/api/health" {
+			mux.ServeHTTP(w, r)
+			return
+		}
+		snap := s.snapshot()
+		webUIOn := snap.cfg == nil || snap.cfg.Server.WebUIEnabled()
+		webDAVOn := snap.cfg == nil || snap.cfg.Server.WebDAVEnabled()
+
+		if p == "/dav" || strings.HasPrefix(p, "/dav/") {
+			if !webDAVOn {
+				writeErr(w, http.StatusForbidden, "本地 WebDAV 服务已关闭，请在桌面客户端设置中启用")
+				return
+			}
+			mux.ServeHTTP(w, r)
+			return
+		}
+		if strings.HasPrefix(p, "/stream/") {
+			if !webDAVOn && !webUIOn {
+				writeErr(w, http.StatusForbidden, "本地流媒体服务已关闭，请在桌面客户端设置中启用")
+				return
+			}
+			mux.ServeHTTP(w, r)
+			return
+		}
+		if !webUIOn {
+			if strings.HasPrefix(p, "/api/") {
+				writeErr(w, http.StatusForbidden, "外部浏览器 Web UI 已关闭，请在桌面客户端中打开或重新启用")
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="color-scheme" content="light"><title>Web UI 已关闭</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#fafafa;color:#09090b;font:14px/1.6 "Segoe UI",system-ui,sans-serif}.card{max-width:420px;padding:24px 28px;background:#fff;border:1px solid #e4e4e7;border-radius:12px}h1{margin:0 0 8px;font-size:17px}p{margin:0;color:#52525b}</style></head><body><div class="card"><h1>外部浏览器 Web UI 已关闭</h1><p>当前客户端已禁用外部浏览器访问。请直接通过桌面客户端窗口使用，或在桌面端「设置 → 本地客户端」或系统托盘中重新开启。</p></div></body></html>`)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) handleDesktopAuth(w http.ResponseWriter, r *http.Request) {
+	if s.internalToken == "" {
+		http.Redirect(w, r, "/", http.StatusFound)
+		return
+	}
+	got := r.URL.Query().Get("t")
+	if subtle.ConstantTimeCompare([]byte(got), []byte(s.internalToken)) != 1 {
+		writeErr(w, http.StatusForbidden, "invalid desktop auth token")
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     desktopTokenCookie,
+		Value:    s.internalToken,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+	})
+	next := "/"
+	if candidate := r.URL.Query().Get("next"); strings.HasPrefix(candidate, "/") && !strings.HasPrefix(candidate, "//") {
+		next = candidate
+	}
+	http.Redirect(w, r, next, http.StatusFound)
+}
+
+func (s *Server) validDesktopAuth(r *http.Request) bool {
+	if hdr := r.Header.Get("X-Desktop-Token"); hdr != "" {
+		if subtle.ConstantTimeCompare([]byte(hdr), []byte(s.internalToken)) == 1 {
+			return true
+		}
+	}
+	if ck, err := r.Cookie(desktopTokenCookie); err == nil {
+		if subtle.ConstantTimeCompare([]byte(ck.Value), []byte(s.internalToken)) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) handleDAV(w http.ResponseWriter, r *http.Request) {
+	snap := s.snapshot()
+	if snap.davHandler == nil {
+		writeErr(w, http.StatusServiceUnavailable, "尚未完成云端配置，WebDAV 暂不可用")
+		return
+	}
+	snap.davHandler.ServeHTTP(w, r)
 }
 
 func (s *Server) serveHTMLFile(w http.ResponseWriter, r *http.Request, name string) bool {
@@ -222,6 +430,128 @@ func writeErr(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
+func isLoopbackRemote(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	host = strings.Trim(host, "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func displayListenAddress(listen string) string {
+	host, port, err := net.SplitHostPort(listen)
+	if err != nil {
+		return listen
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		return net.JoinHostPort("127.0.0.1", port)
+	}
+	return listen
+}
+
+func maskSecret(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return ""
+	}
+	runes := []rune(v)
+	if len(runes) <= 6 {
+		return "••••••"
+	}
+	return string(runes[:3]) + "••••" + string(runes[len(runes)-3:])
+}
+
+func proxyModeFromURL(raw string) (mode string, customURL string) {
+	trimmed := strings.TrimSpace(raw)
+	switch strings.ToLower(trimmed) {
+	case "", "auto":
+		return "auto", ""
+	case "direct", "none", "off":
+		return "direct", ""
+	default:
+		return "manual", trimmed
+	}
+}
+
+func (s *Server) runtimeStatus(snap runtimeSnapshot) RuntimeStatus {
+	if s.ctrl != nil {
+		return s.ctrl.RuntimeStatus()
+	}
+	st := RuntimeStatus{
+		ExternalListening: snap.cfg != nil && (snap.cfg.Server.WebUIEnabled() || snap.cfg.Server.WebDAVEnabled()),
+		ExternalAddr:      "",
+	}
+	if snap.cfg != nil {
+		st.ExternalAddr = snap.cfg.Server.Listen
+		if snap.media != nil {
+			st.MTProtoState = "ready"
+		} else if !snap.cfg.TelegramConfigured() {
+			st.MTProtoState = "unconfigured"
+		} else {
+			st.MTProtoState = "disabled"
+		}
+	}
+	return st
+}
+
+func (s *Server) isChannelBound(ctx context.Context, cfg *config.Config) bool {
+	if cfg == nil || cfg.Telegram.StorageChatID >= 0 || s.store == nil {
+		return false
+	}
+	if hash, ok, err := s.store.GetPeerAccessHash(ctx, cfg.Telegram.StorageChatID); err == nil && ok && hash != 0 {
+		return true
+	}
+	return false
+}
+
+func (s *Server) configPayload(ctx context.Context, snap runtimeSnapshot, siteCfg *cloud.SiteConfig) map[string]any {
+	if siteCfg == nil {
+		siteCfg = &cloud.SiteConfig{Title: "云盘", Description: "", MaxUploadMiB: 20}
+	}
+	state, _ := s.store.GetSyncState(ctx)
+	stats, _ := s.store.Stats(ctx)
+	channelBound := s.isChannelBound(ctx, snap.cfg)
+	effectiveProxy, proxySource := tg.ResolveProxyURL(snap.cfg.Proxy.URL)
+	rtStatus := s.runtimeStatus(snap)
+	dispListen := displayListenAddress(snap.cfg.Server.Listen)
+	return map[string]any{
+		"title":             siteCfg.Title,
+		"description":       siteCfg.Description,
+		"maxUploadMiB":      siteCfg.MaxUploadMiB,
+		"localClient":       true,
+		"desktopApp":        s.desktopApp,
+		"configured": map[string]bool{
+			"cloud":    snap.cfg.CloudConfigured(),
+			"telegram": snap.cfg.TelegramConfigured(),
+		},
+		"maxLocalUploadMiB": maxLocalUploadMiB,
+		"cloudOrigin":       snap.cfg.Cloud.BaseURL,
+		"enableWebUI":        snap.cfg.Server.WebUIEnabled(),
+		"enableWebDAV":       snap.cfg.Server.WebDAVEnabled(),
+		"preferCloudPreview": snap.cfg.Server.PreferCloudPreview,
+		"mediaCacheMaxMiB":   snap.cfg.Server.MediaCacheMaxMiB,
+		"closeToTray":        snap.cfg.Desktop.CloseToTrayEnabled(),
+		"externalListen":    snap.cfg.Server.Listen,
+		"externalListening": rtStatus.ExternalListening,
+		"externalError":     rtStatus.ExternalError,
+		"localWebdavUrl":    "http://" + dispListen + "/dav/",
+		"localStreamOrigin": "http://" + dispListen,
+		"mtprotoReady":      snap.media != nil,
+		"mtprotoState":      rtStatus.MTProtoState,
+		"mtprotoError":      rtStatus.MTProtoError,
+		"channelBound":      channelBound,
+		"proxyEnabled":      effectiveProxy != "",
+		"proxySource":       proxySource,
+		"sync":              state,
+		"stats":             stats,
+	}
+}
+
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "local": true})
 }
@@ -230,75 +560,91 @@ func (s *Server) handleSession(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "local": true})
 }
 
-func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
-	switch r.Method {
-	case http.MethodGet:
-		siteCfg, err := s.cloud.GetConfig(r.Context(), false)
-		if err != nil || siteCfg == nil {
-			siteCfg = &cloud.SiteConfig{Title: "云盘", Description: "", MaxUploadMiB: 20}
+func (s *Server) getSiteConfigFast(ctx context.Context, snap runtimeSnapshot) *cloud.SiteConfig {
+	fallback := &cloud.SiteConfig{Title: "云盘", Description: "", MaxUploadMiB: 20}
+	if snap.cloud == nil {
+		return fallback
+	}
+	if cached, fresh := snap.cloud.CachedConfig(); cached != nil {
+		if !fresh {
+			s.refreshSiteConfigAsync(snap.cloud)
 		}
-		state, _ := s.store.GetSyncState(r.Context())
-		stats, _ := s.store.Stats(r.Context())
-		channelBound := false
-		if s.cfg.Telegram.StorageChatID < 0 {
-			if hash, ok, err := s.store.GetPeerAccessHash(r.Context(), s.cfg.Telegram.StorageChatID); err == nil && ok && hash != 0 {
-				channelBound = true
+		return cached
+	}
+	if s.store != nil {
+		if raw, _, ok, err := s.store.GetKV(ctx, "site_config"); err == nil && ok && raw != "" {
+			var persisted cloud.SiteConfig
+			if json.Unmarshal([]byte(raw), &persisted) == nil && persisted.Title != "" {
+				if persisted.MaxUploadMiB <= 0 {
+					persisted.MaxUploadMiB = 20
+				}
+				s.refreshSiteConfigAsync(snap.cloud)
+				return &persisted
 			}
 		}
-		effectiveProxy, proxySource := tg.ResolveProxyURL(s.cfg.Proxy.URL)
-		writeJSON(w, http.StatusOK, map[string]any{
-			"title":             siteCfg.Title,
-			"description":       siteCfg.Description,
-			"maxUploadMiB":      siteCfg.MaxUploadMiB,
-			"localClient":       true,
-			"maxLocalUploadMiB": maxLocalUploadMiB,
-			"cloudOrigin":       s.cfg.Cloud.BaseURL,
-			"localWebdavUrl":    "http://" + s.cfg.Server.Listen + "/dav/",
-			"mtprotoReady":      s.media != nil,
-			"channelBound":      channelBound,
-			"proxyEnabled":      effectiveProxy != "",
-			"proxySource":       proxySource,
-			"sync":              state,
-			"stats":             stats,
-		})
+	}
+	// First launch ever without cached site config: short bounded fetch so UI never hangs long.
+	shortCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if c, err := snap.cloud.GetConfig(shortCtx, false); err == nil && c != nil {
+		s.saveSiteConfigCache(c)
+		return c
+	}
+	return fallback
+}
+
+func (s *Server) saveSiteConfigCache(cfg *cloud.SiteConfig) {
+	if cfg == nil || s.store == nil {
+		return
+	}
+	if raw, err := json.Marshal(cfg); err == nil {
+		_ = s.store.SetKV(context.Background(), "site_config", string(raw))
+	}
+}
+
+func (s *Server) refreshSiteConfigAsync(cl *cloud.Client) {
+	if cl == nil || !s.siteCfgRefreshing.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer s.siteCfgRefreshing.Store(false)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if c, err := cl.GetConfig(ctx, true); err == nil && c != nil {
+			s.saveSiteConfigCache(c)
+		}
+	}()
+}
+
+func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
+	snap := s.snapshot()
+	switch r.Method {
+	case http.MethodGet:
+		siteCfg := s.getSiteConfigFast(r.Context(), snap)
+		writeJSON(w, http.StatusOK, s.configPayload(r.Context(), snap, siteCfg))
 
 	case http.MethodPut:
+		if snap.cloud == nil {
+			writeErr(w, http.StatusServiceUnavailable, "请先在本地客户端设置中配置云端地址与管理员密钥")
+			return
+		}
 		raw, err := io.ReadAll(io.LimitReader(r.Body, 16384))
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, "读取请求体失败")
 			return
 		}
 		rec := newBodyRecorder()
-		status, err := s.cloud.ProxyRequest(rec, r, bytes.NewReader(raw), int64(len(raw)))
+		status, err := snap.cloud.ProxyRequest(rec, r, bytes.NewReader(raw), int64(len(raw)))
 		if err != nil {
 			writeErr(w, http.StatusBadGateway, "保存设置到云端失败: "+err.Error())
 			return
 		}
 		if status >= 200 && status < 300 {
-			s.cloud.InvalidateConfigCache()
+			snap.cloud.InvalidateConfigCache()
 			var saved cloud.SiteConfig
 			if json.Unmarshal(rec.body.Bytes(), &saved) == nil {
-				state, _ := s.store.GetSyncState(r.Context())
-				stats, _ := s.store.Stats(r.Context())
-				channelBound := false
-				if s.cfg.Telegram.StorageChatID < 0 {
-					if hash, ok, err := s.store.GetPeerAccessHash(r.Context(), s.cfg.Telegram.StorageChatID); err == nil && ok && hash != 0 {
-						channelBound = true
-					}
-				}
-				writeJSON(w, http.StatusOK, map[string]any{
-					"title":             saved.Title,
-					"description":       saved.Description,
-					"maxUploadMiB":      saved.MaxUploadMiB,
-					"localClient":       true,
-					"maxLocalUploadMiB": maxLocalUploadMiB,
-					"cloudOrigin":       s.cfg.Cloud.BaseURL,
-					"localWebdavUrl":    "http://" + s.cfg.Server.Listen + "/dav/",
-					"mtprotoReady":      s.media != nil,
-					"channelBound":      channelBound,
-					"sync":              state,
-					"stats":             stats,
-				})
+				s.saveSiteConfigCache(&saved)
+				writeJSON(w, http.StatusOK, s.configPayload(r.Context(), snap, &saved))
 				return
 			}
 		}
@@ -314,6 +660,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	snap := s.snapshot()
 	state, err := s.store.GetSyncState(r.Context())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -324,19 +671,27 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	channelBound := false
-	if s.cfg.Telegram.StorageChatID < 0 {
-		if hash, ok, err := s.store.GetPeerAccessHash(r.Context(), s.cfg.Telegram.StorageChatID); err == nil && ok && hash != 0 {
-			channelBound = true
-		}
-	}
-	effectiveProxy, proxySource := tg.ResolveProxyURL(s.cfg.Proxy.URL)
+	channelBound := s.isChannelBound(r.Context(), snap.cfg)
+	effectiveProxy, proxySource := tg.ResolveProxyURL(snap.cfg.Proxy.URL)
+	rtStatus := s.runtimeStatus(snap)
+	dispListen := displayListenAddress(snap.cfg.Server.Listen)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"cloud_url":     s.cfg.Cloud.BaseURL,
-		"listen":        s.cfg.Server.Listen,
-		"webdav_url":    "http://" + s.cfg.Server.Listen + "/dav/",
-		"mtproto_ready": s.media != nil,
-		"channel_bound": channelBound,
+		"cloud_url":          snap.cfg.Cloud.BaseURL,
+		"listen":             snap.cfg.Server.Listen,
+		"enable_web_ui":      snap.cfg.Server.WebUIEnabled(),
+		"enable_webdav":      snap.cfg.Server.WebDAVEnabled(),
+		"external_listening": rtStatus.ExternalListening,
+		"external_error":     rtStatus.ExternalError,
+		"webdav_url":         "http://" + dispListen + "/dav/",
+		"mtproto_ready":      snap.media != nil,
+		"mtproto_state":      rtStatus.MTProtoState,
+		"mtproto_error":      rtStatus.MTProtoError,
+		"channel_bound":      channelBound,
+		"desktop_app":        s.desktopApp,
+		"configured": map[string]bool{
+			"cloud":    snap.cfg.CloudConfigured(),
+			"telegram": snap.cfg.TelegramConfigured(),
+		},
 		"sync":          state,
 		"stats":         stats,
 		"proxy_enabled": effectiveProxy != "",
@@ -346,9 +701,467 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) allowLocalAdmin(mode HandlerMode, r *http.Request) bool {
+	if mode == ModeInternal {
+		return true
+	}
+	return isLoopbackRemote(r.RemoteAddr)
+}
+
+func (s *Server) buildLocalConfigView(ctx context.Context, snap runtimeSnapshot) map[string]any {
+	cfg := snap.cfg
+	proxyMode, proxyCustom := proxyModeFromURL(cfg.Proxy.URL)
+	effectiveProxy, proxySource := tg.ResolveProxyURL(cfg.Proxy.URL)
+	rtStatus := s.runtimeStatus(snap)
+	chatIDStr := ""
+	if cfg.Telegram.StorageChatID != 0 {
+		chatIDStr = strconv.FormatInt(cfg.Telegram.StorageChatID, 10)
+	}
+	dispListen := displayListenAddress(cfg.Server.Listen)
+	var thumbCount, mediaCount int
+	var thumbBytes, mediaBytes int64
+	if snap.thumbCache != nil {
+		thumbCount, thumbBytes = snap.thumbCache.Stats()
+	}
+	if snap.mediaCache != nil {
+		mediaCount, mediaBytes = snap.mediaCache.Stats()
+	}
+	return map[string]any{
+		"config_path": cfg.ConfigPath,
+		"data_dir":    cfg.DataDir,
+		"desktop_app": s.desktopApp,
+		"configured": map[string]bool{
+			"cloud":    cfg.CloudConfigured(),
+			"telegram": cfg.TelegramConfigured(),
+		},
+		"status": map[string]any{
+			"mtproto_ready":      snap.media != nil,
+			"mtproto_state":      rtStatus.MTProtoState,
+			"mtproto_error":      rtStatus.MTProtoError,
+			"channel_bound":      s.isChannelBound(ctx, cfg),
+			"effective_proxy":    effectiveProxy,
+			"proxy_source":       proxySource,
+			"external_listening": rtStatus.ExternalListening,
+			"external_addr":      rtStatus.ExternalAddr,
+			"external_error":     rtStatus.ExternalError,
+			"local_webdav_url":   "http://" + dispListen + "/dav/",
+			"cache_files":        thumbCount + mediaCount,
+			"cache_bytes":        thumbBytes + mediaBytes,
+		},
+		"cloud": map[string]any{
+			"base_url":           cfg.Cloud.BaseURL,
+			"has_admin_token":    cfg.Cloud.AdminToken != "",
+			"admin_token_masked": maskSecret(cfg.Cloud.AdminToken),
+		},
+		"telegram": map[string]any{
+			"api_id":                cfg.Telegram.APIID,
+			"has_api_hash":          cfg.Telegram.APIHash != "",
+			"api_hash_masked":       maskSecret(cfg.Telegram.APIHash),
+			"has_bot_token":         cfg.Telegram.BotToken != "",
+			"bot_token_masked":      maskSecret(cfg.Telegram.BotToken),
+			"storage_chat_id":       chatIDStr,
+			"upload_threads":        cfg.Telegram.UploadThreads,
+			"download_prefetch_mib": cfg.Telegram.DownloadPrefetchMiB,
+		},
+		"proxy": map[string]any{
+			"mode":        proxyMode,
+			"url":         proxyCustom,
+			"proxy_cloud": cfg.Proxy.CloudProxyEnabled(),
+		},
+		"sync": map[string]any{
+			"interval_seconds": cfg.Sync.IntervalSeconds,
+			"page_size":        cfg.Sync.PageSize,
+		},
+		"server": map[string]any{
+			"listen":               cfg.Server.Listen,
+			"enable_web_ui":        cfg.Server.WebUIEnabled(),
+			"enable_webdav":        cfg.Server.WebDAVEnabled(),
+			"webdav_username":      cfg.Server.WebDAVUsername,
+			"has_webdav_password":  cfg.Server.WebDAVPassword != "",
+			"prefer_cloud_preview": cfg.Server.PreferCloudPreview,
+			"media_cache_max_mib":  cfg.Server.MediaCacheMaxMiB,
+		},
+		"desktop": map[string]any{
+			"close_to_tray":   cfg.Desktop.CloseToTrayEnabled(),
+			"start_minimized": cfg.Desktop.StartMinimized,
+		},
+	}
+}
+
+type localConfigPatch struct {
+	Cloud *struct {
+		BaseURL    *string `json:"base_url"`
+		AdminToken *string `json:"admin_token"`
+	} `json:"cloud"`
+	Telegram *struct {
+		APIID               *int            `json:"api_id"`
+		APIHash             *string         `json:"api_hash"`
+		BotToken            *string         `json:"bot_token"`
+		StorageChatID       json.RawMessage `json:"storage_chat_id"`
+		UploadThreads       *int            `json:"upload_threads"`
+		DownloadPrefetchMiB *int            `json:"download_prefetch_mib"`
+	} `json:"telegram"`
+	Proxy *struct {
+		Mode       *string `json:"mode"`
+		URL        *string `json:"url"`
+		ProxyCloud *bool   `json:"proxy_cloud"`
+	} `json:"proxy"`
+	Sync *struct {
+		IntervalSeconds *int `json:"interval_seconds"`
+		PageSize        *int `json:"page_size"`
+	} `json:"sync"`
+	Server *struct {
+		Listen              *string `json:"listen"`
+		EnableWebUI         *bool   `json:"enable_web_ui"`
+		EnableWebDAV        *bool   `json:"enable_webdav"`
+		WebDAVUsername      *string `json:"webdav_username"`
+		WebDAVPassword      *string `json:"webdav_password"`
+		ClearWebDAVPassword bool    `json:"clear_webdav_password"`
+		PreferCloudPreview  *bool   `json:"prefer_cloud_preview"`
+		MediaCacheMaxMiB    *int    `json:"media_cache_max_mib"`
+	} `json:"server"`
+	Desktop *struct {
+		CloseToTray    *bool `json:"close_to_tray"`
+		StartMinimized *bool `json:"start_minimized"`
+	} `json:"desktop"`
+}
+
+func parseFlexibleInt64(raw json.RawMessage) (int64, bool, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return 0, false, nil
+	}
+	if strings.HasPrefix(trimmed, `"`) {
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return 0, false, err
+		}
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return 0, true, nil
+		}
+		v, err := strconv.ParseInt(s, 10, 64)
+		return v, true, err
+	}
+	var v int64
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return 0, false, err
+	}
+	return v, true, nil
+}
+
+func (s *Server) handleLocalConfig(mode HandlerMode) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.allowLocalAdmin(mode, r) {
+			writeErr(w, http.StatusForbidden, "仅允许本机回环地址访问本地配置接口")
+			return
+		}
+		snap := s.snapshot()
+		switch r.Method {
+		case http.MethodGet:
+			writeJSON(w, http.StatusOK, s.buildLocalConfigView(r.Context(), snap))
+
+		case http.MethodPut:
+			var patch localConfigPatch
+			if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&patch); err != nil {
+				writeErr(w, http.StatusBadRequest, "配置请求格式无效: "+err.Error())
+				return
+			}
+			next := snap.cfg.Clone()
+			if patch.Cloud != nil {
+				if patch.Cloud.BaseURL != nil {
+					next.Cloud.BaseURL = strings.TrimRight(strings.TrimSpace(*patch.Cloud.BaseURL), "/")
+				}
+				if patch.Cloud.AdminToken != nil && strings.TrimSpace(*patch.Cloud.AdminToken) != "" {
+					next.Cloud.AdminToken = strings.TrimSpace(*patch.Cloud.AdminToken)
+				}
+			}
+			if patch.Telegram != nil {
+				if patch.Telegram.APIID != nil {
+					next.Telegram.APIID = *patch.Telegram.APIID
+				}
+				if patch.Telegram.APIHash != nil && strings.TrimSpace(*patch.Telegram.APIHash) != "" {
+					next.Telegram.APIHash = strings.TrimSpace(*patch.Telegram.APIHash)
+				}
+				if patch.Telegram.BotToken != nil && strings.TrimSpace(*patch.Telegram.BotToken) != "" {
+					next.Telegram.BotToken = strings.TrimSpace(*patch.Telegram.BotToken)
+				}
+				if len(patch.Telegram.StorageChatID) > 0 {
+					v, provided, err := parseFlexibleInt64(patch.Telegram.StorageChatID)
+					if err != nil {
+						writeErr(w, http.StatusBadRequest, "storage_chat_id 必须为数字频道 ID（例如 -1001234567890）")
+						return
+					}
+					if provided {
+						next.Telegram.StorageChatID = v
+					}
+				}
+				if patch.Telegram.UploadThreads != nil {
+					next.Telegram.UploadThreads = *patch.Telegram.UploadThreads
+				}
+				if patch.Telegram.DownloadPrefetchMiB != nil {
+					next.Telegram.DownloadPrefetchMiB = *patch.Telegram.DownloadPrefetchMiB
+				}
+			}
+			if patch.Proxy != nil {
+				modeVal := ""
+				if patch.Proxy.Mode != nil {
+					modeVal = strings.ToLower(strings.TrimSpace(*patch.Proxy.Mode))
+				}
+				switch modeVal {
+				case "auto":
+					next.Proxy.URL = ""
+				case "direct":
+					next.Proxy.URL = "direct"
+				case "manual":
+					u := ""
+					if patch.Proxy.URL != nil {
+						u = strings.TrimSpace(*patch.Proxy.URL)
+					}
+					if u == "" {
+						writeErr(w, http.StatusBadRequest, "手动代理模式请填写代理地址（如 http://127.0.0.1:7897 或 socks5://127.0.0.1:1080）")
+						return
+					}
+					next.Proxy.URL = u
+				default:
+					if patch.Proxy.URL != nil {
+						next.Proxy.URL = strings.TrimSpace(*patch.Proxy.URL)
+					}
+				}
+				if patch.Proxy.ProxyCloud != nil {
+					next.Proxy.ProxyCloud = config.BoolPtr(*patch.Proxy.ProxyCloud)
+				}
+			}
+			if patch.Sync != nil {
+				if patch.Sync.IntervalSeconds != nil {
+					next.Sync.IntervalSeconds = *patch.Sync.IntervalSeconds
+				}
+				if patch.Sync.PageSize != nil {
+					next.Sync.PageSize = *patch.Sync.PageSize
+				}
+			}
+			if patch.Server != nil {
+				if patch.Server.Listen != nil {
+					next.Server.Listen = strings.TrimSpace(*patch.Server.Listen)
+				}
+				if patch.Server.EnableWebUI != nil {
+					next.Server.EnableWebUI = config.BoolPtr(*patch.Server.EnableWebUI)
+				}
+				if patch.Server.EnableWebDAV != nil {
+					next.Server.EnableWebDAV = config.BoolPtr(*patch.Server.EnableWebDAV)
+				}
+				if patch.Server.WebDAVUsername != nil {
+					next.Server.WebDAVUsername = strings.TrimSpace(*patch.Server.WebDAVUsername)
+				}
+				if patch.Server.ClearWebDAVPassword {
+					next.Server.WebDAVPassword = ""
+				} else if patch.Server.WebDAVPassword != nil && *patch.Server.WebDAVPassword != "" {
+					next.Server.WebDAVPassword = *patch.Server.WebDAVPassword
+				}
+				if patch.Server.PreferCloudPreview != nil {
+					next.Server.PreferCloudPreview = *patch.Server.PreferCloudPreview
+				}
+				if patch.Server.MediaCacheMaxMiB != nil {
+					next.Server.MediaCacheMaxMiB = *patch.Server.MediaCacheMaxMiB
+				}
+			}
+			if patch.Desktop != nil {
+				if patch.Desktop.CloseToTray != nil {
+					next.Desktop.CloseToTray = config.BoolPtr(*patch.Desktop.CloseToTray)
+				}
+				if patch.Desktop.StartMinimized != nil {
+					next.Desktop.StartMinimized = *patch.Desktop.StartMinimized
+				}
+			}
+
+			next.Normalize()
+			if err := validateEditableConfig(next); err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+
+			if s.ctrl != nil {
+				if _, err := s.ctrl.UpdateConfig(r.Context(), next); err != nil {
+					writeErr(w, http.StatusBadRequest, err.Error())
+					return
+				}
+			} else {
+				if next.ConfigPath != "" {
+					if err := next.Save(); err != nil {
+						writeErr(w, http.StatusInternalServerError, "写入配置文件失败: "+err.Error())
+						return
+					}
+				}
+				s.UpdateRuntime(next, snap.cloud, snap.syncer, snap.media)
+			}
+
+			updatedSnap := s.snapshot()
+			writeJSON(w, http.StatusOK, s.buildLocalConfigView(r.Context(), updatedSnap))
+
+		default:
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		}
+	}
+}
+
+func validateEditableConfig(cfg *config.Config) error {
+	if err := cfg.ValidateServer(); err != nil {
+		return err
+	}
+	if cfg.CloudPartiallyFilled() {
+		if err := cfg.ValidateCloud(); err != nil {
+			return err
+		}
+	}
+	if cfg.TelegramPartiallyFilled() {
+		if err := cfg.ValidateTelegram(); err != nil {
+			return err
+		}
+	}
+	effectiveProxy, _ := tg.ResolveProxyURL(cfg.Proxy.URL)
+	if effectiveProxy != "" {
+		if _, err := tg.BuildDialer(effectiveProxy); err != nil {
+			return fmt.Errorf("代理地址无效: %w", err)
+		}
+	}
+	return nil
+}
+
+func (s *Server) handleTestCloud(mode HandlerMode) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.allowLocalAdmin(mode, r) {
+			writeErr(w, http.StatusForbidden, "仅允许本机回环地址访问本地配置接口")
+			return
+		}
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		var req struct {
+			BaseURL    string `json:"base_url"`
+			AdminToken string `json:"admin_token"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 16384)).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, "请求参数无效")
+			return
+		}
+		snap := s.snapshot()
+		baseURL := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
+		if baseURL == "" && snap.cfg != nil {
+			baseURL = snap.cfg.Cloud.BaseURL
+		}
+		adminToken := strings.TrimSpace(req.AdminToken)
+		if adminToken == "" && snap.cfg != nil {
+			adminToken = snap.cfg.Cloud.AdminToken
+		}
+		if baseURL == "" || (!strings.HasPrefix(baseURL, "http://") && !strings.HasPrefix(baseURL, "https://")) {
+			writeErr(w, http.StatusBadRequest, "请填写有效的云端 Worker 地址（以 http:// 或 https:// 开头）")
+			return
+		}
+		if len(adminToken) < 8 {
+			writeErr(w, http.StatusBadRequest, "请填写管理员密钥（至少 8 个字符）")
+			return
+		}
+
+		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+		defer cancel()
+
+		var res *TestCloudResult
+		var err error
+		if s.ctrl != nil {
+			res, err = s.ctrl.TestCloud(ctx, baseURL, adminToken)
+		} else {
+			res, err = defaultTestCloud(ctx, baseURL, adminToken)
+		}
+		if err != nil {
+			writeCloudError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	}
+}
+
+func defaultTestCloud(ctx context.Context, baseURL, adminToken string) (*TestCloudResult, error) {
+	cl := cloud.New(baseURL, adminToken)
+	if err := cl.CheckSession(ctx); err != nil {
+		return nil, err
+	}
+	siteCfg, err := cl.GetConfig(ctx, true)
+	if err != nil {
+		return &TestCloudResult{OK: true, Title: "云盘", MaxUploadMiB: 20}, nil
+	}
+	return &TestCloudResult{
+		OK:           true,
+		Title:        siteCfg.Title,
+		Description:  siteCfg.Description,
+		MaxUploadMiB: siteCfg.MaxUploadMiB,
+	}, nil
+}
+
+func (s *Server) handleBindChannel(mode HandlerMode) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.allowLocalAdmin(mode, r) {
+			writeErr(w, http.StatusForbidden, "仅允许本机回环地址访问本地配置接口")
+			return
+		}
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		if s.ctrl == nil {
+			writeErr(w, http.StatusServiceUnavailable, "当前运行模式不支持在线绑定频道")
+			return
+		}
+		var req struct {
+			StorageChatID json.RawMessage `json:"storage_chat_id"`
+		}
+		_ = json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&req)
+
+		snap := s.snapshot()
+		chatID := snap.cfg.Telegram.StorageChatID
+		if len(req.StorageChatID) > 0 {
+			v, provided, err := parseFlexibleInt64(req.StorageChatID)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, "频道 ID 格式无效")
+				return
+			}
+			if provided && v != 0 {
+				chatID = v
+			}
+		}
+		if chatID >= 0 {
+			writeErr(w, http.StatusBadRequest, "请先填写有效的存储频道 ID（例如 -1001234567890）")
+			return
+		}
+
+		ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+		defer cancel()
+		res, err := s.ctrl.BindChannel(ctx, chatID)
+		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				writeErr(w, http.StatusGatewayTimeout, "等待频道消息超时（60s），请在存储频道中发送任意消息或上传小文件后重试")
+				return
+			}
+			writeErr(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":          true,
+			"chat_id":     strconv.FormatInt(res.ChatID, 10),
+			"title":       res.Title,
+			"access_hash": strconv.FormatInt(res.AccessHash, 10),
+		})
+	}
+}
+
 func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	snap := s.snapshot()
+	if snap.syncer == nil {
+		writeErr(w, http.StatusServiceUnavailable, "请先在本地客户端设置中配置云端地址与管理员密钥")
 		return
 	}
 	if r.URL.Query().Get("full") == "1" {
@@ -357,7 +1170,7 @@ func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	res, err := s.syncer.SyncOnce(r.Context())
+	res, err := snap.syncer.SyncOnce(r.Context())
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
@@ -385,7 +1198,6 @@ func (s *Server) handleEntries(w http.ResponseWriter, r *http.Request) {
 	focus := strings.TrimSpace(q.Get("focus"))
 	recursive := q.Get("recursive") == "1"
 	if q.Get("q") != "" && !q.Has("parent") && !q.Has("recursive") {
-		// Backward-compatible global search when called as /api/entries?q=...
 		recursive = true
 	}
 
@@ -416,10 +1228,33 @@ func (s *Server) handleEntries(w http.ResponseWriter, r *http.Request) {
 	if focus != "" {
 		out["offset"] = res.Offset
 	}
+	s.prefetchEntryDocsAsync(s.snapshot(), res.Entries)
 	writeJSON(w, http.StatusOK, out)
 }
 
+func (s *Server) handleClearCache(mode HandlerMode) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.allowLocalAdmin(mode, r) {
+			writeErr(w, http.StatusForbidden, "仅允许本机回环地址访问本地配置接口")
+			return
+		}
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		snap := s.snapshot()
+		if snap.thumbCache != nil {
+			_ = snap.thumbCache.Clear()
+		}
+		if snap.mediaCache != nil {
+			_ = snap.mediaCache.Clear()
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "cache_files": 0, "cache_bytes": 0})
+	}
+}
+
 func (s *Server) handleFolders(w http.ResponseWriter, r *http.Request) {
+	snap := s.snapshot()
 	switch r.Method {
 	case http.MethodGet:
 		folders, err := s.store.ListFolders(r.Context())
@@ -443,19 +1278,23 @@ func (s *Server) handleFolders(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"folders": out})
 
 	case http.MethodPost:
+		if snap.cloud == nil {
+			writeErr(w, http.StatusServiceUnavailable, "请先在本地客户端设置中配置云端地址与管理员密钥")
+			return
+		}
 		raw, err := io.ReadAll(io.LimitReader(r.Body, 16384))
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, "读取请求体失败")
 			return
 		}
 		rec := newBodyRecorder()
-		status, err := s.cloud.ProxyRequest(rec, r, bytes.NewReader(raw), int64(len(raw)))
+		status, err := snap.cloud.ProxyRequest(rec, r, bytes.NewReader(raw), int64(len(raw)))
 		if err != nil {
 			writeErr(w, http.StatusBadGateway, "创建目录失败: "+err.Error())
 			return
 		}
-		if status >= 200 && status < 300 {
-			_, _ = s.syncer.SyncOnce(r.Context())
+		if status >= 200 && status < 300 && snap.syncer != nil {
+			_, _ = snap.syncer.SyncOnce(r.Context())
 		}
 		rec.writeTo(w)
 
@@ -486,28 +1325,36 @@ func (s *Server) handleEntryByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	snap := s.snapshot()
+	if snap.cloud == nil {
+		writeErr(w, http.StatusServiceUnavailable, "请先在本地客户端设置中配置云端地址与管理员密钥")
+		return
+	}
+
 	switch r.Method {
 	case http.MethodDelete:
 		entry, _ := s.store.GetByID(r.Context(), id)
 		rec := newBodyRecorder()
-		status, err := s.cloud.ProxyRequest(rec, r, nil, 0)
+		status, err := snap.cloud.ProxyRequest(rec, r, nil, 0)
 		if err != nil {
 			writeErr(w, http.StatusBadGateway, "删除失败: "+err.Error())
 			return
 		}
 		if status >= 200 && status < 300 {
-			if s.media != nil && entry != nil && entry.Kind == "file" && entry.TelegramMessageID != nil {
-				cid := s.cfg.Telegram.StorageChatID
+			if snap.media != nil && entry != nil && entry.Kind == "file" && entry.TelegramMessageID != nil {
+				cid := snap.cfg.Telegram.StorageChatID
 				if entry.TelegramChatID != nil && *entry.TelegramChatID != "" {
 					if parsed, err := strconv.ParseInt(*entry.TelegramChatID, 10, 64); err == nil {
 						cid = parsed
 					}
 				}
 				if mid, err := strconv.Atoi(*entry.TelegramMessageID); err == nil && mid > 0 {
-					_ = s.media.DeleteMessages(r.Context(), cid, []int{mid})
+					_ = snap.media.DeleteMessages(r.Context(), cid, []int{mid})
 				}
 			}
-			_, _ = s.syncer.SyncOnce(r.Context())
+			if snap.syncer != nil {
+				_, _ = snap.syncer.SyncOnce(r.Context())
+			}
 		}
 		rec.writeTo(w)
 
@@ -518,13 +1365,13 @@ func (s *Server) handleEntryByID(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		rec := newBodyRecorder()
-		status, err := s.cloud.ProxyRequest(rec, r, bytes.NewReader(raw), int64(len(raw)))
+		status, err := snap.cloud.ProxyRequest(rec, r, bytes.NewReader(raw), int64(len(raw)))
 		if err != nil {
 			writeErr(w, http.StatusBadGateway, "更新失败: "+err.Error())
 			return
 		}
-		if status >= 200 && status < 300 {
-			_, _ = s.syncer.SyncOnce(r.Context())
+		if status >= 200 && status < 300 && snap.syncer != nil {
+			_, _ = snap.syncer.SyncOnce(r.Context())
 		}
 		rec.writeTo(w)
 
@@ -534,6 +1381,11 @@ func (s *Server) handleEntryByID(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCloudProxy(w http.ResponseWriter, r *http.Request) {
+	snap := s.snapshot()
+	if snap.cloud == nil {
+		writeErr(w, http.StatusServiceUnavailable, "请先在本地客户端设置中配置云端地址与管理员密钥")
+		return
+	}
 	var body io.Reader
 	var cl int64 = -1
 	if r.Body != nil && r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -545,7 +1397,7 @@ func (s *Server) handleCloudProxy(w http.ResponseWriter, r *http.Request) {
 		body = bytes.NewReader(raw)
 		cl = int64(len(raw))
 	}
-	if _, err := s.cloud.ProxyRequest(w, r, body, cl); err != nil {
+	if _, err := snap.cloud.ProxyRequest(w, r, body, cl); err != nil {
 		writeErr(w, http.StatusBadGateway, "云端接口请求失败: "+err.Error())
 	}
 }
@@ -553,6 +1405,11 @@ func (s *Server) handleCloudProxy(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	snap := s.snapshot()
+	if snap.cloud == nil {
+		writeErr(w, http.StatusServiceUnavailable, "请先在本地客户端设置中配置云端地址与管理员密钥")
 		return
 	}
 
@@ -568,7 +1425,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	forceMTProto := q.Get("mode") == "mtproto"
 	rawTags := strings.TrimSpace(q.Get("tags"))
 
-	tempDir := filepath.Join(s.cfg.DataDir, "tmp")
+	tempDir := filepath.Join(snap.cfg.DataDir, "tmp")
 	if err := os.MkdirAll(tempDir, 0o755); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -634,7 +1491,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	siteCfg, err := s.cloud.GetConfig(r.Context(), false)
+	siteCfg, err := snap.cloud.GetConfig(r.Context(), false)
 	cloudLimitMiB := 20
 	if err == nil && siteCfg != nil && siteCfg.MaxUploadMiB > 0 {
 		cloudLimitMiB = siteCfg.MaxUploadMiB
@@ -646,16 +1503,14 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("图床目录单文件不能超过 %d MiB", cloudLimitMiB))
 			return
 		}
-		s.proxySmallUploadToCloud(w, r, tmp, size, reqContentType)
+		s.proxySmallUploadToCloud(w, r, snap, tmp, size, reqContentType)
 		return
 	}
 
-	// Small files (<= cloudLimitMiB) route through cloud Worker by default so public shares remain web-accessible.
 	if !forceMTProto && size > 0 && size <= int64(cloudLimitMiB)*miBBytes {
-		if s.proxySmallUploadToCloud(w, r, tmp, size, reqContentType) {
+		if s.proxySmallUploadToCloud(w, r, snap, tmp, size, reqContentType) {
 			return
 		}
-		// Fallback to MTProto if cloud upload failed due to non-4xx? No, proxySmallUploadToCloud already wrote response.
 		return
 	}
 
@@ -663,8 +1518,8 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("单文件不能超过 %d MiB", maxLocalUploadMiB))
 		return
 	}
-	if s.media == nil {
-		writeErr(w, http.StatusServiceUnavailable, "未启用 Telegram MTProto 引擎，请检查 config.toml 中的 [telegram] 配置")
+	if snap.media == nil {
+		writeErr(w, http.StatusServiceUnavailable, "未启用 Telegram MTProto 引擎，请在「设置 → 本地客户端」中完善 Telegram 配置")
 		return
 	}
 
@@ -677,7 +1532,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		mimeType = "application/octet-stream"
 	}
 
-	upRes, err := s.media.UploadStream(r.Context(), s.cfg.Telegram.StorageChatID, name, mimeType, tmp, size, func(uploaded, total int64) {
+	upRes, err := snap.media.UploadStream(r.Context(), snap.cfg.Telegram.StorageChatID, name, mimeType, tmp, size, func(uploaded, total int64) {
 		s.updateTransfer(txID, func(t *TransferState) {
 			t.Uploaded = uploaded
 			t.Size = total
@@ -719,10 +1574,10 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		req.TelegramChatID = strconv.FormatInt(upRes.ChatID, 10)
 		req.TelegramMessageID = strconv.Itoa(upRes.MessageID)
 	}
-	regResp, err := s.cloud.RegisterEntry(r.Context(), req)
+	regResp, err := snap.cloud.RegisterEntry(r.Context(), req)
 	if err != nil {
 		if upRes.MessageID > 0 {
-			_ = s.media.DeleteMessages(context.Background(), upRes.ChatID, []int{upRes.MessageID})
+			_ = snap.media.DeleteMessages(context.Background(), upRes.ChatID, []int{upRes.MessageID})
 		}
 		s.updateTransfer(txID, func(t *TransferState) {
 			t.Status = "error"
@@ -732,14 +1587,16 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_, _ = s.syncer.SyncOnce(r.Context())
+	if snap.syncer != nil {
+		_, _ = snap.syncer.SyncOnce(r.Context())
+	}
 	s.updateTransfer(txID, func(t *TransferState) {
 		t.Status = "done"
 	})
 	writeJSON(w, http.StatusCreated, regResp)
 }
 
-func (s *Server) proxySmallUploadToCloud(w http.ResponseWriter, r *http.Request, tmp *os.File, size int64, contentType string) bool {
+func (s *Server) proxySmallUploadToCloud(w http.ResponseWriter, r *http.Request, snap runtimeSnapshot, tmp *os.File, size int64, contentType string) bool {
 	clone := r.Clone(r.Context())
 	if contentType != "" && !strings.HasPrefix(strings.ToLower(contentType), "multipart/form-data") {
 		clone.Header.Set("Content-Type", contentType)
@@ -747,13 +1604,13 @@ func (s *Server) proxySmallUploadToCloud(w http.ResponseWriter, r *http.Request,
 		clone.Header.Set("Content-Type", "application/octet-stream")
 	}
 	rec := newBodyRecorder()
-	status, err := s.cloud.ProxyRequest(rec, clone, tmp, size)
+	status, err := snap.cloud.ProxyRequest(rec, clone, tmp, size)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, "上传到云端失败: "+err.Error())
 		return true
 	}
-	if status >= 200 && status < 300 {
-		_, _ = s.syncer.SyncOnce(r.Context())
+	if status >= 200 && status < 300 && snap.syncer != nil {
+		_, _ = snap.syncer.SyncOnce(r.Context())
 	}
 	rec.writeTo(w)
 	return true
@@ -789,7 +1646,186 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	s.serveEntryMedia(w, r, id, r.URL.Query().Get("download") != "1")
 }
 
+type ThumbnailFetcher interface {
+	FetchThumbnail(ctx context.Context, chatID int64, messageID int) ([]byte, string, error)
+}
+
+type DocumentPrefetcher interface {
+	PrefetchDocuments(ctx context.Context, chatID int64, messageIDs []int)
+}
+
+func (s *Server) prefetchEntryDocsAsync(snap runtimeSnapshot, entries []store.Entry) {
+	if snap.media == nil || snap.cfg == nil || len(entries) == 0 {
+		return
+	}
+	pf, ok := snap.media.(DocumentPrefetcher)
+	if !ok {
+		return
+	}
+	byChat := make(map[int64][]int)
+	for i := range entries {
+		e := &entries[i]
+		if e.Kind != "file" || e.TelegramMessageID == nil || *e.TelegramMessageID == "" {
+			continue
+		}
+		cid, mid := resolveEntryChatMsg(snap.cfg, e)
+		if cid < 0 && mid > 0 {
+			byChat[cid] = append(byChat[cid], mid)
+		}
+	}
+	if len(byChat) == 0 {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		for cid, mids := range byChat {
+			pf.PrefetchDocuments(ctx, cid, mids)
+		}
+	}()
+}
+
+func resolveEntryChatMsg(cfg *config.Config, entry *store.Entry) (int64, int) {
+	chatID := int64(0)
+	if cfg != nil {
+		chatID = cfg.Telegram.StorageChatID
+	}
+	if entry.TelegramChatID != nil && *entry.TelegramChatID != "" {
+		if parsed, err := strconv.ParseInt(*entry.TelegramChatID, 10, 64); err == nil {
+			chatID = parsed
+		}
+	}
+	msgID := 0
+	if entry.TelegramMessageID != nil && *entry.TelegramMessageID != "" {
+		msgID, _ = strconv.Atoi(*entry.TelegramMessageID)
+	}
+	return chatID, msgID
+}
+
+func etagMatches(ifNoneMatch, etag string) bool {
+	if ifNoneMatch == "" || etag == "" {
+		return false
+	}
+	if strings.TrimSpace(ifNoneMatch) == "*" {
+		return true
+	}
+	normTarget := strings.TrimPrefix(strings.TrimSpace(etag), "W/")
+	for _, part := range strings.Split(ifNoneMatch, ",") {
+		cand := strings.TrimPrefix(strings.TrimSpace(part), "W/")
+		if cand == normTarget {
+			return true
+		}
+	}
+	return false
+}
+
+func writeThumbBytes(w http.ResponseWriter, r *http.Request, etag, ct string, data []byte) {
+	if ct == "" {
+		ct = http.DetectContentType(data)
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Cache-Control", "private, max-age=86400")
+	w.Header().Set("ETag", etag)
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(data)
+	}
+}
+
+func (s *Server) serveEntryThumb(w http.ResponseWriter, r *http.Request, snap runtimeSnapshot, entry *store.Entry) bool {
+	etag := fmt.Sprintf(`"thumb-%s-%d"`, entry.ID, entry.SyncSeq)
+	if etagMatches(r.Header.Get("If-None-Match"), etag) {
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Cache-Control", "private, max-age=86400")
+		w.WriteHeader(http.StatusNotModified)
+		return true
+	}
+
+	cacheKey := fmt.Sprintf("%s-%d", entry.ID, entry.SyncSeq)
+	if snap.thumbCache != nil {
+		if data, ok := snap.thumbCache.Get(cacheKey); ok {
+			writeThumbBytes(w, r, etag, "", data)
+			return true
+		}
+	}
+
+	chatID, msgID := resolveEntryChatMsg(snap.cfg, entry)
+
+	// 1. Fastest path: Telegram's native small JPEG thumbnail (~10-30 KiB, 1 RPC).
+	if snap.media != nil && msgID > 0 {
+		if tf, ok := snap.media.(ThumbnailFetcher); ok {
+			if data, ct, err := tf.FetchThumbnail(r.Context(), chatID, msgID); err == nil && len(data) > 0 {
+				if snap.thumbCache != nil {
+					snap.thumbCache.Put(cacheKey, data)
+				}
+				writeThumbBytes(w, r, etag, ct, data)
+				return true
+			}
+		}
+	}
+
+	// 2. Fallback for images without Telegram native thumbnails (e.g. large PNGs):
+	// fetch full image once (<=20 MiB), store full image in LRU mediaCache, and
+	// downscale locally into a compact JPEG thumbnail in thumbCache so future opens are <1ms.
+	if entry.FileSize() <= 0 || entry.FileSize() > 20*miBBytes {
+		return false
+	}
+
+	var raw []byte
+	var rawCT string
+	if snap.mediaCache != nil {
+		if cached, ok := snap.mediaCache.Get(cacheKey); ok {
+			raw = cached
+		}
+	}
+	if len(raw) == 0 && snap.cfg.Server.PreferCloudPreview && entry.StorageMode == "direct" && snap.cloud != nil {
+		if data, ct, err := snap.cloud.FetchEntryMedia(r.Context(), entry.ID, true, 20*miBBytes); err == nil && len(data) > 0 {
+			raw = data
+			rawCT = ct
+		}
+	}
+	if len(raw) == 0 && snap.media != nil && msgID > 0 {
+		if stream, _, err := snap.media.OpenStream(r.Context(), chatID, msgID, entry.FileSize()); err == nil {
+			data, rerr := io.ReadAll(io.LimitReader(stream, 20*miBBytes+1))
+			_ = stream.Close()
+			if rerr == nil && len(data) > 0 && int64(len(data)) <= 20*miBBytes {
+				raw = data
+			}
+		}
+	}
+	if len(raw) == 0 && entry.StorageMode == "direct" && snap.cloud != nil {
+		if data, ct, err := snap.cloud.FetchEntryMedia(r.Context(), entry.ID, true, 20*miBBytes); err == nil && len(data) > 0 {
+			raw = data
+			rawCT = ct
+		}
+	}
+	if len(raw) == 0 {
+		return false
+	}
+
+	if snap.mediaCache != nil {
+		snap.mediaCache.Put(cacheKey, raw)
+	}
+	if thumb, ok := cache.GenerateThumbJPEG(raw, 360); ok && len(thumb) > 0 {
+		if snap.thumbCache != nil {
+			snap.thumbCache.Put(cacheKey, thumb)
+		}
+		writeThumbBytes(w, r, etag, "image/jpeg", thumb)
+		return true
+	}
+	// Undecodable format (e.g. WebP/AVIF): cache directly if small enough.
+	if snap.thumbCache != nil && len(raw) <= 2*miBBytes {
+		snap.thumbCache.Put(cacheKey, raw)
+	}
+	if rawCT == "" {
+		rawCT = entry.MimeType()
+	}
+	writeThumbBytes(w, r, etag, rawCT, raw)
+	return true
+}
+
 func (s *Server) serveEntryMedia(w http.ResponseWriter, r *http.Request, id string, inline bool) {
+	snap := s.snapshot()
 	entry, err := s.store.GetByID(r.Context(), id)
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "文件不存在于本地镜像中")
@@ -803,45 +1839,20 @@ func (s *Server) serveEntryMedia(w http.ResponseWriter, r *http.Request, id stri
 		writeErr(w, http.StatusBadRequest, "目标为目录，无法流式读取")
 		return
 	}
-	if s.media == nil && entry.FileSize() > 0 {
-		if entry.StorageMode == "direct" {
-			if _, err := s.cloud.ProxyRequest(w, r, nil, 0); err != nil {
-				writeErr(w, http.StatusBadGateway, "读取云端文件失败: "+err.Error())
-			}
+
+	if inline && r.URL.Query().Get("thumb") == "1" {
+		if s.serveEntryThumb(w, r, snap, entry) {
 			return
 		}
-		writeErr(w, http.StatusServiceUnavailable, "未启用 Telegram MTProto 引擎")
+	}
+
+	etag := fmt.Sprintf(`"%s-%d"`, entry.ID, entry.SyncSeq)
+	if r.Header.Get("Range") == "" && etagMatches(r.Header.Get("If-None-Match"), etag) {
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Cache-Control", "private, no-cache")
+		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-
-	chatID := s.cfg.Telegram.StorageChatID
-	if entry.TelegramChatID != nil && *entry.TelegramChatID != "" {
-		if parsed, err := strconv.ParseInt(*entry.TelegramChatID, 10, 64); err == nil {
-			chatID = parsed
-		}
-	}
-	msgID := 0
-	if entry.TelegramMessageID != nil && *entry.TelegramMessageID != "" {
-		msgID, _ = strconv.Atoi(*entry.TelegramMessageID)
-	}
-
-	var reader io.ReadSeekCloser
-	if entry.FileSize() == 0 && msgID == 0 {
-		reader = nopReadSeekCloser{strings.NewReader("")}
-	} else {
-		if msgID <= 0 {
-			writeErr(w, http.StatusUnprocessableEntity, "文件缺少 telegram_message_id")
-			return
-		}
-		stream, _, err := s.media.OpenStream(r.Context(), chatID, msgID, entry.FileSize())
-		if err != nil {
-			log.Printf("[stream] open %s failed: %v", entry.ID, err)
-			writeErr(w, http.StatusBadGateway, "读取 Telegram 文件失败: "+err.Error())
-			return
-		}
-		reader = stream
-	}
-	defer reader.Close()
 
 	ctype := entry.MimeType()
 	if ctype == "application/octet-stream" {
@@ -854,13 +1865,93 @@ func (s *Server) serveEntryMedia(w http.ResponseWriter, r *http.Request, id stri
 		disposition = "inline"
 	}
 	encodedName := url.PathEscape(entry.Name)
-	w.Header().Set("Content-Type", ctype)
-	w.Header().Set("X-File-Mime", ctype)
-	w.Header().Set("X-Local-Stream", fmt.Sprintf("/stream/%s/%s", url.PathEscape(entry.ID), encodedName))
-	w.Header().Set("Content-Disposition", fmt.Sprintf("%s; filename*=UTF-8''%s", disposition, encodedName))
-	w.Header().Set("ETag", fmt.Sprintf(`"%s-%d"`, entry.ID, entry.SyncSeq))
-	w.Header().Set("Cache-Control", "private, no-cache")
+	setMediaHeaders := func() {
+		w.Header().Set("Content-Type", ctype)
+		w.Header().Set("X-File-Mime", ctype)
+		w.Header().Set("X-Local-Stream", fmt.Sprintf("/stream/%s/%s", url.PathEscape(entry.ID), encodedName))
+		w.Header().Set("Content-Disposition", fmt.Sprintf("%s; filename*=UTF-8''%s", disposition, encodedName))
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Cache-Control", "private, no-cache")
+	}
 
+	cacheKey := fmt.Sprintf("%s-%d", entry.ID, entry.SyncSeq)
+	if snap.mediaCache != nil {
+		if data, ok := snap.mediaCache.Get(cacheKey); ok {
+			setMediaHeaders()
+			http.ServeContent(w, r, entry.Name, entry.CreatedTime(), bytes.NewReader(data))
+			return
+		}
+	}
+
+	// Optional fast path: <=20 MiB direct files prefer Cloudflare edge egress when enabled.
+	if snap.cfg.Server.PreferCloudPreview && entry.StorageMode == "direct" && snap.cloud != nil &&
+		entry.FileSize() > 0 && entry.FileSize() <= 20*miBBytes && r.Header.Get("Range") == "" {
+		if data, _, cerr := snap.cloud.FetchEntryMedia(r.Context(), entry.ID, inline, 20*miBBytes); cerr == nil && len(data) > 0 {
+			if snap.mediaCache != nil {
+				snap.mediaCache.Put(cacheKey, data)
+			}
+			setMediaHeaders()
+			http.ServeContent(w, r, entry.Name, entry.CreatedTime(), bytes.NewReader(data))
+			return
+		}
+	}
+
+	if snap.media == nil && entry.FileSize() > 0 {
+		if entry.StorageMode == "direct" && snap.cloud != nil {
+			if _, err := snap.cloud.ProxyRequest(w, r, nil, 0); err != nil {
+				writeErr(w, http.StatusBadGateway, "读取云端文件失败: "+err.Error())
+			}
+			return
+		}
+		writeErr(w, http.StatusServiceUnavailable, "未启用 Telegram MTProto 引擎")
+		return
+	}
+
+	chatID, msgID := resolveEntryChatMsg(snap.cfg, entry)
+
+	var reader io.ReadSeekCloser
+	if entry.FileSize() == 0 && msgID == 0 {
+		reader = nopReadSeekCloser{strings.NewReader("")}
+	} else {
+		if msgID <= 0 {
+			if entry.StorageMode == "direct" && snap.cloud != nil {
+				if _, err := snap.cloud.ProxyRequest(w, r, nil, 0); err != nil {
+					writeErr(w, http.StatusBadGateway, "读取云端文件失败: "+err.Error())
+				}
+				return
+			}
+			writeErr(w, http.StatusUnprocessableEntity, "文件缺少 telegram_message_id")
+			return
+		}
+		stream, _, err := snap.media.OpenStream(r.Context(), chatID, msgID, entry.FileSize())
+		if err != nil {
+			log.Printf("[stream] open %s failed: %v", entry.ID, err)
+			writeErr(w, http.StatusBadGateway, "读取 Telegram 文件失败: "+err.Error())
+			return
+		}
+		// Cache inline small previews (<=20 MiB) into local disk LRU for instant re-opens.
+		if inline && entry.FileSize() > 0 && entry.FileSize() <= 20*miBBytes &&
+			r.Header.Get("Range") == "" && r.Method == http.MethodGet &&
+			snap.mediaCache != nil && snap.mediaCache.MaxBytes() > 0 {
+			data, rerr := io.ReadAll(io.LimitReader(stream, 20*miBBytes+1))
+			_ = stream.Close()
+			if rerr != nil {
+				log.Printf("[stream] read %s failed: %v", entry.ID, rerr)
+				writeErr(w, http.StatusBadGateway, "读取 Telegram 文件失败: "+rerr.Error())
+				return
+			}
+			if int64(len(data)) <= 20*miBBytes {
+				snap.mediaCache.Put(cacheKey, data)
+			}
+			setMediaHeaders()
+			http.ServeContent(w, r, entry.Name, entry.CreatedTime(), bytes.NewReader(data))
+			return
+		}
+		reader = stream
+	}
+	defer reader.Close()
+
+	setMediaHeaders()
 	http.ServeContent(w, r, entry.Name, entry.CreatedTime(), reader)
 }
 

@@ -557,6 +557,169 @@ const messages = new Map([
   ["已复制流媒体地址",["Stream URL copied","스트림 주소를 복사했습니다","ストリーム URL をコピーしました"]],
   ["文件超过 20 MiB，请下载后用本地软件打开。",["Files over 20 MiB cannot be previewed in browser. Download to open locally.","20 MiB를 초과하는 파일은 다운로드 후 로컬 앱으로 열어주세요.","20 MiB を超えるファイルはダウンロードしてローカルアプリで開いてください。"]],
   ["本地全速挂载（支持 ≤2 GiB 读写与播放器拖动）",["Local full-speed mount (up to 2 GiB read/write & media seeking)","로컬 고속 마운트 (최대 2 GiB 읽기/쓰기 및 미디어 탐색)","ローカル高速マウント（最大 2 GiB 読み書き・シーク対応）"]],
+  ["本地 WebDAV 已关闭（可在「设置 → 本地客户端」中开启）",["Local WebDAV is disabled (enable it in Settings → Local Client)","로컬 WebDAV가 꺼져 있습니다 (설정 → 로컬 클라이언트에서 활성화)","ローカル WebDAV は無効です（設定 → ローカルクライアントで有効化）"]],
+  ["本地流媒体服务已关闭，请先在「设置 → 本地客户端」中开启本地 WebDAV。",["Local streaming is disabled. Enable Local WebDAV in Settings → Local Client first.","로컬 스트리밍이 꺼져 있습니다. 설정 → 로컬 클라이언트에서 로컬 WebDAV를 먼저 켜세요.","ローカルストリーミングは無効です。設定 → ローカルクライアントでローカル WebDAV を有効にしてください。"]],
+  ["设置分类",["Settings categories","설정 분류","設定カテゴリー"]],
+  ["本地客户端",["Local client","로컬 클라이언트","ローカルクライアント"]],
+  ["云端站点",["Cloud site","클라우드 사이트","クラウドサイト"]],
+  ["首次使用请先配置云端地址与管理员密钥，保存后即可自动同步网盘目录；填写 Telegram MTProto 后支持 2 GiB 大文件直传与全速流式播放。",["Configure your Cloud URL and Admin Key to start syncing your drive. Add Telegram MTProto credentials for 2 GiB uploads and full-speed streaming.","먼저 클라우드 주소와 관리자 키를 입력하면 드라이브 동기화가 시작됩니다. Telegram MTProto를 설정하면 2 GiB 대용량 업로드와 고속 스트리밍을 사용할 수 있습니다.","まずクラウド URL と管理者キーを設定して同期を開始してください。Telegram MTProto を設定すると 2 GiB アップロードと高速ストリーミングが利用できます。"]],
+  ["配置文件",["Config file","설정 파일","設定ファイル"]],
+  ["云端连接",["Cloud connection","클라우드 연결","クラウド接続"]],
+  ["云端地址",["Cloud URL","클라우드 주소","クラウド URL"]],
+  ["与云端 ADMIN_TOKEN 一致",["Matches your Worker ADMIN_TOKEN","Worker의 ADMIN_TOKEN과 동일","Worker の ADMIN_TOKEN と一致"]],
+  ["测试连接",["Test connection","연결 테스트","接続テスト"]],
+  ["正在测试连接…",["Testing connection…","연결 테스트 중…","接続をテスト中…"]],
+  ["连接成功：{title}（云端单文件上限 {limit} MiB）",["Connected: {title} (cloud limit {limit} MiB)","연결 성공: {title} (클라우드 한도 {limit} MiB)","接続成功：{title}（クラウド上限 {limit} MiB）"]],
+  ["从 my.telegram.org 获取（整数）",["Get from my.telegram.org (integer)","my.telegram.org에서 발급 (정수)","my.telegram.org で取得（整数）"]],
+  ["从 my.telegram.org 获取",["Get from my.telegram.org","my.telegram.org에서 발급","my.telegram.org で取得"]],
+  ["建议使用独立 Bot B（与云端 Bot A 分开）",["Dedicated Bot B recommended (separate from Cloud Bot A)","별도의 Bot B 사용 권장 (클라우드 Bot A와 분리)","専用の Bot B を推奨（クラウドの Bot A と分離）"]],
+  ["需将该 Bot 添加为存储频道管理员（具备发帖与删帖权限）",["Add this Bot as an admin of your storage channel (post & delete permissions)","이 Bot을 저장 채널 관리자로 추가하세요 (게시 및 삭제 권한)","この Bot を保存先チャンネルの管理者（投稿・削除権限）に追加してください"]],
+  ["存储频道 ID",["Storage channel ID","저장 채널 ID","保存チャンネル ID"]],
+  ["绑定频道",["Bind channel","채널 바인딩","チャンネル紐付け"]],
+  ["网络代理",["Network proxy","네트워크 프록시","ネットワークプロキシ"]],
+  ["代理模式",["Proxy mode","프록시 모드","プロキシモード"]],
+  ["自动检测",["Auto-detect","자동 감지","自動検出"]],
+  ["手动指定",["Manual","수동 지정","手動指定"]],
+  ["直连",["Direct","직접 연결","直接接続"]],
+  ["代理地址",["Proxy URL","프록시 주소","プロキシ URL"]],
+  ["已设为强制直连，不经过任何代理",["Direct connection enforced without any proxy","프록시 없이 직접 연결하도록 설정됨","プロキシを使わず直接接続します"]],
+  ["支持 http:// 与 socks5:// 代理地址",["Supports http:// and socks5:// proxy URLs","http:// 및 socks5:// 프록시 주소 지원","http:// および socks5:// プロキシに対応"]],
+  ["当前自动生效：{proxy}（{source}）",["Active proxy: {proxy} ({source})","현재 적용 프록시: {proxy} ({source})","現在の有効プロキシ：{proxy}（{source}）"]],
+  ["当前未检测到系统或环境变量代理，将直连 Telegram",["No system or environment proxy detected; connecting directly","시스템/환경 변수 프록시가 감지되지 않아 직접 연결합니다","システム・環境変数プロキシが見つからないため直接接続します"]],
+  ["本地服务与桌面",["Local services & desktop","로컬 서비스 및 데스크톱","ローカルサービスとデスクトップ"]],
+  ["外部 Web UI",["External Web UI","외부 Web UI","外部 Web UI"]],
+  ["启用外部浏览器 Web UI（关闭后仅禁止浏览器访问，桌面窗口始终可用）",["Enable external browser Web UI (desktop window stays usable when disabled)","외부 브라우저 Web UI 활성화 (꺼도 데스크톱 창은 계속 사용 가능)","外部ブラウザー用 Web UI を有効化（無効でもデスクトップ画面は利用可能）"]],
+  ["本地 WebDAV",["Local WebDAV","로컬 WebDAV","ローカル WebDAV"]],
+  ["启用本地 WebDAV（/dav/）与外部播放器流媒体（/stream/）",["Enable local WebDAV (/dav/) & external media streaming (/stream/)","로컬 WebDAV(/dav/) 및 외부 플레이어 스트리밍(/stream/) 활성화","ローカル WebDAV（/dav/）と外部プレーヤー向けストリーミング（/stream/）を有効化"]],
+  ["监听地址",["Listen address","수신 주소","待ち受けアドレス"]],
+  ["WebDAV 鉴权",["WebDAV auth","WebDAV 인증","WebDAV 認証"]],
+  ["用户名（留空免密）",["Username (blank = open locally)","사용자 이름 (비워 두면 무인증)","ユーザー名（空欄で認証なし）"]],
+  ["密码（留空免密）",["Password (blank = open locally)","비밀번호 (비워 두면 무인증)","パスワード（空欄で認証なし）"]],
+  ["已设置密码（留空保持不变）",["Password set (leave blank to keep)","비밀번호 설정됨 (비워 두면 유지)","パスワード設定済み（空欄で維持）"]],
+  ["清除已保存的 WebDAV 密码",["Clear saved WebDAV password","저장된 WebDAV 비밀번호 지우기","保存済みの WebDAV パスワードを削除"]],
+  ["后台同步",["Background sync","백그라운드 동기화","バックグラウンド同期"]],
+  ["秒",["sec","초","秒"]],
+  ["全量重建镜像",["Full mirror rebuild","전체 미러 재구축","ミラー完全再構築"]],
+  ["桌面窗口",["Desktop window","데스크톱 창","デスクトップウィンドウ"]],
+  ["点击关闭按钮时最小化到系统托盘",["Minimize to system tray when closing window","창 닫기 시 시스템 트레이로 최소화","閉じるボタンでシステムトレイに最小化"]],
+  ["启动桌面客户端时自动最小化到托盘",["Start minimized to system tray","시작 시 트레이로 최소화","起動時にトレイへ最小化"]],
+  ["高级性能参数",["Advanced performance","고급 성능 설정","高度なパフォーマンス設定"]],
+  ["上传并发",["Upload threads","업로드 스레드","アップロード並列数"]],
+  ["线程",["threads","스레드","スレッド"]],
+  ["范围 1–8",["Range 1–8","범위 1–8","範囲 1–8"]],
+  ["下载预读",["Download prefetch","다운로드 미리 읽기","ダウンロード先読み"]],
+  ["范围 1–32 MiB",["Range 1–32 MiB","범위 1–32 MiB","範囲 1–32 MiB"]],
+  ["同步分页",["Sync page size","동기화 페이지 크기","同期ページ件数"]],
+  ["条",["rows","개","件"]],
+  ["范围 50–1000",["Range 50–1000","범위 50–1000","範囲 50–1000"]],
+  ["保存并应用",["Save & apply","저장 및 적용","保存して適用"]],
+  ["MTProto 已就绪",["MTProto ready","MTProto 준비됨","MTProto 準備完了"]],
+  ["MTProto 连接中…",["MTProto connecting…","MTProto 연결 중…","MTProto 接続中…"]],
+  ["MTProto 已关闭",["MTProto disabled","MTProto 꺼짐","MTProto 無効"]],
+  ["MTProto 异常",["MTProto error","MTProto 오류","MTProto エラー"]],
+  ["MTProto 未配置",["MTProto not configured","MTProto 미설정","MTProto 未設定"]],
+  ["频道已绑定",["Channel bound","채널 바인딩됨","チャンネル紐付け済み"]],
+  ["未绑定频道",["Channel unbound","채널 미바인딩","チャンネル未紐付け"]],
+  ["外部监听失败",["External listener error","외부 수신 실패","外部待ち受けエラー"]],
+  ["外部端口运行中",["External server running","외부 서버 실행 중","外部サーバー稼働中"]],
+  ["外部端口已关闭",["External server stopped","외부 서버 꺼짐","外部サーバー停止中"]],
+  ["已配置（{masked}，留空保持不变）",["Configured ({masked}, blank to keep)","설정됨 ({masked}, 비워 두면 유지)","設定済み（{masked}、空欄で維持）"]],
+  ["请先在「本地客户端」中配置并保存云端地址与管理员密钥。",["Configure and save Cloud URL & Admin Key in Local Client first.","먼저 ‘로컬 클라이언트’에서 클라우드 주소와 관리자 키를 저장하세요.","先に「ローカルクライアント」でクラウド URL と管理者キーを保存してください。"]],
+  ["手动代理模式请填写代理地址（如 http://127.0.0.1:7897 或 socks5://127.0.0.1:1080）",["Enter a proxy URL in manual mode (e.g. http://127.0.0.1:7897 or socks5://127.0.0.1:1080)","수동 모드에서는 프록시 주소를 입력하세요 (예: http://127.0.0.1:7897 또는 socks5://127.0.0.1:1080)","手動モードではプロキシ URL を入力してください（例：http://127.0.0.1:7897 や socks5://127.0.0.1:1080）"]],
+  ["后台同步间隔须为 5–3600 秒的整数",["Sync interval must be an integer between 5 and 3600 seconds","동기화 간격은 5–3600초 사이의 정수여야 합니다","同期間隔は 5〜3600 秒の整数で指定してください"]],
+  ["API ID 必须为正整数",["API ID must be a positive integer","API ID는 양의 정수여야 합니다","API ID は正の整数である必要があります"]],
+  ["存储频道 ID 须为数字（例如 -1001234567890）",["Storage channel ID must be numeric (e.g. -1001234567890)","저장 채널 ID는 숫자여야 합니다 (예: -1001234567890)","保存チャンネル ID は数値で指定してください（例：-1001234567890）"]],
+  ["配置已保存，但部分后台服务启动异常，请在设置中查看详情。",["Settings saved, though a background service reported an error. Check Settings for details.","설정이 저장되었지만 일부 백그라운드 서비스에 오류가 있습니다. 설정에서 확인하세요.","設定を保存しましたが、一部のバックグラウンドサービスでエラーが発生しています。設定をご確認ください。"]],
+  ["本地客户端配置已保存并热生效。",["Local client settings saved and applied.","로컬 클라이언트 설정이 저장되어 즉시 적용되었습니다.","ローカルクライアントの設定を保存し即時反映しました。"]],
+  ["正在保存并连接 Telegram，若几秒内未自动完成，请在存储频道发送任意一条消息…",["Saving and connecting to Telegram… If not captured within seconds, send any message in your storage channel.","저장 후 Telegram에 연결 중… 몇 초 안에 완료되지 않으면 저장 채널에 아무 메시지나 보내세요.","保存して Telegram に接続中…数秒で完了しない場合は保存チャンネルに任意のメッセージを送信してください。"]],
+  ["频道绑定成功：{title}",["Channel bound: {title}","채널 바인딩 성공: {title}","チャンネルの紐付け完了：{title}"]],
+  ["全量重建镜像完成，共同步 {count} 条记录。",["Full mirror rebuild complete ({count} records synced).","전체 미러 재구축 완료 ({count}건 동기화됨).","ミラーの完全再構築が完了しました（{count} 件同期）。"]],
+  ["云端预览加速",["Cloud preview boost","클라우드 미리보기 가속","クラウドプレビュー高速化"]],
+  ["≤20 MiB 云端文件预览优先走 Cloudflare 边缘链路（失败自动回退本地 MTProto）",["Prefer Cloudflare edge for <=20 MiB cloud file previews (falls back to MTProto)","20 MiB 이하 클라우드 파일 미리보기는 Cloudflare 엣지 우선 사용 (실패 시 MTProto 폴백)","20 MiB 以下のクラウドファイルプレビューは Cloudflare エッジを優先（失敗時は MTProto へ自動切替）"]],
+  ["媒体缓存",["Media cache","미디어 캐시","メディアキャッシュ"]],
+  ["清理缓存",["Clear cache","캐시 비우기","キャッシュを削除"]],
+  ["已缓存 {size}（{count} 项）",["Cached {size} ({count} items)","캐시됨 {size} ({count}개)","キャッシュ済み {size}（{count} 件）"]],
+  ["暂无本地缓存",["No cached files","로컬 캐시 없음","キャッシュなし"]],
+  ["本地媒体缓存上限须为 0–4096 MiB 的整数",["Media cache limit must be an integer between 0 and 4096 MiB","미디어 캐시 한도는 0–4096 MiB 사이의 정수여야 합니다","メディアキャッシュ上限は 0〜4096 MiB の整数で指定してください"]],
+  ["已清理本地缩略图与媒体预览缓存。",["Cleared local thumbnail and media preview cache.","로컬 썸네일 및 미디어 미리보기 캐시를 비웠습니다.","ローカルのサムネイルとメディアキャッシュを削除しました。"]],
+  ["云端代理",["Cloud proxy","클라우드 프록시","クラウドプロキシ"]],
+  ["云端 Cloudflare Worker 请求（同步、管理与云端预览加速）同样走上述代理",["Route Cloud Worker requests (sync, admin API & cloud preview boost) through the same proxy","클라우드 Worker 요청(동기화, 관리 API, 클라우드 미리보기 가속)도 동일한 프록시로 연결","Cloudflare Worker への通信（同期・管理 API・クラウドプレビュー高速化）にも同じプロキシを使用"]],
+  ["客户端设置",["Client settings","클라이언트 설정","クライアント設定"]],
+  ["修改后原子写入 config.toml 并即时热生效，无需重启客户端。",["Changes are written atomically to config.toml and applied live without restarting.","변경 사항은 config.toml에 안전하게 저장되며 재시작 없이 즉시 적용됩니다.","変更は config.toml に安全に保存され、再起動なしで即時適用されます。"]],
+  ["连接你的 Cloudflare Worker 实例，用于目录镜像同步、分享链接与凭证管理。",["Connect to your Cloudflare Worker for mirror sync, share links, and API tokens.","디렉터리 미러 동기화, 공유 링크 및 API 토큰 관리를 위해 Cloudflare Worker에 연결합니다.","ミラー同期・共有リンク・API トークン管理のため Cloudflare Worker に接続します。"]],
+  ["使用独立 Bot B 直连 Telegram 协议，解除 20 MiB 下载与 50 MiB 上传限制。",["Connect directly to Telegram MTProto with a dedicated Bot B to lift the 20 MiB / 50 MiB limits.","전용 Bot B로 Telegram MTProto에 직접 연결해 20 MiB 다운로드 및 50 MiB 업로드 제한을 해제합니다.","専用 Bot B で Telegram MTProto に直接接続し、20 MiB / 50 MiB の制限を解除します。"]],
+  ["配置客户端访问 Telegram 与云端节点的代理出口，默认自动识别系统代理。",["Configure outbound proxy routing for Telegram and Cloud Worker requests (auto-detects system proxy by default).","Telegram 및 클라우드 요청의 프록시 경로를 설정합니다(기본값: 시스템 프록시 자동 감지).","Telegram およびクラウド通信のプロキシ経路を設定します（既定：システムプロキシを自動検出）。"]],
+  ["独立开关外部浏览器 Web UI 与本地 WebDAV 挂载点，并管理缓存与托盘行为。",["Independently toggle external browser Web UI and local WebDAV endpoints, media cache, and tray behavior.","외부 브라우저 Web UI와 로컬 WebDAV를 독립적으로 켜고 끄며 캐시와 트레이 동작을 관리합니다.","外部ブラウザー Web UI とローカル WebDAV を個別に切り替え、キャッシュやトレイ動作を管理します。"]],
+  ["按需微调并发分片、下载预读窗口与单页同步大小，通常保持默认即可。",["Fine-tune upload threads, download prefetch window, and sync page size. Defaults work well for most setups.","업로드 스레드, 다운로드 미리 읽기 창, 동기화 페이지 크기를 조정합니다. 보통 기본값을 유지하면 됩니다.","アップロード並列数・先読みウィンドウ・同期件数を調整します。通常は既定のままで問題ありません。"]],
+  ["展开性能微调项",["Show performance tuning","성능 세부 설정 펼치기","パフォーマンス設定を表示"]],
+  ["所有密钥留空时保持现有值不变",["Leave secret fields blank to keep existing values","비밀 키 입력란을 비워 두면 기존 값이 유지됩니다","シークレット欄を空欄のままにすると現在の値が維持されます"]],
+  ["还原更改",["Reset changes","변경 사항 되돌리기","変更を元に戻す"]],
+  ["已还原未保存的更改。",["Unsaved changes reverted.","저장하지 않은 변경 사항을 되돌렸습니다.","未保存の変更を元に戻しました。"]],
+  ["配置已保存，但部分后台服务启动异常，请查看上方状态提示。",["Settings saved, though a background service reported an error. Check the status bar above.","설정이 저장되었지만 일부 백그라운드 서비스에 오류가 있습니다. 상단 상태 표시를 확인하세요.","設定を保存しましたが、一部のバックグラウンドサービスでエラーが発生しています。上部のステータスをご確認ください。"]],
+  ["本地 WebDAV 已关闭（可在「客户端设置」中开启）",["Local WebDAV is disabled (enable it in Client Settings)","로컬 WebDAV가 꺼져 있습니다 (클라이언트 설정에서 활성화)","ローカル WebDAV は無効です（クライアント設定で有効化）"]],
+  ["本地流媒体服务已关闭，请先在「客户端设置」中开启本地 WebDAV。",["Local streaming is disabled. Enable Local WebDAV in Client Settings first.","로컬 스트리밍이 꺼져 있습니다. 클라이언트 설정에서 로컬 WebDAV를 먼저 켜세요.","ローカルストリーミングは無効です。クライアント設定でローカル WebDAV を有効にしてください。"]],
+  ["返回网盘",["Back to Drive","드라이브로 돌아가기","ドライブに戻る"]],
+  ["设置导航",["Settings navigation","설정 탐색","設定ナビゲーション"]],
+  ["设置分类",["Settings categories","설정 분류","設定カテゴリ"]],
+  ["运行状态",["Runtime status","실행 상태","稼働状況"]],
+  ["复制配置文件路径",["Copy config file path","설정 파일 경로 복사","設定ファイルのパスをコピー"]],
+  ["已复制配置文件路径",["Copied config file path","설정 파일 경로를 복사했습니다","設定ファイルのパスをコピーしました"]],
+  ["云端与同步",["Cloud & Sync","클라우드 및 동기화","クラウドと同期"]],
+  ["Telegram 通道",["Telegram Channel","Telegram 채널","Telegram チャンネル"]],
+  ["网络与加速",["Network & Speed","네트워크 및 가속","ネットワークと高速化"]],
+  ["存储频道",["Channel","저장 채널","チャンネル"]],
+  ["外部端口",["Local port","외부 포트","外部ポート"]],
+  ["已就绪",["Ready","준비됨","準備完了"]],
+  ["连接中…",["Connecting…","연결 중…","接続中…"]],
+  ["已关闭",["Off","꺼짐","オフ"]],
+  ["异常",["Error","오류","エラー"]],
+  ["未配置",["Not set","미설정","未設定"]],
+  ["已绑定",["Bound","연결됨","紐付け済み"]],
+  ["未绑定",["Unbound","미연결","未紐付け"]],
+  ["运行中",["Running","실행 중","稼働中"]],
+  ["监听失败",["Bind error","수신 실패","待機エラー"]],
+  ["连接你的 Cloudflare Worker 实例，用于目录镜像同步、公开分享与凭证管理。",["Connect to your Cloudflare Worker for mirror sync, public shares, and API tokens.","디렉터리 미러 동기화, 공개 공유 및 API 토큰 관리를 위해 Cloudflare Worker에 연결합니다.","ミラー同期・公開共有・API トークン管理のため Cloudflare Worker に接続します。"]],
+  ["目录同步",["Directory sync","디렉터리 동기화","ディレクトリ同期"]],
+  ["后台自动同步间隔",["Background sync interval","백그라운드 자동 동기화 간격","バックグラウンド自動同期間隔"]],
+  ["定时从云端 D1 增量拉取目录变更（5–3600 秒）",["Pull incremental directory changes from Cloud D1 on a schedule (5–3600 s).","클라우드 D1에서 디렉터리 변경 사항을 주기적으로 증분 동기화합니다 (5–3600초).","クラウド D1 からディレクトリの差分変更を定期取得します（5〜3600 秒）。"]],
+  ["全量重建本地索引",["Rebuild local index","로컬 인덱스 전체 재구축","ローカル索引の完全再構築"]],
+  ["当本地目录树与云端不一致时，从头全量拉取最新快照",["Fetch a complete fresh snapshot from the cloud if the local tree ever drifts.","로컬 디렉터리 트리가 클라우드와 다를 때 최신 스냅샷을 처음부터 다시 가져옵니다.","ローカルのディレクトリ構造がずれた場合、クラウドから最新スナップショットを再取得します。"]],
+  ["通过独立 Bot B 直连 MTProto 协议，解除网页端 20 MiB 下载与 50 MiB 上传限制。",["Connect directly via MTProto using a dedicated Bot B to lift the 20 MiB download and 50 MiB upload caps.","전용 Bot B로 MTProto에 직접 연결하여 웹의 20 MiB 다운로드 및 50 MiB 업로드 제한을 해제합니다.","専用 Bot B で MTProto に直接接続し、20 MiB ダウンロードと 50 MiB アップロード制限を解除します。"]],
+  ["配置访问 Telegram 与云端节点的代理路由，并管理本地缩略图与媒体缓存策略。",["Configure proxy routing for Telegram and Cloud Worker requests, plus local media caching.","Telegram 및 클라우드 요청의 프록시 경로와 로컬 미디어 캐시 정책을 설정합니다.","Telegram・クラウド通信のプロキシ経路とローカルメディアキャッシュを管理します。"]],
+  ["代理出口",["Proxy routing","프록시 경로","プロキシ経路"]],
+  ["云端请求走代理",["Route cloud requests via proxy","클라우드 요청도 프록시 경유","クラウド通信もプロキシ経由"]],
+  ["Cloudflare Worker 同步、管理与云端预览加速同样经上述代理出口",["Send Cloudflare Worker sync, admin API, and cloud preview requests through the proxy above.","Cloudflare Worker 동기화, 관리 API, 클라우드 미리보기 가속 요청도 위 프록시를 사용합니다.","Cloudflare Worker の同期・管理 API・クラウドプレビュー高速化にも上記プロキシを使用します。"]],
+  ["预览与缓存",["Preview & Cache","미리보기 및 캐시","プレビューとキャッシュ"]],
+  ["≤20 MiB 云端文件优先经 Cloudflare 边缘节点读取，失败自动回退本地 MTProto",["Prefer Cloudflare edge for <=20 MiB cloud files and automatically fall back to local MTProto on failure.","20 MiB 이하 클라우드 파일은 Cloudflare 엣지를 우선 사용하고 실패 시 로컬 MTProto로 자동 전환합니다.","20 MiB 以下のクラウドファイルは Cloudflare エッジを優先し、失敗時は MTProto に自動切替します。"]],
+  ["本地媒体缓存上限",["Local media cache limit","로컬 미디어 캐시 한도","ローカルメディアキャッシュ上限"]],
+  ["独立控制外部浏览器访问与本地 WebDAV 挂载点，定制桌面窗口与传输参数。",["Control external browser access, local WebDAV mounting, desktop window behavior, and transfer tuning.","외부 브라우저 접근, 로컬 WebDAV 마운트, 데스크톱 창 동작 및 전송 세부 설정을 관리합니다.","外部ブラウザーアクセス・ローカル WebDAV・デスクトップ動作・転送パラメーターを設定します。"]],
+  ["外部 Web UI 与 WebDAV 共用的本地绑定端口",["Local host and port shared by External Web UI and WebDAV.","외부 Web UI와 WebDAV가 함께 사용하는 로컬 바인딩 포트입니다.","外部 Web UI と WebDAV で共有するローカル待ち受けポート。"]],
+  ["外部接入服务",["Local network services","외부 접속 서비스","ローカルネットワークサービス"]],
+  ["外部浏览器 Web UI",["External browser Web UI","외부 브라우저 Web UI","外部ブラウザー Web UI"]],
+  ["允许通过浏览器打开本地管理页面，关闭不影响桌面窗口",["Allow opening the local dashboard in a browser; turning off keeps the desktop window working.","브라우저에서 로컬 관리 페이지를 열 수 있게 합니다. 꺼도 데스크톱 창은 정상 작동합니다.","ブラウザーからローカル管理画面を開けます。オフにしてもデスクトップ画面は動作します。"]],
+  ["本地 WebDAV 与流媒体",["Local WebDAV & streaming","로컬 WebDAV 및 스트리밍","ローカル WebDAV とストリーミング"]],
+  ["开启 /dav/ 磁盘挂载与 /stream/ 播放器直链（支持 ≤2 GiB 拖动播放）",["Expose /dav/ drive mounting and /stream/ media URLs with seeking up to 2 GiB.","/dav/ 드라이브 마운트와 /stream/ 플레이어 직링크(최대 2 GiB 탐색 재생)를 활성화합니다.","/dav/ マウントと /stream/ プレーヤー直リンク（最大 2 GiB シーク再生対応）を有効にします。"]],
+  ["WebDAV 挂载地址",["WebDAV endpoint","WebDAV 마운트 주소","WebDAV マウント URL"]],
+  ["本地监听地址",["Local listen address","로컬 수신 주소","ローカル待ち受けアドレス"]],
+  ["WebDAV 用户名",["WebDAV username","WebDAV 사용자 이름","WebDAV ユーザー名"]],
+  ["WebDAV 密码",["WebDAV password","WebDAV 비밀번호","WebDAV パスワード"]],
+  ["桌面与界面",["Desktop & Interface","데스크톱 및 인터페이스","デスクトップと表示"]],
+  ["界面语言",["Interface language","인터페이스 언어","表示言語"]],
+  ["立即切换桌面窗口界面显示语言",["Switch the desktop interface display language immediately.","데스크톱 창의 표시 언어를 즉시 전환합니다.","デスクトップ画面の表示言語をすぐに切り替えます。"]],
+  ["关闭时最小化到托盘",["Minimize to tray on close","닫을 때 트레이로 최소화","閉じる時にトレイへ最小化"]],
+  ["点击窗口关闭按钮后保持后台同步与本地服务运行",["Keep background sync and local services running in the tray when you close the window.","창 닫기 버튼을 눌러도 트레이에서 백그라운드 동기화와 로컬 서비스를 유지합니다.","ウィンドウを閉じてもトレイに常駐し、バックグラウンド同期とローカルサービスを維持します。"]],
+  ["启动时自动最小化",["Start minimized","시작 시 자동 최소화","起動時に最小化"]],
+  ["启动客户端时静默驻留系统托盘，不自动弹出主窗口",["Launch silently into the system tray without popping up the main window.","클라이언트 시작 시 메인 창을 띄우지 않고 시스템 트레이에 조용히 상주합니다.","起動時にメインウィンドウを開かず、システムトレイに静かに常駐します。"]],
+  ["大文件 MTProto 分片并发线程（范围 1–8）",["Parallel MTProto upload chunks for large files (range 1–8).","대용량 파일 MTProto 분할 업로드 스레드 수 (범위 1–8).","大容量ファイルの MTProto 分割アップロード並列数（範囲 1〜8）。"]],
+  ["流式播放与下载预取窗口（范围 1–32 MiB）",["Prefetch buffer window for streaming and downloads (range 1–32 MiB).","스트리밍 및 다운로드 미리 읽기 버퍼 크기 (범위 1–32 MiB).","ストリーミング・ダウンロードの先読みバッファ（範囲 1〜32 MiB）。"]],
+  ["单次向云端拉取的变更条数（范围 50–1000）",["Number of change rows fetched per sync page (range 50–1000).","동기화 시 한 번에 가져올 변경 항목 수 (범위 50–1000).","同期 1 ページあたりに取得する変更件数（範囲 50〜1000）。"]],
+  ["有未保存的更改",["Unsaved changes","저장하지 않은 변경 사항","未保存の変更があります"]],
+  ["完成基础配置后保存并应用",["Save and apply to finish setup","기본 설정을 완료한 뒤 저장 및 적용하세요","基本設定を入力して保存・適用してください"]],
+  ["检测到运行异常，可修改后保存重试",["Runtime issue detected — update and save to retry","실행 오류가 감지되었습니다. 수정 후 저장하여 다시 시도하세요","稼働エラーを検出しました。修正後に保存して再試行してください"]],
+  ["还原",["Revert","되돌리기","元に戻す"]],
+  ["放弃未保存的更改？",["Discard unsaved changes?","저장하지 않은 변경 사항을 버릴까요?","未保存の変更を破棄しますか？"]],
+  ["你有尚未保存的客户端设置更改，离开后这些修改将丢失。",["You have unsaved client settings changes that will be lost if you leave.","저장하지 않은 클라이언트 설정 변경 사항이 있습니다. 나가면 변경 내용이 사라집니다.","未保存のクライアント設定があります。このまま戻ると変更は失われます。"]],
+  ["放弃并返回",["Discard & leave","버리고 나가기","破棄して戻る"]],
 ]);
 
 function preferredLanguage() {
@@ -640,8 +803,8 @@ function renderProperty(node, property, render) {
 }
 
 export function localizeDrive() {
-  const picker = document.querySelector("[data-drive-language]");
-  if (picker) picker.value = language;
+  const pickers = [...document.querySelectorAll("[data-drive-language]")];
+  for (const picker of pickers) picker.value = language;
   document.documentElement.lang = language === "zh" ? "zh-CN" : language;
   const walker = document.createTreeWalker(document.documentElement, NodeFilter.SHOW_TEXT);
   while (walker.nextNode()) {
@@ -660,11 +823,11 @@ export function localizeDrive() {
   }
   function apply(next) {
     if (next === language && document.documentElement.lang === (next === "zh" ? "zh-CN" : next)) {
-      if (picker) picker.value = language;
+      for (const picker of pickers) picker.value = language;
       return;
     }
     language = next;
-    if (picker) picker.value = language;
+    for (const picker of pickers) picker.value = language;
     document.documentElement.lang = language === "zh" ? "zh-CN" : language;
     for (const ref of trackedRefs) {
       const node = ref.deref();
@@ -676,12 +839,14 @@ export function localizeDrive() {
       for (const [property, render] of properties) renderProperty(node, property, render);
     }
   }
-  picker?.addEventListener("change", () => {
-    apply(picker.value);
-    try {
-      localStorage.setItem("inbox-language", picker.value);
-    } catch {}
-  });
+  for (const picker of pickers) {
+    picker.addEventListener("change", () => {
+      apply(picker.value);
+      try {
+        localStorage.setItem("inbox-language", picker.value);
+      } catch {}
+    });
+  }
   window.addEventListener("storage", event => {
     if (event.storageArea === localStorage && (event.key === "inbox-language" || event.key === null)) {
       apply(preferredLanguage());

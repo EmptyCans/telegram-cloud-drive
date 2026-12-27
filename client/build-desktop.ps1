@@ -1,0 +1,38 @@
+param(
+  [string]$OutDesktop = "client/bin/tcd-desktop.exe",
+  [string]$OutCLI = "client/bin/tcd-client.exe",
+  [switch]$DesktopOnly
+)
+$ErrorActionPreference = "Stop"
+
+$repoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
+Push-Location $repoRoot
+try {
+  Write-Host "1/4 Building preview renderers..."
+  npm run build:preview
+
+  $embedDir = Join-Path $repoRoot "client/internal/webui/embedded_public"
+  if (Test-Path $embedDir) { Remove-Item -Recurse -Force $embedDir }
+  Write-Host "2/4 Copying public/ assets for standalone embed..."
+  Copy-Item -Recurse -Force (Join-Path $repoRoot "public") $embedDir
+
+  $desktopPath = if ([System.IO.Path]::IsPathRooted($OutDesktop)) { $OutDesktop } else { Join-Path $repoRoot $OutDesktop }
+  $desktopDir = Split-Path -Parent $desktopPath
+  if (-not (Test-Path $desktopDir)) { New-Item -ItemType Directory -Force $desktopDir | Out-Null }
+
+  Write-Host "3/4 Compiling standalone tcd-desktop (-tags embed_public -ldflags '-s -w -H=windowsgui')..."
+  go -C client build -tags embed_public -ldflags "-s -w -H=windowsgui" -o $desktopPath ./cmd/tcd-desktop
+  Write-Host "    Built: $desktopPath"
+
+  if (-not $DesktopOnly) {
+    $cliPath = if ([System.IO.Path]::IsPathRooted($OutCLI)) { $OutCLI } else { Join-Path $repoRoot $OutCLI }
+    Write-Host "4/4 Compiling standalone tcd-client (-tags embed_public)..."
+    go -C client build -tags embed_public -ldflags "-s -w" -o $cliPath ./cmd/tcd-client
+    Write-Host "    Built: $cliPath"
+  }
+  Write-Host "Done!"
+} finally {
+  $embedDir = Join-Path $repoRoot "client/internal/webui/embedded_public"
+  if (Test-Path $embedDir) { Remove-Item -Recurse -Force $embedDir }
+  Pop-Location
+}

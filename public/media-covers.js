@@ -120,9 +120,15 @@ export function observeCovers(grid, headers) {
       const separator = sourceUrl.includes("?") ? "&" : "?";
       cover = await makeVideoCoverFromUrl(sourceUrl + separator + "preview=1", signal, false);
     } else {
-      const response = await fetch(sourceUrl, { credentials: "omit", headers, signal, priority: "low" });
+      const response = await fetch(sourceUrl, {
+        credentials: headers?.Authorization ? "same-origin" : "omit",
+        headers,
+        signal,
+        priority: "low"
+      });
       if (!response.ok) return;
-      cover = await makeCover(await response.blob(), type, signal);
+      const responseType = response.headers.get("Content-Type")?.split(";")[0].trim() || type;
+      cover = await makeCover(await response.blob(), responseType, signal);
     }
     if (!cover || signal.aborted) return;
     rememberCover(cacheKey, cover);

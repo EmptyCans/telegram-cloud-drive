@@ -156,6 +156,11 @@ func (s *Store) initSchema(ctx context.Context) error {
 			title TEXT NOT NULL DEFAULT '',
 			updated_at TEXT NOT NULL
 		)`,
+		`CREATE TABLE IF NOT EXISTS kv_cache (
+			key TEXT PRIMARY KEY,
+			value TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		)`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
@@ -171,6 +176,31 @@ func (s *Store) GetSyncState(ctx context.Context) (SyncState, error) {
 		`SELECT last_seq, last_id, head_seq, last_sync_at FROM sync_state WHERE key = 'main'`,
 	).Scan(&st.LastSeq, &st.LastID, &st.HeadSeq, &st.LastSyncAt)
 	return st, err
+}
+
+func (s *Store) GetKV(ctx context.Context, key string) (value string, updatedAt string, ok bool, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT value, updated_at FROM kv_cache WHERE key = ?`, key).Scan(&value, &updatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", false, nil
+	}
+	if err != nil {
+		return "", "", false, err
+	}
+	return value, updatedAt, true, nil
+}
+
+func (s *Store) SetKV(ctx context.Context, key, value string) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO kv_cache (key, value, updated_at) VALUES (?, ?, ?)
+		 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+		key, value, time.Now().UTC().Format(time.RFC3339Nano),
+	)
+	return err
+}
+
+func (s *Store) DeleteKV(ctx context.Context, key string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM kv_cache WHERE key = ?`, key)
+	return err
 }
 
 func (s *Store) ResetSyncState(ctx context.Context) error {

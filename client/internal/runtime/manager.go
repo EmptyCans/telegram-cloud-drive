@@ -1,0 +1,804 @@
+package runtime
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/innboom/telegram-cloud-drive/client/internal/cloud"
+	"github.com/innboom/telegram-cloud-drive/client/internal/config"
+	"github.com/innboom/telegram-cloud-drive/client/internal/dav"
+	"github.com/innboom/telegram-cloud-drive/client/internal/store"
+	"github.com/innboom/telegram-cloud-drive/client/internal/syncer"
+	"github.com/innboom/telegram-cloud-drive/client/internal/tg"
+	"github.com/innboom/telegram-cloud-drive/client/internal/webui"
+)
+
+type Options struct {
+	ConfigPath     string
+	WebDir         string
+	DesktopApp     bool
+	CloudOnly      bool
+	ListenOverride string
+	OnStateChange  func(StateSnapshot)
+}
+
+type StateSnapshot struct {
+	Config        *config.Config
+	RuntimeStatus webui.RuntimeStatus
+	InternalURL   string
+	ConfigExists  bool
+}
+
+type Manager struct {
+	opts          Options
+	internalToken string
+
+	opMu    sync.Mutex
+	baseCtx context.Context
+	cancel  context.CancelFunc
+
+	mu            sync.RWMutex
+	closed        bool
+	cfg           *config.Config
+	configExists  bool
+	store         *store.Store
+	cloud         *cloud.Client
+	syncer        *syncer.Syncer
+	syncCancel    context.CancelFunc
+	engine        *tg.Engine
+	media         dav.MediaBackend
+	tgGen         uint64
+	mtprotoState  string
+	mtprotoError  string
+	webServer     *webui.Server
+	intServer     *http.Server
+	intAddr       string
+	extServer       *http.Server
+	extConfigListen string
+	extAddr         string
+	extListening    bool
+	extError        string
+}
+
+func NewManager(opts Options) (*Manager, error) {
+	cfg, exists, err := config.LoadOrDefault(opts.ConfigPath)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(opts.ListenOverride) != "" {
+		cfg.Server.Listen = strings.TrimSpace(opts.ListenOverride)
+	}
+	if err := cfg.EnsureDataDir(); err != nil {
+		return nil, fmt.Errorf("create data dir: %w", err)
+	}
+
+	var tokenBytes [24]byte
+	if _, err := rand.Read(tokenBytes[:]); err != nil {
+		return nil, fmt.Errorf("generate internal token: %w", err)
+	}
+
+	return &Manager{
+		opts:          opts,
+		internalToken: hex.EncodeToString(tokenBytes[:]),
+		cfg:           cfg,
+		configExists:  exists,
+		mtprotoState:  "unconfigured",
+	}, nil
+}
+
+func (m *Manager) Start(ctx context.Context) error {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
+	if m.store != nil {
+		return nil
+	}
+
+	m.baseCtx, m.cancel = context.WithCancel(ctx)
+	st, err := store.Open(m.cfg.DBPath())
+	if err != nil {
+		return err
+	}
+	m.store = st
+
+	m.webServer = webui.NewServer(m.cfg, m.store, nil, nil, nil, webui.Options{
+		WebDir:        m.opts.WebDir,
+		DesktopApp:    m.opts.DesktopApp,
+		InternalToken: m.internalToken,
+		Controller:    m,
+	})
+
+	// 1. Initialize cloud client & background syncer when configured.
+	m.rebuildCloudAndSync(m.cfg, false)
+
+	// 2. Push snapshot to webServer before starting listeners.
+	m.pushRuntimeToWebServer()
+
+	// 3. Start private desktop loopback server (if desktop app mode).
+	if m.opts.DesktopApp {
+		if err := m.startInternalServer(); err != nil {
+			m.closeResourcesLocked()
+			return err
+		}
+	}
+
+	// 4. Start external listener if Web UI or WebDAV is enabled.
+	strictBind := !m.opts.DesktopApp
+	if err := m.reconcileExternalServer(strictBind); err != nil {
+		m.closeResourcesLocked()
+		return err
+	}
+
+	// 5. Start Telegram MTProto engine (blocking on CLI serve, non-blocking on Desktop app).
+	doneCh := m.restartMTProto(false)
+	if !m.opts.DesktopApp && doneCh != nil {
+		select {
+		case err := <-doneCh:
+			if err != nil {
+				m.closeResourcesLocked()
+				return fmt.Errorf("MTProto 启动失败: %w", err)
+			}
+		case <-ctx.Done():
+			m.closeResourcesLocked()
+			return ctx.Err()
+		}
+	}
+
+	m.emitStateChange()
+	return nil
+}
+
+func (m *Manager) Close() error {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	m.closeResourcesLocked()
+	return nil
+}
+
+func (m *Manager) closeResourcesLocked() {
+	m.mu.Lock()
+	m.closed = true
+	m.tgGen++
+	syncCancel := m.syncCancel
+	m.syncCancel = nil
+	eng := m.engine
+	m.engine = nil
+	m.media = nil
+	intSrv := m.intServer
+	m.intServer = nil
+	extSrv := m.extServer
+	m.extServer = nil
+	m.extConfigListen = ""
+	m.extListening = false
+	st := m.store
+	m.store = nil
+	baseCancel := m.cancel
+	m.cancel = nil
+	m.mu.Unlock()
+
+	if syncCancel != nil {
+		syncCancel()
+	}
+	if baseCancel != nil {
+		baseCancel()
+	}
+	if extSrv != nil {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = extSrv.Shutdown(shutCtx)
+		cancel()
+	}
+	if intSrv != nil {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = intSrv.Shutdown(shutCtx)
+		cancel()
+	}
+	if eng != nil {
+		_ = eng.Close()
+	}
+	if st != nil {
+		_ = st.Close()
+	}
+}
+
+func (m *Manager) Config() *config.Config {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.cfg.Clone()
+}
+
+func (m *Manager) Store() *store.Store {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.store
+}
+
+func (m *Manager) WebServer() *webui.Server {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.webServer
+}
+
+// DesktopEntryURL returns the authenticated bootstrap URL for WebView2.
+func (m *Manager) DesktopEntryURL() string {
+	m.mu.RLock()
+	addr := m.intAddr
+	m.mu.RUnlock()
+	if addr == "" {
+		return ""
+	}
+	return fmt.Sprintf("http://%s/_desktop_auth?t=%s", addr, m.internalToken)
+}
+
+func (m *Manager) InternalOrigin() string {
+	m.mu.RLock()
+	addr := m.intAddr
+	m.mu.RUnlock()
+	if addr == "" {
+		return ""
+	}
+	return "http://" + addr
+}
+
+func (m *Manager) ExternalAddress() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.extAddr
+}
+
+func (m *Manager) WebAssetsLabel() string {
+	if m.webServer == nil {
+		return ""
+	}
+	return m.webServer.WebAssetsLabel()
+}
+
+func (m *Manager) RuntimeStatus() webui.RuntimeStatus {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return webui.RuntimeStatus{
+		MTProtoState:      m.mtprotoState,
+		MTProtoError:      m.mtprotoError,
+		ExternalListening: m.extListening,
+		ExternalAddr:      m.extAddr,
+		ExternalError:     m.extError,
+	}
+}
+
+func (m *Manager) Snapshot() StateSnapshot {
+	m.mu.RLock()
+	snap := StateSnapshot{
+		Config: m.cfg.Clone(),
+		RuntimeStatus: webui.RuntimeStatus{
+			MTProtoState:      m.mtprotoState,
+			MTProtoError:      m.mtprotoError,
+			ExternalListening: m.extListening,
+			ExternalAddr:      m.extAddr,
+			ExternalError:     m.extError,
+		},
+		ConfigExists: m.configExists,
+	}
+	if m.intAddr != "" {
+		snap.InternalURL = "http://" + m.intAddr
+	}
+	m.mu.RUnlock()
+	return snap
+}
+
+func (m *Manager) emitStateChange() {
+	if m.opts.OnStateChange == nil {
+		return
+	}
+	snap := m.Snapshot()
+	m.opts.OnStateChange(snap)
+}
+
+func (m *Manager) pushRuntimeToWebServer() {
+	m.mu.RLock()
+	ws := m.webServer
+	cfg := m.cfg.Clone()
+	cl := m.cloud
+	sy := m.syncer
+	media := m.media
+	m.mu.RUnlock()
+	if ws != nil {
+		ws.UpdateRuntime(cfg, cl, sy, media)
+	}
+}
+
+func (m *Manager) startInternalServer() error {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return fmt.Errorf("bind internal desktop server: %w", err)
+	}
+	srv := &http.Server{
+		Handler:           m.webServer.HandlerWithMode(webui.ModeInternal),
+		ReadHeaderTimeout: 30 * time.Second,
+	}
+	m.mu.Lock()
+	m.intServer = srv
+	m.intAddr = ln.Addr().String()
+	m.mu.Unlock()
+
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("[runtime] 内部桌面服务异常退出: %v", err)
+		}
+	}()
+	log.Printf("[runtime] 桌面内部通道已就绪: http://%s (assets=%s)", ln.Addr().String(), m.webServer.WebAssetsLabel())
+	return nil
+}
+
+func (m *Manager) reconcileExternalServer(strict bool) error {
+	m.mu.Lock()
+	cfg := m.cfg.Clone()
+	wantExternal := cfg.Server.WebUIEnabled() || cfg.Server.WebDAVEnabled()
+	// If already cleanly listening on the same configured address and we still want
+	// external access, keep the live socket open! ModeExternal checks enable_web_ui
+	// and enable_webdav dynamically on every request, avoiding transient Windows
+	// WSAEADDRINUSE errors and keeping active WebDAV/media streams uninterrupted.
+	if wantExternal && m.extServer != nil && m.extListening && m.extConfigListen == cfg.Server.Listen {
+		m.extError = ""
+		addr := m.extAddr
+		m.mu.Unlock()
+		log.Printf("[runtime] 外部服务热更新完成 http://%s (WebUI=%v, WebDAV=%v)",
+			addr, cfg.Server.WebUIEnabled(), cfg.Server.WebDAVEnabled())
+		return nil
+	}
+
+	oldSrv := m.extServer
+	m.extServer = nil
+	m.extConfigListen = ""
+	m.extListening = false
+	m.extAddr = ""
+	m.extError = ""
+	m.mu.Unlock()
+
+	if oldSrv != nil {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = oldSrv.Shutdown(shutCtx)
+		cancel()
+		_ = oldSrv.Close()
+	}
+
+	if !wantExternal {
+		log.Printf("[runtime] 外部 Web UI 与 WebDAV 均已关闭，未监听外部端口")
+		return nil
+	}
+
+	var (
+		ln  net.Listener
+		err error
+	)
+	attempts := 1
+	if oldSrv != nil {
+		attempts = 6
+	}
+	for i := 0; i < attempts; i++ {
+		ln, err = net.Listen("tcp", cfg.Server.Listen)
+		if err == nil {
+			break
+		}
+		if i+1 < attempts {
+			time.Sleep(60 * time.Millisecond)
+		}
+	}
+	if err != nil {
+		m.mu.Lock()
+		m.extListening = false
+		m.extAddr = cfg.Server.Listen
+		m.extError = err.Error()
+		m.mu.Unlock()
+		if strict {
+			return fmt.Errorf("监听地址 %s 失败（端口可能被其他程序占用，如已运行的 tcd-client.exe）: %w", cfg.Server.Listen, err)
+		}
+		log.Printf("[runtime] 外部端口 %s 监听失败: %v", cfg.Server.Listen, err)
+		return nil
+	}
+
+	srv := &http.Server{
+		Handler:           m.webServer.HandlerWithMode(webui.ModeExternal),
+		ReadHeaderTimeout: 30 * time.Second,
+	}
+	m.mu.Lock()
+	m.extServer = srv
+	m.extConfigListen = cfg.Server.Listen
+	m.extListening = true
+	m.extAddr = ln.Addr().String()
+	m.extError = ""
+	m.mu.Unlock()
+
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("[runtime] 外部监听服务异常退出: %v", err)
+		}
+	}()
+	log.Printf("[runtime] 外部服务已监听 http://%s (WebUI=%v, WebDAV=%v)",
+		ln.Addr().String(), cfg.Server.WebUIEnabled(), cfg.Server.WebDAVEnabled())
+	return nil
+}
+
+func resolveCloudProxy(cfg *config.Config) string {
+	if cfg == nil || !cfg.Proxy.CloudProxyEnabled() {
+		return ""
+	}
+	eff, _ := tg.ResolveProxyURL(cfg.Proxy.URL)
+	return eff
+}
+
+func (m *Manager) rebuildCloudAndSync(cfg *config.Config, resetMirror bool) {
+	m.mu.Lock()
+	oldCancel := m.syncCancel
+	m.syncCancel = nil
+	baseCtx := m.baseCtx
+	m.mu.Unlock()
+
+	if oldCancel != nil {
+		oldCancel()
+	}
+
+	if resetMirror && m.store != nil {
+		_ = m.store.ResetSyncState(context.Background())
+		_ = m.store.DeleteKV(context.Background(), "site_config")
+	}
+
+	if !cfg.CloudConfigured() {
+		m.mu.Lock()
+		m.cloud = nil
+		m.syncer = nil
+		m.mu.Unlock()
+		return
+	}
+
+	cl := cloud.NewWithProxy(cfg.Cloud.BaseURL, cfg.Cloud.AdminToken, resolveCloudProxy(cfg))
+	sy := syncer.New(cl, m.store, cfg.Sync.PageSize)
+	syncCtx, syncCancel := context.WithCancel(baseCtx)
+
+	m.mu.Lock()
+	m.cloud = cl
+	m.syncer = sy
+	m.syncCancel = syncCancel
+	m.mu.Unlock()
+
+	go func() {
+		res, err := sy.SyncOnce(syncCtx)
+		if err != nil {
+			if syncCtx.Err() == nil {
+				log.Printf("[sync] 初始同步失败（将在后台重试）: %v", err)
+			}
+		} else {
+			log.Printf("[sync] 同步完成: 应用 %d 条变更 (seq=%d, head=%d, 耗时 %s)",
+				res.AppliedRows, res.LastSeq, res.HeadSeq, res.Elapsed.Round(time.Millisecond))
+		}
+		sy.StartBackground(syncCtx, time.Duration(cfg.Sync.IntervalSeconds)*time.Second)
+	}()
+}
+
+func (m *Manager) restartMTProto(clearSession bool) chan error {
+	m.mu.Lock()
+	m.tgGen++
+	gen := m.tgGen
+	oldEng := m.engine
+	m.engine = nil
+	m.media = nil
+	cfg := m.cfg.Clone()
+	baseCtx := m.baseCtx
+	m.mu.Unlock()
+
+	if oldEng != nil {
+		_ = oldEng.Close()
+	}
+
+	if m.opts.CloudOnly {
+		m.mu.Lock()
+		m.mtprotoState = "disabled"
+		m.mtprotoError = ""
+		m.mu.Unlock()
+		m.pushRuntimeToWebServer()
+		return nil
+	}
+
+	if !cfg.TelegramConfigured() {
+		m.mu.Lock()
+		m.mtprotoState = "unconfigured"
+		m.mtprotoError = ""
+		m.mu.Unlock()
+		m.pushRuntimeToWebServer()
+		return nil
+	}
+
+	if clearSession {
+		_ = os.Remove(cfg.SessionPath())
+	}
+
+	eng, err := tg.NewEngine(cfg, m.store)
+	if err != nil {
+		m.mu.Lock()
+		m.mtprotoState = "error"
+		m.mtprotoError = err.Error()
+		m.mu.Unlock()
+		m.pushRuntimeToWebServer()
+		ch := make(chan error, 1)
+		ch <- err
+		return ch
+	}
+
+	eng.SetOnStorageEvent(func(reason string) {
+		m.mu.RLock()
+		sy := m.syncer
+		bctx := m.baseCtx
+		m.mu.RUnlock()
+		if sy != nil && bctx != nil {
+			sy.TriggerDebounced(bctx, 1500*time.Millisecond, reason)
+		}
+	})
+
+	m.mu.Lock()
+	m.mtprotoState = "connecting"
+	m.mtprotoError = ""
+	m.mu.Unlock()
+	m.pushRuntimeToWebServer()
+
+	doneCh := make(chan error, 1)
+	go func() {
+		err := eng.Start(baseCtx)
+		m.mu.Lock()
+		stale := m.closed || m.tgGen != gen
+		if !stale {
+			if err != nil {
+				m.mtprotoState = "error"
+				m.mtprotoError = err.Error()
+				m.engine = nil
+				m.media = nil
+				log.Printf("[runtime] Telegram MTProto 连接失败: %v", err)
+			} else {
+				m.mtprotoState = "ready"
+				m.mtprotoError = ""
+				m.engine = eng
+				m.media = eng
+				log.Printf("[runtime] Telegram MTProto 已就绪")
+			}
+		}
+		m.mu.Unlock()
+
+		if stale {
+			if err == nil {
+				_ = eng.Close()
+			}
+		} else {
+			m.pushRuntimeToWebServer()
+			m.emitStateChange()
+		}
+
+		doneCh <- err
+		close(doneCh)
+	}()
+
+	return doneCh
+}
+
+func (m *Manager) UpdateConfig(ctx context.Context, next *config.Config) (webui.RuntimeStatus, error) {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
+	old := m.Config()
+	updated := next.Clone()
+	updated.ConfigPath = old.ConfigPath
+	updated.RawDataDir = old.RawDataDir
+	updated.Normalize()
+
+	if err := updated.ValidateServer(); err != nil {
+		return m.RuntimeStatus(), err
+	}
+	if updated.CloudPartiallyFilled() {
+		if err := updated.ValidateCloud(); err != nil {
+			return m.RuntimeStatus(), err
+		}
+	}
+	if updated.TelegramPartiallyFilled() {
+		if err := updated.ValidateTelegram(); err != nil {
+			return m.RuntimeStatus(), err
+		}
+	}
+	if effProxy, _ := tg.ResolveProxyURL(updated.Proxy.URL); effProxy != "" {
+		if _, err := tg.BuildDialer(effProxy); err != nil {
+			return m.RuntimeStatus(), fmt.Errorf("代理地址无效: %w", err)
+		}
+	}
+
+	if err := updated.Save(); err != nil {
+		return m.RuntimeStatus(), fmt.Errorf("保存配置文件失败: %w", err)
+	}
+
+	baseURLChanged := old.Cloud.BaseURL != "" && old.Cloud.BaseURL != updated.Cloud.BaseURL
+	cloudProxyChanged := old.Proxy.URL != updated.Proxy.URL || old.Proxy.CloudProxyEnabled() != updated.Proxy.CloudProxyEnabled()
+	cloudChanged := old.Cloud != updated.Cloud || cloudProxyChanged
+	syncChanged := cloudChanged || old.Sync != updated.Sync
+	botTokenChanged := old.Telegram.BotToken != updated.Telegram.BotToken
+	tgChanged := old.Telegram != updated.Telegram || old.Proxy.URL != updated.Proxy.URL
+	externalChanged := old.Server.Listen != updated.Server.Listen ||
+		old.Server.WebUIEnabled() != updated.Server.WebUIEnabled() ||
+		old.Server.WebDAVEnabled() != updated.Server.WebDAVEnabled()
+
+	m.mu.Lock()
+	m.cfg = updated.Clone()
+	m.configExists = true
+	extCurrentlyListening := m.extListening
+	m.mu.Unlock()
+
+	if syncChanged {
+		m.rebuildCloudAndSync(updated, baseURLChanged)
+	}
+
+	var tgDone chan error
+	if tgChanged {
+		tgDone = m.restartMTProto(botTokenChanged)
+	}
+
+	m.pushRuntimeToWebServer()
+
+	wantExternal := updated.Server.WebUIEnabled() || updated.Server.WebDAVEnabled()
+	if externalChanged || (wantExternal && !extCurrentlyListening) {
+		if err := m.reconcileExternalServer(true); err != nil {
+			m.emitStateChange()
+			return m.RuntimeStatus(), err
+		}
+	}
+
+	// Give fast MTProto connects/errors a short window so immediate feedback appears in the UI.
+	if tgDone != nil {
+		select {
+		case <-tgDone:
+		case <-time.After(4 * time.Second):
+		case <-ctx.Done():
+		}
+	}
+
+	m.emitStateChange()
+	return m.RuntimeStatus(), nil
+}
+
+func (m *Manager) SetWebUIEnabled(ctx context.Context, enabled bool) error {
+	next := m.Config()
+	next.Server.EnableWebUI = config.BoolPtr(enabled)
+	_, err := m.UpdateConfig(ctx, next)
+	return err
+}
+
+func (m *Manager) SetWebDAVEnabled(ctx context.Context, enabled bool) error {
+	next := m.Config()
+	next.Server.EnableWebDAV = config.BoolPtr(enabled)
+	_, err := m.UpdateConfig(ctx, next)
+	return err
+}
+
+func (m *Manager) TriggerSync(ctx context.Context, full bool) (syncer.Result, error) {
+	m.mu.RLock()
+	sy := m.syncer
+	st := m.store
+	m.mu.RUnlock()
+	if sy == nil {
+		return syncer.Result{}, errors.New("请先配置云端地址与管理员密钥")
+	}
+	if full && st != nil {
+		if err := st.ResetSyncState(ctx); err != nil {
+			return syncer.Result{}, err
+		}
+	}
+	return sy.SyncOnce(ctx)
+}
+
+func (m *Manager) TestCloud(ctx context.Context, baseURL, adminToken string) (*webui.TestCloudResult, error) {
+	cl := cloud.NewWithProxy(baseURL, adminToken, resolveCloudProxy(m.Config()))
+	if err := cl.CheckSession(ctx); err != nil {
+		return nil, err
+	}
+	siteCfg, err := cl.GetConfig(ctx, true)
+	if err != nil {
+		return &webui.TestCloudResult{OK: true, Title: "云盘", MaxUploadMiB: 20}, nil
+	}
+	return &webui.TestCloudResult{
+		OK:           true,
+		Title:        siteCfg.Title,
+		Description:  siteCfg.Description,
+		MaxUploadMiB: siteCfg.MaxUploadMiB,
+	}, nil
+}
+
+func (m *Manager) BindChannel(ctx context.Context, chatID int64) (*webui.BindChannelResult, error) {
+	eng, err := m.ensureMTProtoReady(ctx)
+	if err != nil {
+		return nil, err
+	}
+	hash, title, err := eng.BindChannel(ctx, chatID)
+	if err != nil {
+		return nil, err
+	}
+	m.emitStateChange()
+	return &webui.BindChannelResult{
+		ChatID:     chatID,
+		Title:      title,
+		AccessHash: hash,
+	}, nil
+}
+
+func (m *Manager) ensureMTProtoReady(ctx context.Context) (*tg.Engine, error) {
+	m.mu.RLock()
+	eng := m.engine
+	state := m.mtprotoState
+	lastErr := m.mtprotoError
+	cfg := m.cfg.Clone()
+	m.mu.RUnlock()
+
+	if eng != nil {
+		return eng, nil
+	}
+	if !cfg.TelegramConfigured() {
+		return nil, errors.New("请先填写并保存完整的 Telegram MTProto 配置（API ID、API Hash、Bot Token、存储频道 ID）")
+	}
+	if m.opts.CloudOnly {
+		return nil, errors.New("当前以仅云端模式运行，未启用 MTProto")
+	}
+
+	if state == "connecting" {
+		deadline := time.NewTimer(15 * time.Second)
+		ticker := time.NewTicker(200 * time.Millisecond)
+		defer deadline.Stop()
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-deadline.C:
+				return nil, errors.New("等待 Telegram MTProto 连接超时")
+			case <-ticker.C:
+				m.mu.RLock()
+				e := m.engine
+				st := m.mtprotoState
+				le := m.mtprotoError
+				m.mu.RUnlock()
+				if e != nil {
+					return e, nil
+				}
+				if st == "error" {
+					return nil, fmt.Errorf("Telegram MTProto 连接失败: %s", le)
+				}
+			}
+		}
+	}
+
+	// Retry connecting once on demand if previous attempt failed.
+	m.opMu.Lock()
+	doneCh := m.restartMTProto(false)
+	m.opMu.Unlock()
+	if doneCh == nil {
+		if lastErr != "" {
+			return nil, errors.New(lastErr)
+		}
+		return nil, errors.New("无法启动 Telegram MTProto 引擎")
+	}
+	select {
+	case err := <-doneCh:
+		if err != nil {
+			return nil, fmt.Errorf("Telegram MTProto 连接失败: %w", err)
+		}
+		m.mu.RLock()
+		e := m.engine
+		m.mu.RUnlock()
+		if e == nil {
+			return nil, errors.New("Telegram MTProto 引擎未就绪")
+		}
+		return e, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}

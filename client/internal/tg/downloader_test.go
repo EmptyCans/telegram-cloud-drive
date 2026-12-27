@@ -82,3 +82,48 @@ func TestStreamReaderReadSeekAndCache(t *testing.T) {
 		t.Fatalf("expected cache hit (calls=%d), got calls=%d", before, calls.Load())
 	}
 }
+
+func TestStreamReaderConcurrentPipelinedPrefetch(t *testing.T) {
+	// 8 chunks of 512 bytes = 4096 bytes, maxCached=8 -> prefetchAhead=4
+	payload := make([]byte, 4096)
+	for i := range payload {
+		payload[i] = byte(i % 251)
+	}
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+
+	fetch := func(_ context.Context, offset int64, limit int) ([]byte, error) {
+		cur := inFlight.Add(1)
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		defer inFlight.Add(-1)
+		// Small work window so multiple prefetched chunks overlap in flight
+		for i := 0; i < 50000; i++ {
+		}
+		end := offset + int64(limit)
+		if end > int64(len(payload)) {
+			end = int64(len(payload))
+		}
+		out := make([]byte, end-offset)
+		copy(out, payload[offset:end])
+		return out, nil
+	}
+
+	sr := NewStreamReader(context.Background(), int64(len(payload)), 512, 8, fetch)
+	defer sr.Close()
+
+	got, err := io.ReadAll(sr)
+	if err != nil {
+		t.Fatalf("ReadAll failed: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("payload mismatch")
+	}
+	if maxInFlight.Load() > 5 {
+		t.Fatalf("expected bounded prefetch concurrency, got maxInFlight=%d", maxInFlight.Load())
+	}
+}

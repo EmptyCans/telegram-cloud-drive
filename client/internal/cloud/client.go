@@ -6,11 +6,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/net/proxy"
 
 	"github.com/innboom/telegram-cloud-drive/client/internal/store"
 )
@@ -22,9 +26,12 @@ type SiteConfig struct {
 }
 
 type Client struct {
-	baseURL    string
-	adminToken string
-	httpClient *http.Client
+	baseURL     string
+	adminToken  string
+	proxyURL    string
+	transport   *http.Transport
+	httpClient  *http.Client
+	proxyClient *http.Client
 
 	cfgMu       sync.RWMutex
 	cachedCfg   *SiteConfig
@@ -88,15 +95,88 @@ type DeleteResponse struct {
 }
 
 func New(baseURL, adminToken string) *Client {
+	return NewWithProxy(baseURL, adminToken, "")
+}
+
+// NewWithProxy creates a Cloud API client with shared HTTP/2 connection pooling
+// and optional HTTP/SOCKS5 proxy support (bypassed automatically for loopback URLs).
+func NewWithProxy(baseURL, adminToken, proxyURL string) *Client {
+	tr := buildTransport(baseURL, proxyURL)
 	return &Client{
-		baseURL:    baseURL,
-		adminToken: adminToken,
-		httpClient: &http.Client{Timeout: 60 * time.Second},
+		baseURL:     baseURL,
+		adminToken:  adminToken,
+		proxyURL:    strings.TrimSpace(proxyURL),
+		transport:   tr,
+		httpClient:  &http.Client{Transport: tr, Timeout: 60 * time.Second},
+		proxyClient: &http.Client{Transport: tr, Timeout: 5 * time.Minute},
 	}
+}
+
+func isLoopbackBaseURL(baseURL string) bool {
+	u, err := url.Parse(baseURL)
+	if err != nil {
+		return false
+	}
+	host := u.Hostname()
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
+}
+
+func buildTransport(baseURL, proxyURL string) *http.Transport {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.MaxIdleConns = 100
+	tr.MaxIdleConnsPerHost = 16
+	tr.IdleConnTimeout = 90 * time.Second
+	tr.ForceAttemptHTTP2 = true
+
+	p := strings.TrimSpace(proxyURL)
+	if p == "" || strings.EqualFold(p, "direct") || isLoopbackBaseURL(baseURL) {
+		tr.Proxy = nil
+		return tr
+	}
+	u, err := url.Parse(p)
+	if err != nil {
+		tr.Proxy = nil
+		return tr
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https":
+		tr.Proxy = http.ProxyURL(u)
+	case "socks5", "socks5h":
+		baseDialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+		if d, err := proxy.FromURL(u, baseDialer); err == nil {
+			tr.Proxy = nil
+			if cd, ok := d.(proxy.ContextDialer); ok {
+				tr.DialContext = cd.DialContext
+			} else {
+				tr.DialContext = func(_ context.Context, network, addr string) (net.Conn, error) {
+					return d.Dial(network, addr)
+				}
+			}
+		}
+	default:
+		tr.Proxy = nil
+	}
+	return tr
 }
 
 func (c *Client) BaseURL() string {
 	return c.baseURL
+}
+
+func (c *Client) CachedConfig() (*SiteConfig, bool) {
+	c.cfgMu.RLock()
+	defer c.cfgMu.RUnlock()
+	if c.cachedCfg == nil {
+		return nil, false
+	}
+	cp := *c.cachedCfg
+	return &cp, time.Now().Before(c.cachedUntil)
 }
 
 func (c *Client) GetConfig(ctx context.Context, fresh bool) (*SiteConfig, error) {
@@ -148,8 +228,7 @@ func (c *Client) ProxyRequest(w http.ResponseWriter, r *http.Request, body io.Re
 			req.Header.Set(h, v)
 		}
 	}
-	client := &http.Client{Timeout: 5 * time.Minute}
-	resp, err := client.Do(req)
+	resp, err := c.proxyClient.Do(req)
 	if err != nil {
 		return 0, err
 	}
@@ -178,6 +257,19 @@ func (c *Client) Health(ctx context.Context) error {
 	}
 	if out.Status != "ok" {
 		return fmt.Errorf("unexpected health status: %q", out.Status)
+	}
+	return nil
+}
+
+func (c *Client) CheckSession(ctx context.Context) error {
+	var out struct {
+		OK bool `json:"ok"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, "/api/session", nil, &out); err != nil {
+		return err
+	}
+	if !out.OK {
+		return fmt.Errorf("云端管理员认证未通过")
 	}
 	return nil
 }
@@ -236,6 +328,44 @@ func (c *Client) DeleteEntry(ctx context.Context, id string) (*DeleteResponse, e
 		return nil, err
 	}
 	return &out, nil
+}
+
+// FetchEntryMedia downloads a direct (<=20 MiB) entry through the cloud Worker
+// (benefiting from Cloudflare datacenter egress to api.telegram.org).
+func (c *Client) FetchEntryMedia(ctx context.Context, entryID string, preview bool, maxBytes int64) ([]byte, string, error) {
+	suffix := "/download"
+	if preview {
+		suffix = "/preview"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/entries/"+url.PathEscape(entryID)+suffix, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.adminToken)
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, "", &APIError{Status: resp.StatusCode, Message: resp.Status}
+	}
+	limit := maxBytes
+	if limit <= 0 {
+		limit = 21 * 1024 * 1024
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return nil, "", err
+	}
+	if int64(len(data)) > limit {
+		return nil, "", fmt.Errorf("cloud media exceeds max size %d", limit)
+	}
+	ct := resp.Header.Get("Content-Type")
+	if ct == "" {
+		ct = resp.Header.Get("X-File-Mime")
+	}
+	return data, ct, nil
 }
 
 func (c *Client) doJSON(ctx context.Context, method, pathWithQuery string, body any, dst any) error {

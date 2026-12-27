@@ -7,19 +7,19 @@
   <meta name="referrer" content="same-origin">
   <title>云盘</title>
   <link rel="icon" type="image/svg+xml" href="/logo.svg">
-  <link rel="stylesheet" href="/style.css?v=20261227-4">
-  <script type="importmap">{"imports":{"/drive-i18n.js":"/drive-i18n.js?v=20261227-4","/ui-feedback.js":"/ui-feedback.js?v=20261227-4","/entry-format.js":"/entry-format.js?v=20261226-33","/media-preview.js":"/media-preview.js?v=20261226-27","/image-bed.js":"/image-bed.js?v=20261226-6"}}</script>
-  <link rel="modulepreload" href="/drive-i18n.js?v=20261227-4">
+  <link rel="stylesheet" href="/style.css?v=20261227-14">
+  <script type="importmap">{"imports":{"/drive-i18n.js":"/drive-i18n.js?v=20261227-12","/ui-feedback.js":"/ui-feedback.js?v=20261227-4","/entry-format.js":"/entry-format.js?v=20261226-33","/media-preview.js":"/media-preview.js?v=20261226-27","/media-covers.js":"/media-covers.js?v=20261227-7","/image-bed.js":"/image-bed.js?v=20261226-6"}}</script>
+  <link rel="modulepreload" href="/drive-i18n.js?v=20261227-12">
   <link rel="modulepreload" href="/media-preview.js?v=20261226-27">
   <link rel="modulepreload" href="/media-types.js">
-  <link rel="modulepreload" href="/media-covers.js">
+  <link rel="modulepreload" href="/media-covers.js?v=20261227-7">
   <link rel="modulepreload" href="/file-icons.js">
   <link rel="modulepreload" href="/entry-format.js?v=20261226-33">
   <link rel="modulepreload" href="/view-switch.js">
   <link rel="modulepreload" href="/uploads.js">
   <link rel="modulepreload" href="/image-bed.js?v=20261226-6">
   <link rel="modulepreload" href="/ui-feedback.js?v=20261227-4">
-  <script type="module" src="/app.js?v=20261227-4"></script>
+  <script type="module" src="/app.js?v=20261227-14"></script>
 </head>
 <body class="admin-page">
   <header class="site-header">
@@ -138,7 +138,7 @@
         <input id="token" type="password" autocomplete="current-password" placeholder="输入管理员密钥" minlength="8" aria-describedby="token-hint" required>
         <button id="toggle-token-visibility" type="button" class="password-toggle" aria-label="显示密钥" aria-pressed="false" title="显示密钥">
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Z"/><circle cx="12" cy="12" r="2.8"/>
+            <path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Z"/><circle cx="12" cy="12" r="2.8"/><path class="secret-eye-slash" d="m3 3 18 18"/>
           </svg>
         </button>
       </div>
@@ -408,6 +408,408 @@
           </div>
         </div>
       </section>
+    </section>
+    <section id="settings-view" class="settings-shell" aria-labelledby="local-settings-page-title" hidden>
+      <aside class="settings-rail" aria-label="设置导航">
+        <div class="settings-rail-top">
+          <button id="back-from-settings" class="settings-back-btn" type="button">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+            <span class="settings-back-label">返回网盘</span>
+            <kbd class="settings-kbd" aria-hidden="true">Esc</kbd>
+          </button>
+        </div>
+        <div class="settings-rail-heading">
+          <h1 id="local-settings-page-title">客户端设置</h1>
+        </div>
+        <nav class="settings-nav" role="tablist" aria-orientation="vertical" aria-label="设置分类">
+          <button id="settings-tab-cloud" class="settings-nav-item" type="button" role="tab" aria-selected="true" aria-controls="settings-panel-cloud" data-settings-section="cloud">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>
+            <span>云端与同步</span>
+          </button>
+          <button id="settings-tab-telegram" class="settings-nav-item" type="button" role="tab" aria-selected="false" aria-controls="settings-panel-telegram" data-settings-section="telegram">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>
+            <span>Telegram 通道</span>
+            <span id="settings-nav-dot-tg" class="settings-nav-dot" aria-hidden="true" hidden></span>
+          </button>
+          <button id="settings-tab-network" class="settings-nav-item" type="button" role="tab" aria-selected="false" aria-controls="settings-panel-network" data-settings-section="network">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8"/><path d="M11.5 3a17 17 0 0 0 0 18M12.5 3a17 17 0 0 1 0 18"/></svg>
+            <span>网络与加速</span>
+          </button>
+          <button id="settings-tab-services" class="settings-nav-item" type="button" role="tab" aria-selected="false" aria-controls="settings-panel-services" data-settings-section="services">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>
+            <span>本地服务与桌面</span>
+            <span id="settings-nav-dot-ext" class="settings-nav-dot" aria-hidden="true" hidden></span>
+          </button>
+        </nav>
+        <div id="local-config-meta" class="settings-telemetry" aria-label="运行状态">
+          <div class="settings-telemetry-rows">
+            <div class="settings-telemetry-item">
+              <span class="settings-telemetry-name">MTProto</span>
+              <span id="local-status-mtproto" class="settings-telemetry-state is-muted">未配置</span>
+            </div>
+            <div class="settings-telemetry-item">
+              <span class="settings-telemetry-name">存储频道</span>
+              <span id="local-status-channel" class="settings-telemetry-state is-muted">未绑定</span>
+            </div>
+            <div class="settings-telemetry-item">
+              <span class="settings-telemetry-name">外部端口</span>
+              <span id="local-status-external" class="settings-telemetry-state is-muted">已关闭</span>
+            </div>
+          </div>
+          <button id="local-copy-config-path" class="settings-config-file" type="button" title="复制配置文件路径">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><path d="M14 2v6h6"/></svg>
+            <code id="local-config-path">config.toml</code>
+          </button>
+        </div>
+      </aside>
+
+      <div id="settings-canvas" class="settings-canvas">
+        <div class="settings-canvas-inner">
+          <p id="local-onboarding-callout" class="settings-callout is-info" hidden>首次使用请先配置云端地址与管理员密钥，保存后即可自动同步网盘目录；填写 Telegram MTProto 后支持 2 GiB 大文件直传与全速流式播放。</p>
+          <p id="local-runtime-warning" class="settings-callout is-danger" role="alert" hidden></p>
+
+          <form id="local-settings-form" class="settings-form" novalidate>
+            <section id="settings-panel-cloud" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-cloud" data-settings-panel="cloud">
+              <header class="settings-panel-head">
+                <h2>云端与同步</h2>
+                <p>连接你的 Cloudflare Worker 实例，用于目录镜像同步、公开分享与凭证管理。</p>
+              </header>
+
+              <div class="settings-block">
+                <div class="settings-field">
+                  <label class="settings-label" for="local-cloud-base-url">云端地址</label>
+                  <input id="local-cloud-base-url" name="cloud_base_url" type="url" class="mono-input" placeholder="https://your-drive.example.com" autocomplete="off">
+                </div>
+                <div class="settings-field">
+                  <label class="settings-label" for="local-cloud-admin-token">管理员密钥</label>
+                  <div class="settings-input-action">
+                    <div class="settings-secret-field">
+                      <input id="local-cloud-admin-token" name="cloud_admin_token" type="password" placeholder="与云端 ADMIN_TOKEN 一致" autocomplete="off">
+                      <button type="button" class="dialog-secret-toggle" data-secret-toggle="cloud_admin_token" aria-label="显示密钥" title="显示密钥" aria-pressed="false"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/><path class="secret-eye-slash" d="m3 3 18 18"/></svg></button>
+                    </div>
+                    <button type="button" id="local-test-cloud" class="settings-btn">测试连接</button>
+                  </div>
+                  <p id="local-test-cloud-result" class="settings-inline-feedback" hidden></p>
+                </div>
+              </div>
+
+              <div class="settings-section-divider">
+                <h3 class="settings-subhead">目录同步</h3>
+                <div class="settings-list">
+                  <div class="settings-item">
+                    <div class="settings-item-copy">
+                      <label class="settings-item-title" for="local-sync-interval">后台自动同步间隔</label>
+                      <p class="settings-item-desc">定时从云端 D1 增量拉取目录变更（5–3600 秒）</p>
+                    </div>
+                    <div class="settings-item-control">
+                      <label class="settings-unit-box">
+                        <input id="local-sync-interval" class="settings-unit-input" name="sync_interval_seconds" type="number" min="5" max="3600" aria-label="后台同步间隔">
+                        <span class="settings-unit-label">秒</span>
+                      </label>
+                    </div>
+                  </div>
+                  <div class="settings-item">
+                    <div class="settings-item-copy">
+                      <span class="settings-item-title">全量重建本地索引</span>
+                      <p class="settings-item-desc">当本地目录树与云端不一致时，从头全量拉取最新快照</p>
+                    </div>
+                    <div class="settings-item-control">
+                      <button type="button" id="local-full-resync" class="settings-btn">全量重建镜像</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <section id="settings-panel-telegram" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-telegram" data-settings-panel="telegram" hidden>
+              <header class="settings-panel-head">
+                <h2>Telegram 通道</h2>
+                <p>通过独立 Bot B 直连 MTProto 协议，解除网页端 20 MiB 下载与 50 MiB 上传限制。</p>
+              </header>
+
+              <div class="settings-block">
+                <div class="settings-field-pair">
+                  <div class="settings-field">
+                    <label class="settings-label" for="local-tg-api-id">API ID</label>
+                    <input id="local-tg-api-id" name="tg_api_id" type="number" min="0" placeholder="从 my.telegram.org 获取（整数）" autocomplete="off">
+                  </div>
+                  <div class="settings-field">
+                    <label class="settings-label" for="local-tg-api-hash">API Hash</label>
+                    <div class="settings-secret-field">
+                      <input id="local-tg-api-hash" name="tg_api_hash" type="password" placeholder="从 my.telegram.org 获取" autocomplete="off">
+                      <button type="button" class="dialog-secret-toggle" data-secret-toggle="tg_api_hash" aria-label="显示密钥" title="显示密钥" aria-pressed="false"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/><path class="secret-eye-slash" d="m3 3 18 18"/></svg></button>
+                    </div>
+                  </div>
+                </div>
+                <div class="settings-field">
+                  <label class="settings-label" for="local-tg-bot-token">Bot Token</label>
+                  <div class="settings-secret-field">
+                    <input id="local-tg-bot-token" name="tg_bot_token" type="password" placeholder="建议使用独立 Bot B（与云端 Bot A 分开）" autocomplete="off">
+                    <button type="button" class="dialog-secret-toggle" data-secret-toggle="tg_bot_token" aria-label="显示密钥" title="显示密钥" aria-pressed="false"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/><path class="secret-eye-slash" d="m3 3 18 18"/></svg></button>
+                  </div>
+                  <p class="settings-field-hint">需将该 Bot 添加为存储频道管理员（具备发帖与删帖权限）</p>
+                </div>
+                <div class="settings-field">
+                  <label class="settings-label" for="local-tg-chat-id">存储频道 ID</label>
+                  <div class="settings-input-action">
+                    <input id="local-tg-chat-id" name="tg_storage_chat_id" type="text" class="mono-input" placeholder="-1001234567890" autocomplete="off">
+                    <button type="button" id="local-bind-channel" class="settings-btn">绑定频道</button>
+                  </div>
+                  <p id="local-bind-channel-result" class="settings-inline-feedback" hidden></p>
+                </div>
+              </div>
+            </section>
+
+            <section id="settings-panel-network" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-network" data-settings-panel="network" hidden>
+              <header class="settings-panel-head">
+                <h2>网络与加速</h2>
+                <p>配置访问 Telegram 与云端节点的代理路由，并管理本地缩略图与媒体缓存策略。</p>
+              </header>
+
+              <div class="settings-section-divider is-first">
+                <h3 class="settings-subhead">代理出口</h3>
+                <div class="settings-list">
+                  <div class="settings-item">
+                    <div class="settings-item-copy">
+                      <span class="settings-item-title">代理模式</span>
+                      <p id="local-proxy-effective" class="settings-item-desc"></p>
+                    </div>
+                    <div class="settings-item-control">
+                      <div id="local-proxy-mode" class="local-segmented" role="radiogroup" aria-label="代理模式">
+                        <button type="button" data-proxy-mode="auto" aria-pressed="true">自动检测</button>
+                        <button type="button" data-proxy-mode="manual" aria-pressed="false">手动指定</button>
+                        <button type="button" data-proxy-mode="direct" aria-pressed="false">直连</button>
+                      </div>
+                    </div>
+                  </div>
+                  <div id="local-proxy-url-row" class="settings-item is-stacked" hidden>
+                    <label class="settings-label" for="local-proxy-url">代理地址</label>
+                    <input id="local-proxy-url" name="proxy_url" type="text" class="mono-input" placeholder="http://127.0.0.1:7897 或 socks5://127.0.0.1:1080" autocomplete="off">
+                  </div>
+                  <div id="local-proxy-cloud-row" class="settings-item">
+                    <div class="settings-item-copy">
+                      <label class="settings-item-title" for="local-proxy-cloud">云端请求走代理</label>
+                      <p class="settings-item-desc">Cloudflare Worker 同步、管理与云端预览加速同样经上述代理出口</p>
+                    </div>
+                    <div class="settings-item-control">
+                      <label class="settings-switch">
+                        <input id="local-proxy-cloud" type="checkbox" role="switch" name="proxy_cloud">
+                        <span class="settings-switch-track" aria-hidden="true"></span>
+                      </label>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="settings-section-divider">
+                <h3 class="settings-subhead">预览与缓存</h3>
+                <div class="settings-list">
+                  <div class="settings-item">
+                    <div class="settings-item-copy">
+                      <label class="settings-item-title" for="local-prefer-cloud">云端预览加速</label>
+                      <p class="settings-item-desc">≤20 MiB 云端文件优先经 Cloudflare 边缘节点读取，失败自动回退本地 MTProto</p>
+                    </div>
+                    <div class="settings-item-control">
+                      <label class="settings-switch">
+                        <input id="local-prefer-cloud" type="checkbox" role="switch" name="server_prefer_cloud_preview">
+                        <span class="settings-switch-track" aria-hidden="true"></span>
+                      </label>
+                    </div>
+                  </div>
+                  <div class="settings-item">
+                    <div class="settings-item-copy">
+                      <label class="settings-item-title" for="local-cache-limit">本地媒体缓存上限</label>
+                      <p id="local-cache-usage" class="settings-item-desc">暂无本地缓存</p>
+                    </div>
+                    <div class="settings-item-control settings-control-row">
+                      <label class="settings-unit-box">
+                        <input id="local-cache-limit" class="settings-unit-input" name="server_media_cache_max_mib" type="number" min="0" max="4096" aria-label="本地媒体缓存上限">
+                        <span class="settings-unit-label">MiB</span>
+                      </label>
+                      <button type="button" id="local-clear-cache" class="settings-btn">清理缓存</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <section id="settings-panel-services" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-services" data-settings-panel="services" hidden>
+              <header class="settings-panel-head">
+                <h2>本地服务与桌面</h2>
+                <p>独立控制外部浏览器访问与本地 WebDAV 挂载点，定制桌面窗口与传输参数。</p>
+              </header>
+
+              <div class="settings-section-divider is-first">
+                <h3 class="settings-subhead">外部接入服务</h3>
+                <div class="settings-list">
+                  <div class="settings-item">
+                    <div class="settings-item-copy">
+                      <label class="settings-item-title" for="local-enable-webui">外部浏览器 Web UI</label>
+                      <p class="settings-item-desc">允许通过浏览器打开本地管理页面，关闭不影响桌面窗口</p>
+                    </div>
+                    <div class="settings-item-control">
+                      <label class="settings-switch">
+                        <input id="local-enable-webui" type="checkbox" role="switch" name="server_enable_web_ui">
+                        <span class="settings-switch-track" aria-hidden="true"></span>
+                      </label>
+                    </div>
+                  </div>
+                  <div class="settings-item">
+                    <div class="settings-item-copy">
+                      <label class="settings-item-title" for="local-enable-webdav">本地 WebDAV 与流媒体</label>
+                      <p class="settings-item-desc">开启 /dav/ 磁盘挂载与 /stream/ 播放器直链（支持 ≤2 GiB 拖动播放）</p>
+                    </div>
+                    <div class="settings-item-control">
+                      <label class="settings-switch">
+                        <input id="local-enable-webdav" type="checkbox" role="switch" name="server_enable_webdav">
+                        <span class="settings-switch-track" aria-hidden="true"></span>
+                      </label>
+                    </div>
+                  </div>
+                  <div id="local-webdav-preview" class="settings-endpoint-strip" hidden>
+                    <div class="settings-endpoint-meta">
+                      <span class="settings-endpoint-label">WebDAV 挂载地址</span>
+                      <code id="local-settings-webdav-url">http://127.0.0.1:8788/dav/</code>
+                    </div>
+                    <button type="button" id="local-copy-webdav" class="settings-btn">复制地址</button>
+                  </div>
+                  <div class="settings-item">
+                    <div class="settings-item-copy">
+                      <label class="settings-item-title" for="local-server-listen">本地监听地址</label>
+                      <p class="settings-item-desc">外部 Web UI 与 WebDAV 共用的本地绑定端口</p>
+                    </div>
+                    <div class="settings-item-control settings-listen-control">
+                      <input id="local-server-listen" name="server_listen" type="text" class="mono-input" placeholder="127.0.0.1:8788" autocomplete="off">
+                    </div>
+                  </div>
+                  <div class="settings-item is-stacked">
+                    <div class="settings-field-pair">
+                      <div class="settings-field">
+                        <label class="settings-label" for="local-webdav-user">WebDAV 用户名</label>
+                        <input id="local-webdav-user" name="server_webdav_username" type="text" placeholder="用户名（留空免密）" autocomplete="off">
+                      </div>
+                      <div class="settings-field">
+                        <label class="settings-label" for="local-webdav-pass">WebDAV 密码</label>
+                        <div class="settings-secret-field">
+                          <input id="local-webdav-pass" name="server_webdav_password" type="password" placeholder="密码（留空免密）" autocomplete="off">
+                          <button type="button" class="dialog-secret-toggle" data-secret-toggle="server_webdav_password" aria-label="显示密钥" title="显示密钥" aria-pressed="false"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/><path class="secret-eye-slash" d="m3 3 18 18"/></svg></button>
+                        </div>
+                        <div id="local-webdav-clear-row" class="settings-check-inline" hidden>
+                          <label class="dialog-inline-check">
+                            <input type="checkbox" name="server_clear_webdav_password">
+                            <span>清除已保存的 WebDAV 密码</span>
+                          </label>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="settings-section-divider">
+                <h3 class="settings-subhead">桌面与界面</h3>
+                <div class="settings-list">
+                  <div class="settings-item">
+                    <div class="settings-item-copy">
+                      <label class="settings-item-title" for="settings-language-select">界面语言</label>
+                      <p class="settings-item-desc">立即切换桌面窗口界面显示语言</p>
+                    </div>
+                    <div class="settings-item-control settings-lang-control">
+                      <select id="settings-language-select" data-drive-language aria-label="语言">
+                        <option value="zh" lang="zh-CN">中文</option>
+                        <option value="en" lang="en">English</option>
+                        <option value="ko" lang="ko">한국어</option>
+                        <option value="ja" lang="ja">日本語</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="settings-item">
+                    <div class="settings-item-copy">
+                      <label class="settings-item-title" for="local-close-to-tray">关闭时最小化到托盘</label>
+                      <p class="settings-item-desc">点击窗口关闭按钮后保持后台同步与本地服务运行</p>
+                    </div>
+                    <div class="settings-item-control">
+                      <label class="settings-switch">
+                        <input id="local-close-to-tray" type="checkbox" role="switch" name="desktop_close_to_tray">
+                        <span class="settings-switch-track" aria-hidden="true"></span>
+                      </label>
+                    </div>
+                  </div>
+                  <div class="settings-item">
+                    <div class="settings-item-copy">
+                      <label class="settings-item-title" for="local-start-minimized">启动时自动最小化</label>
+                      <p class="settings-item-desc">启动客户端时静默驻留系统托盘，不自动弹出主窗口</p>
+                    </div>
+                    <div class="settings-item-control">
+                      <label class="settings-switch">
+                        <input id="local-start-minimized" type="checkbox" role="switch" name="desktop_start_minimized">
+                        <span class="settings-switch-track" aria-hidden="true"></span>
+                      </label>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="settings-section-divider">
+                <details class="local-advanced-drawer">
+                  <summary>高级性能参数</summary>
+                  <div class="settings-list local-advanced-list">
+                    <div class="settings-item">
+                      <div class="settings-item-copy">
+                        <label class="settings-item-title" for="local-upload-threads">上传并发</label>
+                        <p class="settings-item-desc">大文件 MTProto 分片并发线程（范围 1–8）</p>
+                      </div>
+                      <div class="settings-item-control">
+                        <label class="settings-unit-box">
+                          <input id="local-upload-threads" class="settings-unit-input" name="tg_upload_threads" type="number" min="1" max="8" aria-label="上传并发线程">
+                          <span class="settings-unit-label">线程</span>
+                        </label>
+                      </div>
+                    </div>
+                    <div class="settings-item">
+                      <div class="settings-item-copy">
+                        <label class="settings-item-title" for="local-prefetch-mib">下载预读</label>
+                        <p class="settings-item-desc">流式播放与下载预取窗口（范围 1–32 MiB）</p>
+                      </div>
+                      <div class="settings-item-control">
+                        <label class="settings-unit-box">
+                          <input id="local-prefetch-mib" class="settings-unit-input" name="tg_download_prefetch_mib" type="number" min="1" max="32" aria-label="下载预读窗口">
+                          <span class="settings-unit-label">MiB</span>
+                        </label>
+                      </div>
+                    </div>
+                    <div class="settings-item">
+                      <div class="settings-item-copy">
+                        <label class="settings-item-title" for="local-sync-page-size">同步分页</label>
+                        <p class="settings-item-desc">单次向云端拉取的变更条数（范围 50–1000）</p>
+                      </div>
+                      <div class="settings-item-control">
+                        <label class="settings-unit-box">
+                          <input id="local-sync-page-size" class="settings-unit-input" name="sync_page_size" type="number" min="50" max="1000" aria-label="单页同步条数">
+                          <span class="settings-unit-label">条</span>
+                        </label>
+                      </div>
+                    </div>
+                  </div>
+                </details>
+              </div>
+            </section>
+
+            <p id="local-settings-error" class="ui-modal-error settings-form-error" hidden></p>
+
+            <div id="settings-save-dock" class="settings-save-dock" hidden>
+              <div class="settings-save-dock-lead">
+                <span class="settings-save-dot" aria-hidden="true"></span>
+                <span id="settings-save-dock-label">有未保存的更改</span>
+              </div>
+              <div class="settings-save-dock-actions">
+                <button type="button" id="reset-local-settings" class="settings-dock-reset">还原</button>
+                <button id="save-local-settings" class="primary" type="submit">保存并应用</button>
+              </div>
+            </div>
+          </form>
+        </div>
+      </div>
     </section>
     <p id="notice" role="status" aria-live="polite"></p>
   </main>

@@ -8,7 +8,6 @@ import (
 	"io"
 	"log"
 	"mime"
-	"net/http"
 	"os"
 	"os/signal"
 	"path"
@@ -19,11 +18,10 @@ import (
 
 	"github.com/innboom/telegram-cloud-drive/client/internal/cloud"
 	"github.com/innboom/telegram-cloud-drive/client/internal/config"
-	"github.com/innboom/telegram-cloud-drive/client/internal/dav"
+	"github.com/innboom/telegram-cloud-drive/client/internal/runtime"
 	"github.com/innboom/telegram-cloud-drive/client/internal/store"
 	"github.com/innboom/telegram-cloud-drive/client/internal/syncer"
 	"github.com/innboom/telegram-cloud-drive/client/internal/tg"
-	"github.com/innboom/telegram-cloud-drive/client/internal/webui"
 )
 
 func main() {
@@ -35,7 +33,7 @@ func main() {
 
 func run(args []string) error {
 	rootFlags := flag.NewFlagSet("tcd-client", flag.ContinueOnError)
-	cfgPath := rootFlags.String("config", "config.toml", "配置文件路径")
+	cfgPath := rootFlags.String("config", "", "配置文件路径（默认自动查找同目录或用户配置目录的 config.toml）")
 	rootFlags.Usage = printUsage
 	if err := rootFlags.Parse(args); err != nil {
 		return err
@@ -53,6 +51,13 @@ func run(args []string) error {
 		return nil
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	if cmd == "serve" {
+		return runServe(ctx, *cfgPath, cmdArgs)
+	}
+
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
 		return err
@@ -60,9 +65,6 @@ func run(args []string) error {
 	if err := cfg.EnsureDataDir(); err != nil {
 		return fmt.Errorf("create data dir: %w", err)
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer stop()
 
 	st, err := store.Open(cfg.DBPath())
 	if err != nil {
@@ -87,8 +89,6 @@ func run(args []string) error {
 		return runDownload(ctx, cfg, st, cmdArgs)
 	case "rm":
 		return runRemove(ctx, cfg, st, cmdArgs)
-	case "serve":
-		return runServe(ctx, cfg, st, cmdArgs)
 	default:
 		return fmt.Errorf("未知命令 %q（运行 tcd-client help 查看可用命令）", cmd)
 	}
@@ -112,6 +112,14 @@ func printUsage() {
   rm <网盘路径或ID>                  删除文件（同时尝试用 MTProto 清理频道原消息）`)
 }
 
+func newCloudClient(cfg *config.Config) *cloud.Client {
+	proxyURL := ""
+	if cfg != nil && cfg.Proxy.CloudProxyEnabled() {
+		proxyURL, _ = tg.ResolveProxyURL(cfg.Proxy.URL)
+	}
+	return cloud.NewWithProxy(cfg.Cloud.BaseURL, cfg.Cloud.AdminToken, proxyURL)
+}
+
 func runSync(ctx context.Context, cfg *config.Config, st *store.Store, args []string) error {
 	fs := flag.NewFlagSet("sync", flag.ContinueOnError)
 	full := fs.Bool("full", false, "清空本地镜像后重新全量同步")
@@ -126,7 +134,7 @@ func runSync(ctx context.Context, cfg *config.Config, st *store.Store, args []st
 			return err
 		}
 	}
-	cl := cloud.New(cfg.Cloud.BaseURL, cfg.Cloud.AdminToken)
+	cl := newCloudClient(cfg)
 	sy := syncer.New(cl, st, cfg.Sync.PageSize)
 	res, err := sy.SyncOnce(ctx)
 	if err != nil {
@@ -147,7 +155,7 @@ func runList(ctx context.Context, cfg *config.Config, st *store.Store, args []st
 		if err := cfg.ValidateCloud(); err != nil {
 			return err
 		}
-		cl := cloud.New(cfg.Cloud.BaseURL, cfg.Cloud.AdminToken)
+		cl := newCloudClient(cfg)
 		if _, err := syncer.New(cl, st, cfg.Sync.PageSize).SyncOnce(ctx); err != nil {
 			return err
 		}
@@ -229,7 +237,7 @@ func runMkdir(ctx context.Context, cfg *config.Config, st *store.Store, args []s
 	if err := cfg.ValidateCloud(); err != nil {
 		return err
 	}
-	cl := cloud.New(cfg.Cloud.BaseURL, cfg.Cloud.AdminToken)
+	cl := newCloudClient(cfg)
 	sy := syncer.New(cl, st, cfg.Sync.PageSize)
 	if _, err := sy.SyncOnce(ctx); err != nil {
 		return err
@@ -332,7 +340,7 @@ func runUpload(ctx context.Context, cfg *config.Config, st *store.Store, args []
 	}
 	defer f.Close()
 
-	cl := cloud.New(cfg.Cloud.BaseURL, cfg.Cloud.AdminToken)
+	cl := newCloudClient(cfg)
 	sy := syncer.New(cl, st, cfg.Sync.PageSize)
 	if _, err := sy.SyncOnce(ctx); err != nil {
 		return err
@@ -572,7 +580,7 @@ func runRemove(ctx context.Context, cfg *config.Config, st *store.Store, args []
 	if err := cfg.ValidateCloud(); err != nil {
 		return err
 	}
-	cl := cloud.New(cfg.Cloud.BaseURL, cfg.Cloud.AdminToken)
+	cl := newCloudClient(cfg)
 	sy := syncer.New(cl, st, cfg.Sync.PageSize)
 	if _, err := sy.SyncOnce(ctx); err != nil {
 		return err
@@ -607,7 +615,7 @@ func runRemove(ctx context.Context, cfg *config.Config, st *store.Store, args []
 	return nil
 }
 
-func runServe(ctx context.Context, cfg *config.Config, st *store.Store, args []string) error {
+func runServe(ctx context.Context, cfgPath string, args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	cloudOnly := fs.Bool("cloud-only", false, "不连接 Telegram MTProto（仅启动本地索引同步与只读 Web UI/WebDAV）")
 	listenOverride := fs.String("listen", "", "覆盖配置文件中的监听地址（例如 127.0.0.1:8788）")
@@ -615,76 +623,44 @@ func runServe(ctx context.Context, cfg *config.Config, st *store.Store, args []s
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if err := cfg.ValidateCloud(); err != nil {
+
+	mgr, err := runtime.NewManager(runtime.Options{
+		ConfigPath:     cfgPath,
+		WebDir:         *webDir,
+		DesktopApp:     false,
+		CloudOnly:      *cloudOnly,
+		ListenOverride: *listenOverride,
+	})
+	if err != nil {
 		return err
 	}
-	if *listenOverride != "" {
-		cfg.Server.Listen = *listenOverride
+	if err := mgr.Start(ctx); err != nil {
+		return err
 	}
+	defer mgr.Close()
 
-	cl := cloud.New(cfg.Cloud.BaseURL, cfg.Cloud.AdminToken)
-	sy := syncer.New(cl, st, cfg.Sync.PageSize)
-
-	if res, err := sy.SyncOnce(ctx); err != nil {
-		log.Printf("[serve] 首次同步失败（将继续启动并后台重试）: %v", err)
-	} else {
-		log.Printf("[serve] 启动同步完成: 应用 %d 条变更 (seq=%d, head=%d, 耗时 %s)",
-			res.AppliedRows, res.LastSeq, res.HeadSeq, res.Elapsed.Round(time.Millisecond))
-	}
-	sy.StartBackground(ctx, time.Duration(cfg.Sync.IntervalSeconds)*time.Second)
-
-	var media dav.MediaBackend
-	var engine *tg.Engine
-	if !*cloudOnly {
-		if err := cfg.ValidateTelegram(); err != nil {
-			log.Printf("[serve] Telegram MTProto 配置未完整（%v），以仅索引模式启动", err)
+	cfg := mgr.Config()
+	log.Printf("[serve] 配置文件:     %s", cfg.ConfigPath)
+	log.Printf("[serve] 前端资源来源: %s", mgr.WebAssetsLabel())
+	if addr := mgr.ExternalAddress(); addr != "" {
+		if cfg.Server.WebUIEnabled() {
+			log.Printf("[serve] 本地 Web UI:  http://%s/", addr)
 		} else {
-			eng, err := tg.NewEngine(cfg, st)
-			if err != nil {
-				return err
-			}
-			eng.SetOnStorageEvent(func(reason string) {
-				sy.TriggerDebounced(ctx, 1500*time.Millisecond, reason)
-			})
-			log.Printf("[serve] 正在连接 Telegram MTProto...")
-			if err := eng.Start(ctx); err != nil {
-				return fmt.Errorf("MTProto 启动失败: %w", err)
-			}
-			engine = eng
-			media = eng
-			defer engine.Close()
-			log.Printf("[serve] Telegram MTProto 已就绪")
+			log.Printf("[serve] 本地 Web UI:  已关闭（enable_web_ui = false）")
 		}
-	}
-
-	srv := webui.NewServer(cfg, st, cl, sy, media, webui.Options{WebDir: *webDir})
-	httpServer := &http.Server{
-		Addr:              cfg.Server.Listen,
-		Handler:           srv.Handler(),
-		ReadHeaderTimeout: 30 * time.Second,
-	}
-
-	errCh := make(chan error, 1)
-	go func() {
-		log.Printf("[serve] 前端资源来源: %s", srv.WebAssetsLabel())
-		log.Printf("[serve] 本地 Web UI:   http://%s/", cfg.Server.Listen)
-		log.Printf("[serve] 本地 WebDAV:   http://%s/dav/", cfg.Server.Listen)
-		log.Printf("[serve] 本地流媒体:    http://%s/stream/<entry_id>", cfg.Server.Listen)
-		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			errCh <- err
+		if cfg.Server.WebDAVEnabled() {
+			log.Printf("[serve] 本地 WebDAV:  http://%s/dav/", addr)
+			log.Printf("[serve] 本地流媒体:   http://%s/stream/<entry_id>", addr)
+		} else {
+			log.Printf("[serve] 本地 WebDAV:  已关闭（enable_webdav = false）")
 		}
-		close(errCh)
-	}()
-
-	select {
-	case err := <-errCh:
-		return err
-	case <-ctx.Done():
-		log.Printf("[serve] 收到退出信号，正在优雅关闭...")
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		return httpServer.Shutdown(shutdownCtx)
+	} else {
+		log.Printf("[serve] 外部服务未监听（enable_web_ui 与 enable_webdav 均已关闭）")
 	}
+
+	<-ctx.Done()
+	log.Printf("[serve] 收到退出信号，正在优雅关闭...")
+	return nil
 }
 
 func printEntryRow(e store.Entry) {

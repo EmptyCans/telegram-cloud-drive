@@ -7,6 +7,11 @@ const errorActions = document.getElementById("preview-error-actions");
 const frame = document.querySelector("iframe");
 localizeDrive();
 const embedded = window.parent !== window;
+if (new URLSearchParams(location.search).get("local") === "1") {
+  document.addEventListener("contextmenu", (event) => {
+    if (!event.defaultPrevented) event.preventDefault();
+  });
+}
 const downloadTimeout = AbortSignal.timeout(30000);
 document.body.classList.add(embedded ? "embedded-preview" : "preview-standalone");
 localizeValue(status, () => translate("正在加载预览…"));
@@ -66,7 +71,9 @@ async function loadPreview() {
   const path = code
     ? "/api/share/" + code + "/download"
     : "/api/entries/" + id + "/download";
-  const options = (publicAccess || localMode) ? { credentials: "omit" } : { headers: { Authorization: "Bearer " + token } };
+  const options = publicAccess
+    ? { credentials: "omit" }
+    : (localMode ? { credentials: "same-origin" } : { headers: { Authorization: "Bearer " + token } });
 
   if (localMode && !publicAccess) {
     const headResp = await fetch(path, { ...options, method: "HEAD", priority: "high", signal: downloadTimeout });

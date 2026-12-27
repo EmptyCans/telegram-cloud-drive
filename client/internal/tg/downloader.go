@@ -17,24 +17,27 @@ const (
 	docCacheTTL       = 30 * time.Minute
 )
 
+var ErrNoThumbnail = errors.New("no telegram thumbnail available")
+
 type chunkFetcher func(ctx context.Context, offset int64, limit int) ([]byte, error)
 
 // StreamReader implements io.ReadSeekCloser over aligned chunk fetches with an in-memory LRU cache.
 type StreamReader struct {
-	ctx       context.Context
-	cancel    context.CancelFunc
-	size      int64
-	chunkSize int64
-	maxCached int
-	fetch     chunkFetcher
+	ctx           context.Context
+	cancel        context.CancelFunc
+	size          int64
+	chunkSize     int64
+	maxCached     int
+	prefetchAhead int
+	fetch         chunkFetcher
 
 	offset int64
 	closed bool
 
-	mu        sync.Mutex
-	cache     map[int64][]byte
-	lruOrder  []int64
-	prefetch  map[int64]chan prefetchResult
+	mu       sync.Mutex
+	cache    map[int64][]byte
+	lruOrder []int64
+	prefetch map[int64]chan prefetchResult
 }
 
 type prefetchResult struct {
@@ -49,16 +52,24 @@ func NewStreamReader(ctx context.Context, size int64, chunkSize int64, maxCached
 	if maxCachedChunks < 2 {
 		maxCachedChunks = 8
 	}
+	ahead := maxCachedChunks / 2
+	if ahead < 1 {
+		ahead = 1
+	}
+	if ahead > 4 {
+		ahead = 4
+	}
 	rctx, cancel := context.WithCancel(ctx)
 	return &StreamReader{
-		ctx:       rctx,
-		cancel:    cancel,
-		size:      size,
-		chunkSize: chunkSize,
-		maxCached: maxCachedChunks,
-		fetch:     fetch,
-		cache:     make(map[int64][]byte, maxCachedChunks),
-		prefetch:  make(map[int64]chan prefetchResult),
+		ctx:           rctx,
+		cancel:        cancel,
+		size:          size,
+		chunkSize:     chunkSize,
+		maxCached:     maxCachedChunks,
+		prefetchAhead: ahead,
+		fetch:         fetch,
+		cache:         make(map[int64][]byte, maxCachedChunks),
+		prefetch:      make(map[int64]chan prefetchResult),
 	}
 }
 
@@ -124,9 +135,12 @@ func (r *StreamReader) Read(p []byte) (int, error) {
 	n := copy(p, data[inChunkOffset:])
 	r.offset += int64(n)
 
-	// Trigger background 1-chunk prefetch for smooth sequential reads & media playback.
-	nextIdx := chunkIdx + 1
-	if nextIdx*r.chunkSize < r.size {
+	// Trigger pipelined multi-chunk background prefetch to hide proxy RTT latency.
+	for step := int64(1); step <= int64(r.prefetchAhead); step++ {
+		nextIdx := chunkIdx + step
+		if nextIdx*r.chunkSize >= r.size {
+			break
+		}
 		r.maybePrefetch(nextIdx)
 	}
 
@@ -168,6 +182,9 @@ func (r *StreamReader) maybePrefetch(idx int64) {
 		return
 	}
 	if _, ok := r.prefetch[idx]; ok {
+		return
+	}
+	if len(r.prefetch) >= r.prefetchAhead {
 		return
 	}
 	r.startFetchLocked(idx)
@@ -283,15 +300,163 @@ func (e *Engine) OpenStream(ctx context.Context, chatID int64, messageID int, fa
 	return NewStreamReader(ctx, size, downloadChunkSize, maxCached, fetcher), size, nil
 }
 
+// PrefetchDocuments warms docCache for a batch of message IDs using a single
+// channels.getMessages RPC (up to 100 IDs per request) and coordinates with
+// concurrent resolveDocument calls via docFlight so no duplicate RPCs fire.
+func (e *Engine) PrefetchDocuments(ctx context.Context, chatID int64, messageIDs []int) {
+	if len(messageIDs) == 0 || chatID >= 0 {
+		return
+	}
+	now := time.Now()
+	seen := make(map[int]struct{}, len(messageIDs))
+	var pending []int
+	var keys []string
+	flight := make(chan struct{})
+
+	e.docMu.Lock()
+	for _, mid := range messageIDs {
+		if mid <= 0 {
+			continue
+		}
+		if _, dup := seen[mid]; dup {
+			continue
+		}
+		seen[mid] = struct{}{}
+		key := fmt.Sprintf("%d:%d", chatID, mid)
+		if cached, ok := e.docCache[key]; ok && now.Before(cached.expiresAt) {
+			continue
+		}
+		if _, inFlight := e.docFlight[key]; inFlight {
+			continue
+		}
+		e.docFlight[key] = flight
+		pending = append(pending, mid)
+		keys = append(keys, key)
+	}
+	e.docMu.Unlock()
+
+	if len(pending) == 0 {
+		return
+	}
+	defer func() {
+		e.docMu.Lock()
+		for _, k := range keys {
+			if e.docFlight[k] == flight {
+				delete(e.docFlight, k)
+			}
+		}
+		e.docMu.Unlock()
+		close(flight)
+	}()
+
+	ch, err := e.ResolveChannel(ctx, chatID)
+	if err != nil {
+		return
+	}
+
+	for start := 0; start < len(pending); start += 100 {
+		end := start + 100
+		if end > len(pending) {
+			end = len(pending)
+		}
+		batch := pending[start:end]
+		inputIDs := make([]tg.InputMessageClass, len(batch))
+		for i, id := range batch {
+			inputIDs[i] = &tg.InputMessageID{ID: id}
+		}
+		var res tg.MessagesMessagesClass
+		err := withFloodRetry(ctx, func() error {
+			var gerr error
+			res, gerr = e.API().ChannelsGetMessages(ctx, &tg.ChannelsGetMessagesRequest{
+				Channel: ch,
+				ID:      inputIDs,
+			})
+			return gerr
+		})
+		if err != nil {
+			continue
+		}
+		e.cacheMessagesDocs(chatID, extractMessages(res))
+	}
+}
+
+func extractMessages(res tg.MessagesMessagesClass) []tg.MessageClass {
+	switch m := res.(type) {
+	case *tg.MessagesChannelMessages:
+		return m.Messages
+	case *tg.MessagesMessages:
+		return m.Messages
+	case *tg.MessagesMessagesSlice:
+		return m.Messages
+	default:
+		return nil
+	}
+}
+
+func (e *Engine) cacheMessagesDocs(chatID int64, msgs []tg.MessageClass) map[int]cachedDoc {
+	parsed := make(map[int]cachedDoc, len(msgs))
+	exp := time.Now().Add(docCacheTTL)
+	for _, raw := range msgs {
+		msg, ok := raw.(*tg.Message)
+		if !ok {
+			continue
+		}
+		docMedia, ok := msg.Media.(*tg.MessageMediaDocument)
+		if !ok {
+			continue
+		}
+		doc, ok := docMedia.Document.(*tg.Document)
+		if !ok {
+			continue
+		}
+		thumbType, inlineThumb := pickBestThumb(doc.Thumbs)
+		parsed[msg.ID] = cachedDoc{
+			location: &tg.InputDocumentFileLocation{
+				ID:            doc.ID,
+				AccessHash:    doc.AccessHash,
+				FileReference: doc.FileReference,
+			},
+			dcID:        doc.DCID,
+			size:        doc.Size,
+			thumbSize:   thumbType,
+			inlineThumb: inlineThumb,
+			expiresAt:   exp,
+		}
+	}
+	if len(parsed) > 0 {
+		e.docMu.Lock()
+		if len(e.docCache)+len(parsed) >= 2048 {
+			clear(e.docCache)
+		}
+		for mid, cd := range parsed {
+			e.docCache[fmt.Sprintf("%d:%d", chatID, mid)] = cd
+		}
+		e.docMu.Unlock()
+	}
+	return parsed
+}
+
 func (e *Engine) resolveDocument(ctx context.Context, chatID int64, messageID int, forceRefresh bool) (cachedDoc, error) {
 	cacheKey := fmt.Sprintf("%d:%d", chatID, messageID)
 	if !forceRefresh {
-		e.docMu.RLock()
-		if cached, ok := e.docCache[cacheKey]; ok && time.Now().Before(cached.expiresAt) {
+		for {
+			e.docMu.RLock()
+			if cached, ok := e.docCache[cacheKey]; ok && time.Now().Before(cached.expiresAt) {
+				e.docMu.RUnlock()
+				return cached, nil
+			}
+			flight := e.docFlight[cacheKey]
 			e.docMu.RUnlock()
-			return cached, nil
+			if flight == nil {
+				break
+			}
+			select {
+			case <-flight:
+				// Re-check cache once batch/single flight completes.
+			case <-ctx.Done():
+				return cachedDoc{}, ctx.Err()
+			}
 		}
-		e.docMu.RUnlock()
 	}
 
 	ch, err := e.ResolveChannel(ctx, chatID)
@@ -312,47 +477,150 @@ func (e *Engine) resolveDocument(ctx context.Context, chatID int64, messageID in
 		return cachedDoc{}, fmt.Errorf("channels.getMessages(%d): %w", messageID, err)
 	}
 
-	var msgs []tg.MessageClass
-	switch m := res.(type) {
-	case *tg.MessagesChannelMessages:
-		msgs = m.Messages
-	case *tg.MessagesMessages:
-		msgs = m.Messages
-	case *tg.MessagesMessagesSlice:
-		msgs = m.Messages
-	}
-
-	for _, raw := range msgs {
-		msg, ok := raw.(*tg.Message)
-		if !ok || msg.ID != messageID {
-			continue
-		}
-		docMedia, ok := msg.Media.(*tg.MessageMediaDocument)
-		if !ok {
-			continue
-		}
-		doc, ok := docMedia.Document.(*tg.Document)
-		if !ok {
-			continue
-		}
-		resolved := cachedDoc{
-			location: &tg.InputDocumentFileLocation{
-				ID:            doc.ID,
-				AccessHash:    doc.AccessHash,
-				FileReference: doc.FileReference,
-			},
-			dcID:      doc.DCID,
-			size:      doc.Size,
-			expiresAt: time.Now().Add(docCacheTTL),
-		}
-		e.docMu.Lock()
-		if len(e.docCache) >= 1024 {
-			clear(e.docCache)
-		}
-		e.docCache[cacheKey] = resolved
-		e.docMu.Unlock()
+	parsed := e.cacheMessagesDocs(chatID, extractMessages(res))
+	if resolved, ok := parsed[messageID]; ok {
 		return resolved, nil
 	}
 
 	return cachedDoc{}, fmt.Errorf("Telegram 频道 %d 中未找到消息 %d 对应的文档（可能已被删除）", chatID, messageID)
+}
+
+func pickBestThumb(thumbs []tg.PhotoSizeClass) (thumbType string, inline []byte) {
+	bestScore := -1
+	for _, raw := range thumbs {
+		switch t := raw.(type) {
+		case *tg.PhotoCachedSize:
+			if len(t.Bytes) > 0 && (t.W >= 160 || t.H >= 160) {
+				score := thumbScore(t.Type, t.W, t.H) + 50
+				if score > bestScore {
+					bestScore = score
+					thumbType = t.Type
+					inline = append([]byte(nil), t.Bytes...)
+				}
+			}
+		case *tg.PhotoSize:
+			if t.Type != "" && (t.W >= 160 || t.H >= 160) {
+				score := thumbScore(t.Type, t.W, t.H)
+				if score > bestScore {
+					bestScore = score
+					thumbType = t.Type
+					inline = nil
+				}
+			}
+		case *tg.PhotoSizeProgressive:
+			if t.Type != "" && (t.W >= 160 || t.H >= 160) {
+				score := thumbScore(t.Type, t.W, t.H)
+				if score > bestScore {
+					bestScore = score
+					thumbType = t.Type
+					inline = nil
+				}
+			}
+		}
+	}
+	return thumbType, inline
+}
+
+func thumbScore(typ string, w, h int) int {
+	maxDim := w
+	if h > maxDim {
+		maxDim = h
+	}
+	switch typ {
+	case "m":
+		return 1000 // ~320px, ideal for grid thumbnails
+	case "x":
+		return 900 // ~800px
+	case "s":
+		return 700
+	default:
+		if maxDim >= 240 && maxDim <= 640 {
+			return 950
+		}
+		if maxDim > 640 {
+			return 800
+		}
+		return maxDim
+	}
+}
+
+// FetchThumbnail fetches Telegram's native small JPEG thumbnail for a document
+// (typically 5-30 KiB in 1 RPC) so grid covers load instantly even for large images.
+func (e *Engine) FetchThumbnail(ctx context.Context, chatID int64, messageID int) ([]byte, string, error) {
+	if messageID <= 0 {
+		return nil, "", ErrNoThumbnail
+	}
+	doc, err := e.resolveDocument(ctx, chatID, messageID, false)
+	if err != nil {
+		return nil, "", err
+	}
+	if len(doc.inlineThumb) > 0 {
+		return doc.inlineThumb, "image/jpeg", nil
+	}
+	if doc.thumbSize == "" {
+		return nil, "", ErrNoThumbnail
+	}
+
+	curDoc := doc
+	for attempt := 0; attempt < 2; attempt++ {
+		invoker, err := e.client.FileDC(ctx, curDoc.dcID)
+		if err != nil {
+			return nil, "", fmt.Errorf("connect file DC %d: %w", curDoc.dcID, err)
+		}
+		fileAPI := tg.NewClient(invoker)
+		loc := &tg.InputDocumentFileLocation{
+			ID:            curDoc.location.ID,
+			AccessHash:    curDoc.location.AccessHash,
+			FileReference: curDoc.location.FileReference,
+			ThumbSize:     curDoc.thumbSize,
+		}
+		var out []byte
+		var offset int64
+		var fetchErr error
+		for offset < 2*1024*1024 {
+			var resp tg.UploadFileClass
+			fetchErr = withFloodRetry(ctx, func() error {
+				var gerr error
+				resp, gerr = fileAPI.UploadGetFile(ctx, &tg.UploadGetFileRequest{
+					Precise:  true,
+					Location: loc,
+					Offset:   offset,
+					Limit:    downloadChunkSize,
+				})
+				return gerr
+			})
+			if fetchErr != nil {
+				break
+			}
+			uf, ok := resp.(*tg.UploadFile)
+			if !ok {
+				fetchErr = fmt.Errorf("unexpected thumb response %T", resp)
+				break
+			}
+			out = append(out, uf.Bytes...)
+			if len(uf.Bytes) < downloadChunkSize {
+				break
+			}
+			offset += int64(len(uf.Bytes))
+		}
+		if fetchErr != nil {
+			if attempt == 0 && (tgerr.Is(fetchErr, "FILE_REFERENCE_EXPIRED") || tgerr.Is(fetchErr, "FILE_REFERENCE_INVALID")) {
+				refreshed, rerr := e.resolveDocument(ctx, chatID, messageID, true)
+				if rerr != nil {
+					return nil, "", rerr
+				}
+				curDoc = refreshed
+				if curDoc.thumbSize == "" {
+					return nil, "", ErrNoThumbnail
+				}
+				continue
+			}
+			return nil, "", fetchErr
+		}
+		if len(out) == 0 {
+			return nil, "", ErrNoThumbnail
+		}
+		return out, "image/jpeg", nil
+	}
+	return nil, "", ErrNoThumbnail
 }
