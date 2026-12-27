@@ -434,6 +434,9 @@ func (s *Server) materializeEntryForOpen(ctx context.Context, snap runtimeSnapsh
 	}
 
 	// Stream from MTProto (or fallback to cloud for legacy direct entries).
+	if snap.media == nil {
+		snap = s.waitForMTProtoReady(ctx, snap)
+	}
 	chatID, msgID := resolveEntryChatMsg(snap.cfg, entry)
 	if snap.media != nil && msgID > 0 {
 		stream, _, err := snap.media.OpenStream(ctx, chatID, msgID, entry.FileSize())

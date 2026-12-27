@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	_ "embed"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -20,6 +19,7 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/events"
 
+	"github.com/innboom/telegram-cloud-drive/client/internal/config"
 	"github.com/innboom/telegram-cloud-drive/client/internal/runtime"
 	"github.com/innboom/telegram-cloud-drive/client/internal/sysopen"
 )
@@ -34,6 +34,27 @@ func main() {
 	cloudOnly := flag.Bool("cloud-only", false, "不连接 Telegram MTProto（仅云端同步模式）")
 	flag.Parse()
 	initialDeepLink := sysopen.FindDeepLinkArg(flag.Args())
+	if initialDeepLink == nil {
+		initialDeepLink = sysopen.FindDeepLinkArg(os.Args[1:])
+	}
+
+	// Fast-path handoff to an already-running desktop instance via authenticated
+	// loopback IPC (reliable on Windows where Wails v3's FindWindowW cannot locate
+	// HWND_MESSAGE single-instance windows, and works without ExecJS).
+	if cfgPeek, _, err := config.LoadOrDefault(*cfgPath); err == nil && cfgPeek != nil {
+		cmd := sysopen.DesktopCommand{Action: "focus"}
+		if initialDeepLink != nil {
+			cmd = sysopen.DesktopCommand{
+				Action: "open",
+				ID:     initialDeepLink.ID,
+				Folder: initialDeepLink.Folder,
+				Origin: initialDeepLink.Origin,
+			}
+		}
+		if ok, _ := sysopen.SendCommandToRunning(cfgPeek.DataDir, cmd); ok {
+			return
+		}
+	}
 
 	appCtx, cancelApp := context.WithCancel(context.Background())
 	defer cancelApp()
@@ -135,14 +156,15 @@ func main() {
 				if showMainWindow != nil {
 					showMainWindow()
 				}
-				if dl := sysopen.FindDeepLinkArg(data.Args); dl != nil && mainWin != nil {
-					idJSON, _ := json.Marshal(dl.ID)
-					originJSON, _ := json.Marshal(dl.Origin)
-					js := fmt.Sprintf(
-						`if (typeof window.__tcdHandleDeepLink === "function") { window.__tcdHandleDeepLink(%s, %s); } else { location.hash = "#open/" + encodeURIComponent(%s); }`,
-						string(idJSON), string(originJSON), string(idJSON),
-					)
-					mainWin.ExecJS(js)
+				if dl := sysopen.FindDeepLinkArg(data.Args); dl != nil {
+					if ws := mgr.WebServer(); ws != nil {
+						ws.DispatchDesktopCommand(sysopen.DesktopCommand{
+							Action: "open",
+							ID:     dl.ID,
+							Folder: dl.Folder,
+							Origin: dl.Origin,
+						})
+					}
 				}
 			},
 		},
@@ -152,6 +174,7 @@ func main() {
 			WebviewUserDataPath:           filepath.Join(mgr.Config().DataDir, "webview2"),
 		},
 		OnShutdown: func() {
+			sysopen.RemoveIPCFile(mgr.Config().DataDir, os.Getpid())
 			cancelApp()
 			_ = mgr.Close()
 		},
@@ -172,14 +195,27 @@ func main() {
 		return
 	}
 
+	if err := sysopen.WriteIPCFile(mgr.Config().DataDir, sysopen.IPCInfo{
+		PID:    os.Getpid(),
+		Origin: mgr.InternalOrigin(),
+		Token:  mgr.InternalToken(),
+	}); err != nil {
+		log.Printf("[desktop] 写入进程通信文件失败: %v", err)
+	}
+
 	startHidden := (*minimized || mgr.Config().Desktop.StartMinimized) && initialDeepLink == nil
 	entryURL := mgr.DesktopEntryURL()
 	if initialDeepLink != nil {
-		nextHash := "/#open/" + url.PathEscape(initialDeepLink.ID)
-		if initialDeepLink.Origin != "" {
-			nextHash += "?origin=" + url.QueryEscape(initialDeepLink.Origin)
+		q := url.Values{}
+		q.Set("open", initialDeepLink.ID)
+		if initialDeepLink.Folder != "" {
+			q.Set("folder", initialDeepLink.Folder)
 		}
-		entryURL = mgr.DesktopEntryURLWithNext(nextHash)
+		if initialDeepLink.Origin != "" {
+			q.Set("origin", initialDeepLink.Origin)
+		}
+		entryURL = mgr.DesktopEntryURLWithNext("/?" + q.Encode())
+		log.Printf("[desktop] 收到深链冷启动参数: id=%s folder=%s origin=%s", initialDeepLink.ID, initialDeepLink.Folder, initialDeepLink.Origin)
 	}
 
 	mainWin = app.Window.NewWithOptions(application.WebviewWindowOptions{
@@ -212,7 +248,15 @@ func main() {
 			mainWin.UnMinimise()
 		}
 		mainWin.Show()
+		application.InvokeSync(func() {
+			if hwnd := mainWin.NativeWindow(); hwnd != nil {
+				sysopen.BringWindowToFront(uintptr(hwnd))
+			}
+		})
 		mainWin.Focus()
+	}
+	if ws := mgr.WebServer(); ws != nil {
+		ws.SetDesktopFocusHook(showMainWindow)
 	}
 
 	mainWin.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
@@ -241,7 +285,9 @@ func main() {
 	})
 	trayMenu.Add("打开客户端设置").OnClick(func(_ *application.Context) {
 		showMainWindow()
-		mainWin.ExecJS(`document.getElementById("settings")?.click()`)
+		if ws := mgr.WebServer(); ws != nil {
+			ws.DispatchDesktopCommand(sysopen.DesktopCommand{Action: "settings"})
+		}
 	})
 	trayMenu.Add("重新加载界面").OnClick(func(_ *application.Context) {
 		showMainWindow()
@@ -261,7 +307,9 @@ func main() {
 			}
 			log.Printf("[tray] 手动同步完成: applied=%d seq=%d", res.AppliedRows, res.LastSeq)
 			if mainWin != nil && mainWin.IsVisible() {
-				mainWin.ExecJS(`document.getElementById("local-sync")?.click()`)
+				if ws := mgr.WebServer(); ws != nil {
+					ws.DispatchDesktopCommand(sysopen.DesktopCommand{Action: "sync"})
+				}
 			}
 		}()
 	})

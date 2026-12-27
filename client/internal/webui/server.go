@@ -29,6 +29,7 @@ import (
 	"github.com/innboom/telegram-cloud-drive/client/internal/dav"
 	"github.com/innboom/telegram-cloud-drive/client/internal/store"
 	"github.com/innboom/telegram-cloud-drive/client/internal/syncer"
+	"github.com/innboom/telegram-cloud-drive/client/internal/sysopen"
 	"github.com/innboom/telegram-cloud-drive/client/internal/tg"
 )
 
@@ -130,6 +131,12 @@ type Server struct {
 
 	stMu         sync.Mutex
 	streamTokens map[string]streamToken
+
+	cmdMu          sync.Mutex
+	cmdSubs        map[chan sysopen.DesktopCommand]struct{}
+	pendingCmds    []sysopen.DesktopCommand
+	desktopFocusFn func()
+	cmdClosed      bool
 }
 
 func NewServer(cfg *config.Config, st *store.Store, cl *cloud.Client, sy *syncer.Syncer, media dav.MediaBackend, opts ...Options) *Server {
@@ -283,6 +290,7 @@ func (s *Server) HandlerWithMode(mode HandlerMode) http.Handler {
 	mux.HandleFunc("/api/local/clear-cache", s.handleClearCache(mode))
 	mux.HandleFunc("/api/local/open-entry", s.handleOpenEntry(mode))
 	mux.HandleFunc("/api/local/pick-file", s.handlePickFile(mode))
+	mux.HandleFunc("/api/local/events", s.handleDesktopEvents(mode))
 
 	// Unified public/ frontend pages & static assets
 	fileServer := http.FileServer(http.FS(s.webFS))
@@ -321,6 +329,10 @@ func (s *Server) HandlerWithMode(mode HandlerMode) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/_desktop_auth" {
 				s.handleDesktopAuth(w, r)
+				return
+			}
+			if r.URL.Path == "/_desktop_command" {
+				s.handleDesktopCommand(w, r)
 				return
 			}
 			if strings.HasPrefix(r.URL.Path, "/stream/") {
@@ -397,10 +409,12 @@ func (s *Server) handleDesktopAuth(w http.ResponseWriter, r *http.Request) {
 		SameSite: http.SameSiteLaxMode,
 	})
 	next := "/"
-	if candidate := r.URL.Query().Get("next"); strings.HasPrefix(candidate, "/") && !strings.HasPrefix(candidate, "//") {
+	if candidate := r.URL.Query().Get("next"); strings.HasPrefix(candidate, "/") && !strings.HasPrefix(candidate, "//") && !strings.ContainsAny(candidate, "\r\n") {
 		next = candidate
 	}
-	http.Redirect(w, r, next, http.StatusFound)
+	w.Header().Set("Location", next)
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusFound)
 }
 
 func (s *Server) validDesktopAuth(r *http.Request) bool {
@@ -2071,6 +2085,10 @@ func (s *Server) serveEntryMedia(w http.ResponseWriter, r *http.Request, id stri
 			http.ServeContent(w, r, entry.Name, entry.CreatedTime(), bytes.NewReader(data))
 			return
 		}
+	}
+
+	if snap.media == nil && entry.FileSize() > 0 {
+		snap = s.waitForMTProtoReady(r.Context(), snap)
 	}
 
 	if snap.media == nil && entry.FileSize() > 0 {

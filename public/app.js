@@ -367,6 +367,19 @@ function syncWorkspaceNav(view) {
 }
 
 function parseWorkspaceHash(hash = location.hash) {
+  if (isLocalClient && location.search) {
+    const qs = new URLSearchParams(location.search);
+    const openId = (qs.get("open") || "").trim();
+    if (openId) {
+      return {
+        view: "open",
+        folderId: "",
+        entryId: openId,
+        folder: (qs.get("folder") || "").trim(),
+        origin: (qs.get("origin") || "").trim()
+      };
+    }
+  }
   if (hash === "#links") return { view: "links", folderId: "" };
   if (hash === "#tokens") return { view: "tokens", folderId: "" };
   if (hash === "#settings" && isLocalClient) return { view: "settings", folderId: "" };
@@ -377,7 +390,13 @@ function parseWorkspaceHash(hash = location.hash) {
     try {
       entryId = decodeURIComponent(entryId);
     } catch {}
-    return { view: "open", folderId: "", entryId, origin: qs.get("origin") || "" };
+    return {
+      view: "open",
+      folderId: "",
+      entryId,
+      folder: (qs.get("folder") || "").trim(),
+      origin: (qs.get("origin") || "").trim()
+    };
   }
   const match = /^#folder\/([^/?#]+)/.exec(hash);
   if (!match) return { view: "files", folderId: "" };
@@ -392,10 +411,23 @@ function folderHash(id) {
   return id ? "#folder/" + encodeURIComponent(id) : "";
 }
 
+function cleanWorkspaceSearch() {
+  if (!location.search) return "";
+  const qs = new URLSearchParams(location.search);
+  const hadDeepLink = qs.has("open") || qs.has("folder") || qs.has("origin");
+  if (!hadDeepLink) return location.search;
+  qs.delete("open");
+  qs.delete("folder");
+  qs.delete("origin");
+  const rest = qs.toString();
+  return rest ? "?" + rest : "";
+}
+
 function syncWorkspaceLocation(hash, { replace = false } = {}) {
   const nextHash = hash ? (hash.startsWith("#") ? hash : "#" + hash) : "";
-  if (location.hash === nextHash && (nextHash || !location.href.endsWith("#"))) return;
-  const nextUrl = location.pathname + location.search + nextHash;
+  const nextSearch = cleanWorkspaceSearch();
+  if (location.search === nextSearch && location.hash === nextHash && (nextHash || !location.href.endsWith("#"))) return;
+  const nextUrl = location.pathname + nextSearch + nextHash;
   if (replace) history.replaceState(null, "", nextUrl);
   else history.pushState(null, "", nextUrl);
 }
@@ -442,7 +474,7 @@ async function loggedIn(optimistic = false) {
     } else if (view === "open" && route.entryId) {
       sessionStorage.setItem("cloud-drive-token", token);
       revealManager();
-      await handleLocalDeepLink(route.entryId, route.origin);
+      await handleLocalDeepLink(route.entryId, route.origin, route.folder);
       return;
     } else if (route.folderId) {
       await loadFolderTree();
@@ -1327,7 +1359,7 @@ function openInLocalClient(item) {
   notice(translate("正在唤起本地客户端… 若未弹出，请先启动一次桌面客户端以注册 tcd:// 协议。"), "info");
 }
 
-async function handleLocalDeepLink(entryId, origin = "") {
+async function handleLocalDeepLink(entryId, origin = "", fallbackFolder = "") {
   if (!isLocalClient || !entryId) return;
   if (origin && config.cloudOrigin) {
     const normOrigin = origin.replace(/\/+$/, "");
@@ -1336,6 +1368,9 @@ async function handleLocalDeepLink(entryId, origin = "") {
       notice(translate("当前本地客户端绑定的是 {current}，与网页来源 {source} 不同。", { current: normCloud, source: normOrigin }), "warning");
     }
   }
+  for (const dlg of document.querySelectorAll("dialog[open]")) {
+    dlg.close();
+  }
   setSettingsMode(false);
   lastWorkspaceView = "files";
   $("file-view").hidden = false;
@@ -1343,9 +1378,19 @@ async function handleLocalDeepLink(entryId, origin = "") {
   $("tokens-view").hidden = true;
   syncWorkspaceNav("files");
   try {
-    const { entry } = await api("/api/entries/" + encodeURIComponent(entryId));
+    let { entry } = await api("/api/entries/" + encodeURIComponent(entryId));
+    if (fallbackFolder && (entry.parent_id || "") !== fallbackFolder) {
+      await api("/api/local/sync", { method: "POST" }).catch(() => {});
+      const refreshed = await api("/api/entries/" + encodeURIComponent(entryId)).catch(() => null);
+      if (refreshed?.entry) entry = refreshed.entry;
+    }
     await loadFolderTree();
-    folders = entry.parent_id ? folderPath(entry.parent_id) : [];
+    const targetParentId = entry.parent_id || fallbackFolder || "";
+    if (targetParentId && !folderIndex.has(targetParentId)) {
+      await api("/api/local/sync", { method: "POST" }).catch(() => {});
+      await loadFolderTree();
+    }
+    folders = targetParentId ? folderPath(targetParentId) : [];
     resetFilters();
     syncWorkspaceLocation(folderHash(currentFolder()), { replace: true });
     await refresh(entry.id);
@@ -1366,9 +1411,35 @@ async function handleLocalDeepLink(entryId, origin = "") {
   }
 }
 
-window.__tcdHandleDeepLink = (entryId, origin = "") => {
-  void action(() => handleLocalDeepLink(entryId, origin))();
+window.__tcdHandleDeepLink = (entryId, origin = "", folder = "") => {
+  void action(() => handleLocalDeepLink(entryId, origin, folder))();
 };
+
+let desktopEventSource = null;
+function connectDesktopEvents() {
+  if (!isDesktopApp || desktopEventSource || typeof EventSource !== "function") return;
+  const es = new EventSource("/api/local/events");
+  desktopEventSource = es;
+  es.addEventListener("command", (event) => {
+    let cmd;
+    try {
+      cmd = JSON.parse(event.data);
+    } catch {
+      return;
+    }
+    if (!cmd || !cmd.action) return;
+    if (cmd.action === "open" && cmd.id) {
+      void action(() => handleLocalDeepLink(cmd.id, cmd.origin || "", cmd.folder || ""))();
+    } else if (cmd.action === "settings") {
+      if (!document.body.classList.contains("is-settings-mode")) {
+        navigateWorkspace("settings");
+      }
+    } else if (cmd.action === "sync") {
+      void refreshFilesWithFeedback();
+    }
+  });
+  es.onerror = () => {};
+}
 
 const preview = createMediaPreview($("preview-dialog"), {
   load: (item, type, signal) => api(itemPath(item) + (type.startsWith("image/") ? "/preview" : "/download"), { signal }, "blob"),
@@ -1899,7 +1970,7 @@ async function showWorkspaceView({ fromHistory = false, forceRefresh = false } =
   const route = parseWorkspaceHash();
   const view = route.view;
   if (view === "open" && route.entryId) {
-    await handleLocalDeepLink(route.entryId, route.origin);
+    await handleLocalDeepLink(route.entryId, route.origin, route.folder);
     return;
   }
   if (view === "settings") {
@@ -2457,7 +2528,7 @@ async function refresh(focus = null, folderTree = null) {
   if (focus) {
     const row = Array.from(entries.children).find((entry) => entry.dataset.entryId === focus);
     row?.classList.add("entry-located");
-    row?.scrollIntoView({ block: "nearest" });
+    row?.scrollIntoView({ block: "center" });
     row?.querySelector(".entry-title")?.focus({ preventScroll: true });
   }
   const isEmpty = result.entries.length === 0;
@@ -3779,10 +3850,12 @@ async function bootstrap() {
       $("login").hidden = true;
       setSettingsMode(true);
       syncWorkspaceNav("settings");
+      connectDesktopEvents();
       void refreshLocalSettingsPage();
       return;
     }
-    void action(() => loggedIn(true))();
+    await action(() => loggedIn(true))();
+    connectDesktopEvents();
     return;
   }
   if (token) void action(() => loggedIn(true))();

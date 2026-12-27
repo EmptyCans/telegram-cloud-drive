@@ -1,6 +1,7 @@
 package webui
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -12,11 +13,15 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/innboom/telegram-cloud-drive/client/internal/cloud"
 	"github.com/innboom/telegram-cloud-drive/client/internal/config"
 	"github.com/innboom/telegram-cloud-drive/client/internal/store"
+	"github.com/innboom/telegram-cloud-drive/client/internal/sysopen"
 	"github.com/innboom/telegram-cloud-drive/client/internal/tg"
 )
 
@@ -620,5 +625,201 @@ func TestHeadMediaServedDirectlyFromSQLiteWithoutNetwork(t *testing.T) {
 	}
 	if got.Entry.ID != "head-vid-1" || got.Entry.Name != "sample.mp4" {
 		t.Fatalf("unexpected GET /api/entries/<id> payload: %+v", got.Entry)
+	}
+}
+
+func readSSECommand(t *testing.T, br *bufio.Reader) sysopen.DesktopCommand {
+	t.Helper()
+	var dataLine string
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read SSE failed: %v", err)
+		}
+		line = strings.TrimRight(line, "\r\n")
+		if strings.HasPrefix(line, "data:") {
+			dataLine = strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		}
+		if line == "" && dataLine != "" {
+			var cmd sysopen.DesktopCommand
+			if err := json.Unmarshal([]byte(dataLine), &cmd); err != nil {
+				t.Fatalf("unmarshal SSE command %q: %v", dataLine, err)
+			}
+			return cmd
+		}
+	}
+}
+
+func TestDesktopCommandAndSSEBufferedAndLiveDelivery(t *testing.T) {
+	srv, _, _, intTS, extTS := newDesktopTestServer(t, &fakeOpener{})
+	t.Cleanup(srv.CloseDesktopEvents)
+
+	var focusCalls atomic.Int32
+	srv.SetDesktopFocusHook(func() {
+		focusCalls.Add(1)
+	})
+
+	// 1. Unauthenticated /_desktop_command is rejected.
+	unauthResp, err := http.Post(intTS.URL+"/_desktop_command", "application/json", strings.NewReader(`{"action":"open","id":"e1"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("unauth /_desktop_command = %d, want 403", unauthResp.StatusCode)
+	}
+
+	// 2. External /api/local/events is rejected.
+	extResp, err := http.Get(extTS.URL + "/api/local/events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	extResp.Body.Close()
+	if extResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("external /api/local/events = %d, want 403", extResp.StatusCode)
+	}
+
+	// 3. Authenticated /_desktop_command before SSE connects is buffered and triggers focus.
+	postCmd := func(body string) {
+		req, _ := http.NewRequest(http.MethodPost, intTS.URL+"/_desktop_command", strings.NewReader(body))
+		req.Header.Set("X-Desktop-Token", "desktop-secret-token")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("POST /_desktop_command = %d, want 200", resp.StatusCode)
+		}
+	}
+	postCmd(`{"action":"open","id":"entry-buffered","folder":"dir-1","origin":"https://store.y-kh.space"}`)
+
+	// 4. Connect SSE and verify buffered command arrives immediately.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	sseReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, intTS.URL+"/api/local/events", nil)
+	sseReq.Header.Set("X-Desktop-Token", "desktop-secret-token")
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sseResp.Body.Close()
+	if sseResp.StatusCode != http.StatusOK {
+		t.Fatalf("SSE status = %d, want 200", sseResp.StatusCode)
+	}
+
+	br := bufio.NewReader(sseResp.Body)
+	first := readSSECommand(t, br)
+	if first.Action != "open" || first.ID != "entry-buffered" || first.Folder != "dir-1" {
+		t.Fatalf("unexpected buffered SSE cmd: %+v", first)
+	}
+
+	// 5. Send live command while SSE is connected.
+	postCmd(`{"action":"open","id":"entry-live","folder":"dir-2"}`)
+	second := readSSECommand(t, br)
+	if second.Action != "open" || second.ID != "entry-live" || second.Folder != "dir-2" {
+		t.Fatalf("unexpected live SSE cmd: %+v", second)
+	}
+
+	// Allow async focus goroutine to finish.
+	deadline := time.Now().Add(time.Second)
+	for focusCalls.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if focusCalls.Load() < 2 {
+		t.Fatalf("focusCalls = %d, want >= 2", focusCalls.Load())
+	}
+
+	// 6. Verify /_desktop_auth preserves /?open=... redirect target verbatim.
+	noRedirectClient := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	nextTarget := "/?open=entry-cold&folder=dir-9&origin=https%3A%2F%2Fstore.y-kh.space"
+	authResp, err := noRedirectClient.Get(intTS.URL + "/_desktop_auth?t=desktop-secret-token&next=" + url.QueryEscape(nextTarget))
+	if err != nil {
+		t.Fatal(err)
+	}
+	authResp.Body.Close()
+	if authResp.StatusCode != http.StatusFound {
+		t.Fatalf("_desktop_auth status = %d, want 302", authResp.StatusCode)
+	}
+	if loc := authResp.Header.Get("Location"); loc != nextTarget {
+		t.Fatalf("_desktop_auth Location = %q, want %q", loc, nextTarget)
+	}
+}
+
+type stubConnectingController struct {
+	mu    sync.RWMutex
+	state string
+}
+
+func (c *stubConnectingController) UpdateConfig(_ context.Context, _ *config.Config) (RuntimeStatus, error) {
+	return c.RuntimeStatus(), nil
+}
+func (c *stubConnectingController) TestCloud(_ context.Context, _, _ string) (*TestCloudResult, error) {
+	return nil, errors.New("not implemented")
+}
+func (c *stubConnectingController) BindChannel(_ context.Context, _ int64) (*BindChannelResult, error) {
+	return nil, errors.New("not implemented")
+}
+func (c *stubConnectingController) RuntimeStatus() RuntimeStatus {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return RuntimeStatus{MTProtoState: c.state}
+}
+
+func TestServeEntryMediaWaitsForMTProtoConnecting(t *testing.T) {
+	dir := t.TempDir()
+	cfg, err := config.Default(filepath.Join(dir, "config.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(dir, "data")
+	cfg.Telegram.StorageChatID = -1001234567890
+	if err := cfg.EnsureDataDir(); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	payload := []byte("cold-start-mtproto-video-bytes")
+	media := newMockMedia()
+	media.files[9001] = payload
+	seedEntry(t, st, "cold-vid-1", "asmr.mp4", "video/mp4", int64(len(payload)), "9001", 50)
+
+	ctrl := &stubConnectingController{state: "connecting"}
+	srv := NewServer(cfg, st, nil, nil, nil, Options{
+		DesktopApp:    true,
+		InternalToken: "tok-cold",
+		Controller:    ctrl,
+	})
+	ts := httptest.NewServer(srv.HandlerWithMode(ModeInternal))
+	t.Cleanup(ts.Close)
+
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		srv.UpdateRuntime(cfg, nil, nil, media)
+		ctrl.mu.Lock()
+		ctrl.state = "ready"
+		ctrl.mu.Unlock()
+	}()
+
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/stream/cold-vid-1/asmr.mp4", nil)
+	req.Header.Set("X-Desktop-Token", "tok-cold")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /stream while MTProto connecting status = %d, want 200", resp.StatusCode)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || !bytes.Equal(body, payload) {
+		t.Fatalf("body = %q (err=%v), want %q", string(body), err, string(payload))
 	}
 }

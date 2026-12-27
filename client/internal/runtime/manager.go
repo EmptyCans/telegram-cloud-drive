@@ -180,6 +180,7 @@ func (m *Manager) closeResourcesLocked() {
 	m.media = nil
 	intSrv := m.intServer
 	m.intServer = nil
+	ws := m.webServer
 	extSrv := m.extServer
 	m.extServer = nil
 	m.extConfigListen = ""
@@ -195,6 +196,9 @@ func (m *Manager) closeResourcesLocked() {
 	}
 	if baseCancel != nil {
 		baseCancel()
+	}
+	if ws != nil {
+		ws.CloseDesktopEvents()
 	}
 	if extSrv != nil {
 		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -261,6 +265,10 @@ func (m *Manager) InternalOrigin() string {
 		return ""
 	}
 	return "http://" + addr
+}
+
+func (m *Manager) InternalToken() string {
+	return m.internalToken
 }
 
 func (m *Manager) ExternalAddress() string {
