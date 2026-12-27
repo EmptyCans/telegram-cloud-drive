@@ -29,6 +29,8 @@ flowchart LR
 
 前端采用原生 HTML、CSS 与 JavaScript ES Modules，无 React/Vue 等运行时框架，云端管理端与本地桌面端共用同一套 `public/` 页面资源；仅离线文档与工作簿渲染器通过 `esbuild` 打包输出至 `public/renderers/`。`wrangler.jsonc` 将 `/api/*`、`/s/*`、`/i/*`、`/f/*` 及 `/dav`、`/dav/*` 优先路由给 Worker，其余静态资源直接由 Workers Static Assets 分发。
 
+> 云端网页与本地客户端的逐项能力差异、技术成因及可抹平边界，见根目录 [README.md · 云端网页 vs 本地客户端功能差异](../README.md#云端网页-vs-本地客户端功能差异)。
+
 ### 仓库模块划分
 
 | 路径 | 职责 |
