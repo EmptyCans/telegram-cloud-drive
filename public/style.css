@@ -3598,14 +3598,16 @@ dialog.media-preview[open] {
   background: var(--hover);
   border-color: var(--border-strong);
 }
-.media-rail-actions [data-preview-download] {
+.media-rail-actions [data-preview-download],
+.media-rail-actions [data-preview-client] {
   background: var(--primary);
   border-color: var(--primary);
   color: #ffffff;
   font-weight: 600;
   box-shadow: var(--primary-shadow);
 }
-.media-rail-actions [data-preview-download]:hover:not(:disabled) {
+.media-rail-actions [data-preview-download]:hover:not(:disabled),
+.media-rail-actions [data-preview-client]:hover:not(:disabled) {
   background: var(--primary-hover);
   border-color: var(--primary-hover);
 }

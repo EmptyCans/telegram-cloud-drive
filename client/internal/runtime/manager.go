@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -233,13 +234,23 @@ func (m *Manager) WebServer() *webui.Server {
 
 // DesktopEntryURL returns the authenticated bootstrap URL for WebView2.
 func (m *Manager) DesktopEntryURL() string {
+	return m.DesktopEntryURLWithNext("")
+}
+
+// DesktopEntryURLWithNext returns the authenticated bootstrap URL for WebView2,
+// optionally redirecting to a relative path/hash such as "/#open/<entry_id>".
+func (m *Manager) DesktopEntryURLWithNext(next string) string {
 	m.mu.RLock()
 	addr := m.intAddr
 	m.mu.RUnlock()
 	if addr == "" {
 		return ""
 	}
-	return fmt.Sprintf("http://%s/_desktop_auth?t=%s", addr, m.internalToken)
+	base := fmt.Sprintf("http://%s/_desktop_auth?t=%s", addr, m.internalToken)
+	if strings.HasPrefix(next, "/") && !strings.HasPrefix(next, "//") {
+		return base + "&next=" + url.QueryEscape(next)
+	}
+	return base
 }
 
 func (m *Manager) InternalOrigin() string {

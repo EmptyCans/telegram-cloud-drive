@@ -737,6 +737,9 @@ const messages = new Map([
   ["正在准备上传（总进度 {overall}%）· {name}",["Preparing upload (total {overall}%) · {name}","업로드 준비 중 (전체 {overall}%) · {name}","アップロード準備中（全体 {overall}%）· {name}"]],
   ["正在上传 {percent}%（{detail}）· {name}",["Uploading {percent}% ({detail}) · {name}","업로드 중 {percent}% ({detail}) · {name}","アップロード中 {percent}%（{detail}）· {name}"]],
   ["正在上传 {percent}%（{detail} · 总进度 {overall}%）· {name}",["Uploading {percent}% ({detail} · total {overall}%) · {name}","업로드 중 {percent}% ({detail} · 전체 {overall}%) · {name}","アップロード中 {percent}%（{detail} · 全体 {overall}%）· {name}"]],
+  ["在客户端中打开",["Open in desktop client","데스크톱 클라이언트에서 열기","デスクトップクライアントで開く"]],
+  ["正在唤起本地客户端… 若未弹出，请先启动一次桌面客户端以注册 tcd:// 协议。",["Launching desktop client… If nothing opens, run the desktop client once to register the tcd:// protocol.","로컬 클라이언트를 여는 중… 열리지 않으면 데스크톱 클라이언트를 한 번 실행해 tcd:// 프로토콜을 등록하세요.","ローカルクライアントを起動中… 開かない場合はデスクトップクライアントを一度起動して tcd:// プロトコルを登録してください。"]],
+  ["当前本地客户端绑定的是 {current}，与网页来源 {source} 不同。",["This desktop client is connected to {current}, which differs from {source}.","이 클라이언트는 {source}이(가) 아닌 {current}에 연결되어 있습니다.","このクライアントは {source} ではなく {current} に接続されています。"]],
 ]);
 
 function preferredLanguage() {

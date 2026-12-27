@@ -15,7 +15,7 @@ function writeStorage(key, value) {
   try { localStorage.setItem(key, value); } catch {}
 }
 
-export function createMediaPreview(dialog, { load, download, address, openTab, translate, isLocalMode = () => false, isDesktopApp = () => false }) {
+export function createMediaPreview(dialog, { load, download, address, openTab, openClient = null, translate, isLocalMode = () => false, isDesktopApp = () => false }) {
   const title = dialog.querySelector("h2");
   const details = dialog.querySelector(".media-details");
   const counter = dialog.querySelector(".media-position");
@@ -27,6 +27,7 @@ export function createMediaPreview(dialog, { load, download, address, openTab, t
   const next = dialog.querySelector("[data-next]");
   const openFull = dialog.querySelector("[data-preview-full]");
   const openFullLabel = openFull?.querySelector("span") ?? openFull;
+  const openClientBtn = dialog.querySelector("[data-preview-client]");
   const downloadButton = dialog.querySelector("[data-preview-download]");
   let items = [];
   let index = 0;
@@ -128,6 +129,10 @@ export function createMediaPreview(dialog, { load, download, address, openTab, t
     if (openFullLabel) localizeValue(openFullLabel, () => translate(openActionKey));
     localizeValue(openFull, () => translate(openActionKey), "@aria-label");
     localizeValue(openFull, () => translate(openActionKey), "title");
+    if (openClientBtn) {
+      openClientBtn.hidden = !(clientOnly && typeof openClient === "function");
+      openClientBtn.disabled = false;
+    }
     if (downloadButton) {
       downloadButton.hidden = clientOnly;
       downloadButton.disabled = clientOnly;
@@ -206,6 +211,16 @@ export function createMediaPreview(dialog, { load, download, address, openTab, t
   previous.addEventListener("click", () => show(index - 1));
   next.addEventListener("click", () => show(index + 1));
   dialog.querySelector("[data-preview-close]").addEventListener("click", () => dialog.close());
+  openClientBtn?.addEventListener("click", () => {
+    const selected = items[index];
+    if (!selected || typeof openClient !== "function") return;
+    try {
+      openClient(selected.item);
+    } catch (error) {
+      clearLocalizedValue(status);
+      status.textContent = error.message;
+    }
+  });
   openFull.addEventListener("click", () => {
     if (openFull.disabled) return;
     const desktopApp = Boolean(isDesktopApp());

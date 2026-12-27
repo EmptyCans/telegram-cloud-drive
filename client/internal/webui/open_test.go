@@ -600,4 +600,25 @@ func TestHeadMediaServedDirectlyFromSQLiteWithoutNetwork(t *testing.T) {
 	if cloudCalls != 0 {
 		t.Fatalf("expected 0 cloud calls on HEAD, got %d", cloudCalls)
 	}
+
+	// GET /api/entries/<id> returns entry metadata for deep-link opening.
+	getReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/entries/head-vid-1", nil)
+	getReq.Header.Set("X-Desktop-Token", "tok-head")
+	getResp, err := http.DefaultClient.Do(getReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer getResp.Body.Close()
+	if getResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/entries/head-vid-1 status = %d, want 200", getResp.StatusCode)
+	}
+	var got struct {
+		Entry store.Entry `json:"entry"`
+	}
+	if err := json.NewDecoder(getResp.Body).Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Entry.ID != "head-vid-1" || got.Entry.Name != "sample.mp4" {
+		t.Fatalf("unexpected GET /api/entries/<id> payload: %+v", got.Entry)
+	}
 }

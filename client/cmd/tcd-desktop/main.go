@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	_ "embed"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"log"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,6 +21,7 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/events"
 
 	"github.com/innboom/telegram-cloud-drive/client/internal/runtime"
+	"github.com/innboom/telegram-cloud-drive/client/internal/sysopen"
 )
 
 //go:embed icon.png
@@ -30,6 +33,7 @@ func main() {
 	minimized := flag.Bool("minimized", false, "启动时最小化到系统托盘")
 	cloudOnly := flag.Bool("cloud-only", false, "不连接 Telegram MTProto（仅云端同步模式）")
 	flag.Parse()
+	initialDeepLink := sysopen.FindDeepLinkArg(flag.Args())
 
 	appCtx, cancelApp := context.WithCancel(context.Background())
 	defer cancelApp()
@@ -127,9 +131,18 @@ func main() {
 		Icon:        appIconPNG,
 		SingleInstance: &application.SingleInstanceOptions{
 			UniqueID: "space.ykh.telegram-cloud-drive.desktop",
-			OnSecondInstanceLaunch: func(_ application.SecondInstanceData) {
+			OnSecondInstanceLaunch: func(data application.SecondInstanceData) {
 				if showMainWindow != nil {
 					showMainWindow()
+				}
+				if dl := sysopen.FindDeepLinkArg(data.Args); dl != nil && mainWin != nil {
+					idJSON, _ := json.Marshal(dl.ID)
+					originJSON, _ := json.Marshal(dl.Origin)
+					js := fmt.Sprintf(
+						`if (typeof window.__tcdHandleDeepLink === "function") { window.__tcdHandleDeepLink(%s, %s); } else { location.hash = "#open/" + encodeURIComponent(%s); }`,
+						string(idJSON), string(originJSON), string(idJSON),
+					)
+					mainWin.ExecJS(js)
 				}
 			},
 		},
@@ -147,22 +160,36 @@ func main() {
 	logCloser := setupLogging(mgr.Config().DataDir)
 	defer logCloser.Close()
 
+	if exePath, err := os.Executable(); err == nil && exePath != "" {
+		if err := sysopen.RegisterURLProtocol(sysopen.ProtocolScheme, "URL:Telegram Cloud Drive Protocol", exePath); err != nil {
+			log.Printf("[desktop] 注册 tcd:// 协议失败: %v", err)
+		}
+	}
+
 	if err := mgr.Start(appCtx); err != nil {
 		log.Printf("[desktop] 启动本地服务失败: %v", err)
 		app.Dialog.Error().SetTitle("Telegram Cloud Drive").SetMessage(fmt.Sprintf("启动本地服务失败：%v", err)).Show()
 		return
 	}
 
-	startHidden := *minimized || mgr.Config().Desktop.StartMinimized
+	startHidden := (*minimized || mgr.Config().Desktop.StartMinimized) && initialDeepLink == nil
+	entryURL := mgr.DesktopEntryURL()
+	if initialDeepLink != nil {
+		nextHash := "/#open/" + url.PathEscape(initialDeepLink.ID)
+		if initialDeepLink.Origin != "" {
+			nextHash += "?origin=" + url.QueryEscape(initialDeepLink.Origin)
+		}
+		entryURL = mgr.DesktopEntryURLWithNext(nextHash)
+	}
 
 	mainWin = app.Window.NewWithOptions(application.WebviewWindowOptions{
-		Name:             "main",
-		Title:            "Telegram Cloud Drive",
-		Width:            1240,
-		Height:           820,
-		MinWidth:         900,
-		MinHeight:        600,
-		URL:              mgr.DesktopEntryURL(),
+		Name:                       "main",
+		Title:                      "Telegram Cloud Drive",
+		Width:                      1240,
+		Height:                     820,
+		MinWidth:                   900,
+		MinHeight:                  600,
+		URL:                        entryURL,
 		BackgroundColour:           application.NewRGB(255, 255, 255),
 		Hidden:                     startHidden,
 		DefaultContextMenuDisabled: true,

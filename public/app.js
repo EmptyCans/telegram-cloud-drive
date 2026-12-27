@@ -370,6 +370,15 @@ function parseWorkspaceHash(hash = location.hash) {
   if (hash === "#links") return { view: "links", folderId: "" };
   if (hash === "#tokens") return { view: "tokens", folderId: "" };
   if (hash === "#settings" && isLocalClient) return { view: "settings", folderId: "" };
+  const openMatch = /^#open\/([^/?#]+)(?:\?(.*))?$/.exec(hash);
+  if (openMatch && isLocalClient) {
+    const qs = new URLSearchParams(openMatch[2] || "");
+    let entryId = openMatch[1];
+    try {
+      entryId = decodeURIComponent(entryId);
+    } catch {}
+    return { view: "open", folderId: "", entryId, origin: qs.get("origin") || "" };
+  }
   const match = /^#folder\/([^/?#]+)/.exec(hash);
   if (!match) return { view: "files", folderId: "" };
   try {
@@ -404,17 +413,18 @@ async function loggedIn(optimistic = false) {
       syncWorkspaceNav("settings");
       return;
     }
-    lastWorkspaceView = view;
+    const displayView = view === "open" ? "files" : view;
+    lastWorkspaceView = displayView;
     setSettingsMode(false);
-    $("file-view").hidden = view !== "files";
-    $("links-view").hidden = view !== "links";
-    $("tokens-view").hidden = view !== "tokens";
-    syncWorkspaceNav(view);
+    $("file-view").hidden = displayView !== "files";
+    $("links-view").hidden = displayView !== "links";
+    $("tokens-view").hidden = displayView !== "tokens";
+    syncWorkspaceNav(displayView);
   }
   if (optimistic) {
     $("login").hidden = true;
     const loading = $("session-loading");
-    loading.classList.toggle("is-grid", view === "files" && $("entries").classList.contains("entries-grid"));
+    loading.classList.toggle("is-grid", (view === "files" || view === "open") && $("entries").classList.contains("entries-grid"));
     loading.classList.toggle("is-sidebar-collapsed", $("manager").classList.contains("is-sidebar-collapsed"));
     loading.hidden = false;
   }
@@ -429,6 +439,11 @@ async function loggedIn(optimistic = false) {
         refreshLocalSettingsPage(),
         config.configured?.cloud === false ? Promise.resolve() : loadFolderTree().catch(() => {})
       ]);
+    } else if (view === "open" && route.entryId) {
+      sessionStorage.setItem("cloud-drive-token", token);
+      revealManager();
+      await handleLocalDeepLink(route.entryId, route.origin);
+      return;
     } else if (route.folderId) {
       await loadFolderTree();
       const restored = folderPath(route.folderId);
@@ -1299,11 +1314,68 @@ function openPreviewTab(item) {
   tab.location.replace(address);
 }
 
+function openInLocalClient(item) {
+  const params = new URLSearchParams({ id: item.id, origin: location.origin });
+  if (item.parent_id) params.set("folder", item.parent_id);
+  const deepLink = "tcd://open?" + params.toString();
+  const anchor = document.createElement("a");
+  anchor.href = deepLink;
+  anchor.style.display = "none";
+  document.body.append(anchor);
+  anchor.click();
+  anchor.remove();
+  notice(translate("正在唤起本地客户端… 若未弹出，请先启动一次桌面客户端以注册 tcd:// 协议。"), "info");
+}
+
+async function handleLocalDeepLink(entryId, origin = "") {
+  if (!isLocalClient || !entryId) return;
+  if (origin && config.cloudOrigin) {
+    const normOrigin = origin.replace(/\/+$/, "");
+    const normCloud = String(config.cloudOrigin).replace(/\/+$/, "");
+    if (normOrigin && normCloud && normOrigin !== normCloud) {
+      notice(translate("当前本地客户端绑定的是 {current}，与网页来源 {source} 不同。", { current: normCloud, source: normOrigin }), "warning");
+    }
+  }
+  setSettingsMode(false);
+  lastWorkspaceView = "files";
+  $("file-view").hidden = false;
+  $("links-view").hidden = true;
+  $("tokens-view").hidden = true;
+  syncWorkspaceNav("files");
+  try {
+    const { entry } = await api("/api/entries/" + encodeURIComponent(entryId));
+    await loadFolderTree();
+    folders = entry.parent_id ? folderPath(entry.parent_id) : [];
+    resetFilters();
+    syncWorkspaceLocation(folderHash(currentFolder()), { replace: true });
+    await refresh(entry.id);
+    if (entry.kind === "folder") {
+      await openFolder(entry);
+      return;
+    }
+    const matched = visibleEntries.find((item) => item.id === entry.id) ?? entry;
+    const listForPreview = visibleEntries.some((item) => item.id === matched.id) ? visibleEntries : [matched];
+    void preview(matched, listForPreview);
+  } catch (error) {
+    syncWorkspaceLocation(folderHash(currentFolder()), { replace: true });
+    if (!filesLoaded) {
+      await loadFolderTree().catch(() => {});
+      await refresh().catch(() => {});
+    }
+    notice(error.message, true);
+  }
+}
+
+window.__tcdHandleDeepLink = (entryId, origin = "") => {
+  void action(() => handleLocalDeepLink(entryId, origin))();
+};
+
 const preview = createMediaPreview($("preview-dialog"), {
   load: (item, type, signal) => api(itemPath(item) + (type.startsWith("image/") ? "/preview" : "/download"), { signal }, "blob"),
   download,
   address: previewAddress,
   openTab: openPreviewTab,
+  openClient: openInLocalClient,
   isLocalMode: () => isLocalClient,
   isDesktopApp: () => isDesktopApp,
   translate
@@ -1826,6 +1898,10 @@ async function showWorkspaceView({ fromHistory = false, forceRefresh = false } =
   contextMenu.close(false);
   const route = parseWorkspaceHash();
   const view = route.view;
+  if (view === "open" && route.entryId) {
+    await handleLocalDeepLink(route.entryId, route.origin);
+    return;
+  }
   if (view === "settings") {
     setSettingsMode(true);
     syncWorkspaceNav("settings");

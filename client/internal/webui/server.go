@@ -1356,6 +1356,25 @@ func (s *Server) handleEntryByID(w http.ResponseWriter, r *http.Request) {
 	}
 
 	snap := s.snapshot()
+	if r.Method == http.MethodGet {
+		entry, err := s.store.GetByID(r.Context(), id)
+		if errors.Is(err, store.ErrNotFound) && snap.syncer != nil {
+			if _, serr := snap.syncer.SyncOnce(r.Context()); serr == nil {
+				entry, err = s.store.GetByID(r.Context(), id)
+			}
+		}
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "文件不存在或已被删除")
+			return
+		}
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"entry": entry})
+		return
+	}
+
 	if snap.cloud == nil {
 		writeErr(w, http.StatusServiceUnavailable, "请先在本地客户端设置中配置云端地址与管理员密钥")
 		return
