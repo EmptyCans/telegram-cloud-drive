@@ -12,3 +12,4 @@ client/*.db-*
 client/*.session
 client/bin/
 client/*.exe
+client/internal/webui/embedded_public/

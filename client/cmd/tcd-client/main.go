@@ -611,6 +611,7 @@ func runServe(ctx context.Context, cfg *config.Config, st *store.Store, args []s
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	cloudOnly := fs.Bool("cloud-only", false, "不连接 Telegram MTProto（仅启动本地索引同步与只读 Web UI/WebDAV）")
 	listenOverride := fs.String("listen", "", "覆盖配置文件中的监听地址（例如 127.0.0.1:8788）")
+	webDir := fs.String("web-dir", "", "指定前端静态资源目录（默认自动复用仓库 public/ 目录）")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -656,7 +657,7 @@ func runServe(ctx context.Context, cfg *config.Config, st *store.Store, args []s
 		}
 	}
 
-	srv := webui.NewServer(cfg, st, cl, sy, media)
+	srv := webui.NewServer(cfg, st, cl, sy, media, webui.Options{WebDir: *webDir})
 	httpServer := &http.Server{
 		Addr:              cfg.Server.Listen,
 		Handler:           srv.Handler(),
@@ -665,6 +666,7 @@ func runServe(ctx context.Context, cfg *config.Config, st *store.Store, args []s
 
 	errCh := make(chan error, 1)
 	go func() {
+		log.Printf("[serve] 前端资源来源: %s", srv.WebAssetsLabel())
 		log.Printf("[serve] 本地 Web UI:   http://%s/", cfg.Server.Listen)
 		log.Printf("[serve] 本地 WebDAV:   http://%s/dav/", cfg.Server.Listen)
 		log.Printf("[serve] 本地流媒体:    http://%s/stream/<entry_id>", cfg.Server.Listen)

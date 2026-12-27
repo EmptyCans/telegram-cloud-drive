@@ -15,7 +15,7 @@ function writeStorage(key, value) {
   try { localStorage.setItem(key, value); } catch {}
 }
 
-export function createMediaPreview(dialog, { load, download, address, openTab, translate }) {
+export function createMediaPreview(dialog, { load, download, address, openTab, translate, isLocalMode = () => false }) {
   const title = dialog.querySelector("h2");
   const details = dialog.querySelector(".media-details");
   const counter = dialog.querySelector(".media-position");
@@ -109,7 +109,9 @@ export function createMediaPreview(dialog, { load, download, address, openTab, t
     const controller = new AbortController();
     request = controller;
     const { item, type } = items[index];
-    const clientOnly = isClientOnlyFile(item);
+    const localMode = Boolean(isLocalMode());
+    const clientOnly = !localMode && isClientOnlyFile(item);
+    const largeNonMedia = localMode && Boolean(type) && !/^(audio|video)\//.test(type) && Number(item.size ?? 0) > 20 * 1024 * 1024;
     if (fileMark) fileMark.replaceChildren(fileIcon(item.name, type));
     title.textContent = item.name;
     title.title = item.name;
@@ -118,7 +120,7 @@ export function createMediaPreview(dialog, { load, download, address, openTab, t
     counter.textContent = (index + 1) + " / " + items.length;
     previous.disabled = index === 0;
     next.disabled = index === items.length - 1;
-    openFull.hidden = clientOnly || !type;
+    openFull.hidden = clientOnly || largeNonMedia || !type;
     if (downloadButton) {
       downloadButton.hidden = clientOnly;
       downloadButton.disabled = clientOnly;
@@ -133,6 +135,10 @@ export function createMediaPreview(dialog, { load, download, address, openTab, t
     }
     if (clientOnly) {
       localizeValue(status, () => translate("该文件由本地客户端上传，请使用本地客户端下载或打开。"));
+      return;
+    }
+    if (largeNonMedia) {
+      localizeValue(status, () => translate("文件超过 20 MiB，请下载后用本地软件打开。"));
       return;
     }
     if (!type) {

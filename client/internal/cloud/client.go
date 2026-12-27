@@ -9,15 +9,26 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/innboom/telegram-cloud-drive/client/internal/store"
 )
 
+type SiteConfig struct {
+	Title        string `json:"title"`
+	Description  string `json:"description"`
+	MaxUploadMiB int    `json:"maxUploadMiB"`
+}
+
 type Client struct {
 	baseURL    string
 	adminToken string
 	httpClient *http.Client
+
+	cfgMu       sync.RWMutex
+	cachedCfg   *SiteConfig
+	cachedUntil time.Time
 }
 
 type APIError struct {
@@ -82,6 +93,80 @@ func New(baseURL, adminToken string) *Client {
 		adminToken: adminToken,
 		httpClient: &http.Client{Timeout: 60 * time.Second},
 	}
+}
+
+func (c *Client) BaseURL() string {
+	return c.baseURL
+}
+
+func (c *Client) GetConfig(ctx context.Context, fresh bool) (*SiteConfig, error) {
+	if !fresh {
+		c.cfgMu.RLock()
+		if c.cachedCfg != nil && time.Now().Before(c.cachedUntil) {
+			cp := *c.cachedCfg
+			c.cfgMu.RUnlock()
+			return &cp, nil
+		}
+		c.cfgMu.RUnlock()
+	}
+	var cfg SiteConfig
+	if err := c.doJSON(ctx, http.MethodGet, "/api/config", nil, &cfg); err != nil {
+		return nil, err
+	}
+	if cfg.MaxUploadMiB <= 0 {
+		cfg.MaxUploadMiB = 20
+	}
+	c.cfgMu.Lock()
+	cp := cfg
+	c.cachedCfg = &cp
+	c.cachedUntil = time.Now().Add(20 * time.Second)
+	c.cfgMu.Unlock()
+	return &cfg, nil
+}
+
+func (c *Client) InvalidateConfigCache() {
+	c.cfgMu.Lock()
+	c.cachedCfg = nil
+	c.cachedUntil = time.Time{}
+	c.cfgMu.Unlock()
+}
+
+// ProxyRequest forwards an HTTP request to the cloud Worker with admin Bearer auth.
+// Returns the upstream HTTP status code (0 on transport error).
+func (c *Client) ProxyRequest(w http.ResponseWriter, r *http.Request, body io.Reader, contentLength int64) (int, error) {
+	target := c.baseURL + r.URL.RequestURI()
+	req, err := http.NewRequestWithContext(r.Context(), r.Method, target, body)
+	if err != nil {
+		return 0, err
+	}
+	if contentLength >= 0 {
+		req.ContentLength = contentLength
+	}
+	req.Header.Set("Authorization", "Bearer "+c.adminToken)
+	for _, h := range []string{"Content-Type", "Accept", "Range", "If-None-Match"} {
+		if v := r.Header.Get(h); v != "" {
+			req.Header.Set(h, v)
+		}
+	}
+	client := &http.Client{Timeout: 5 * time.Minute}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+
+	for k, vals := range resp.Header {
+		switch http.CanonicalHeaderKey(k) {
+		case "Connection", "Keep-Alive", "Transfer-Encoding", "Proxy-Authenticate", "Proxy-Authorization", "Te", "Trailer", "Upgrade":
+			continue
+		}
+		for _, v := range vals {
+			w.Header().Add(k, v)
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
+	_, _ = io.Copy(w, resp.Body)
+	return resp.StatusCode, nil
 }
 
 func (c *Client) Health(ctx context.Context) error {

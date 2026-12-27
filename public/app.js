@@ -20,6 +20,13 @@ const MiB = 1024 * 1024;
 const pageSize = 50;
 let token = sessionStorage.getItem("cloud-drive-token") ?? "";
 let config = { title: "云盘", description: "", maxUploadMiB: 20 };
+let isLocalClient = false;
+const publicOrigin = () => config.cloudOrigin || location.origin;
+const isWebRestricted = (item) => !isLocalClient && isClientOnlyFile(item);
+const localStreamAddress = (item) => `${location.origin}/stream/${encodeURIComponent(item.id)}/${encodeURIComponent(item.name)}`;
+const entryDirectImageUrl = (item) => directImageAddress(item, publicOrigin());
+const effectiveUploadLimitMiB = (inImageHost = false) =>
+  (isLocalClient && !inImageHost ? (config.maxLocalUploadMiB || 2000) : config.maxUploadMiB);
 const directoryInput = $("directory-input");
 const addDock = bindAddDock($("admin-add-wrap"), $("admin-add-trigger"), $("admin-add-menu"), {
   translate,
@@ -237,16 +244,27 @@ function localizedButton(source, onClick) {
 }
 
 function updateUploadLimitText() {
-  localizeValue($("admin-upload-limit"), () => translate("单文件上限 {limit} MiB", { limit: config.maxUploadMiB }));
+  const limit = effectiveUploadLimitMiB(isImageHostFolder(currentFolder()));
+  localizeValue($("admin-upload-limit"), () => translate("单文件上限 {limit} MiB", { limit }));
 }
 
 function applyConfig(value) {
   config = value;
+  isLocalClient = Boolean(value.localClient);
   const title = () => value.title === "云盘" ? translate("云盘") : value.title;
   localizeValue($("title"), title);
   $("description").textContent = value.description;
   $("description").hidden = !value.description;
   localizeValue(document.querySelector("title"), title);
+  const localBadge = $("local-mode-badge");
+  if (localBadge) {
+    localBadge.hidden = !isLocalClient;
+    localizeValue(localBadge, () => translate("本地"));
+  }
+  const localSyncBtn = $("local-sync");
+  if (localSyncBtn) localSyncBtn.hidden = !isLocalClient;
+  const logoutBtn = $("logout");
+  if (logoutBtn) logoutBtn.hidden = isLocalClient;
   updateUploadLimitText();
   addDock.setMaxUploadMiB(config.maxUploadMiB);
 }
@@ -426,7 +444,7 @@ function folderImageApiInfo(folder) {
   if (!folder) return null;
   if (!folder.image_host && !isImageHostFolder(folder.parent_id)) return null;
   return {
-    apiUrl: `${location.origin}/api/image/${folder.id}`,
+    apiUrl: `${publicOrigin()}/api/image/${folder.id}`,
     isPublic: Boolean(folder.share_code && !shareExpired(folder)),
     folderName: folder.name
   };
@@ -535,6 +553,7 @@ function setImageConfigOpen(open) {
 }
 
 function updateImageHostToolbar() {
+  updateUploadLimitText();
   const activeId = currentFolder();
   const toggle = $("toggle-image-host");
   const configToggle = $("admin-image-config-toggle");
@@ -747,21 +766,27 @@ function buildEntryContextItems(item, { openPreview = null, onRename = null } = 
     return joinMenuGroups([primaryGroup, ...buildFolderManageGroups(item, { onRename })]);
   }
 
-  const clientOnly = isClientOnlyFile(item);
+  const webRestricted = isWebRestricted(item);
   const inImageHost = isImageHostFolder(item.parent_id);
-  const directUrl = inImageHost ? directImageAddress(item) : null;
+  const directUrl = inImageHost ? entryDirectImageUrl(item) : null;
+  const type = previewType(item);
   const primaryGroup = [];
   const imageGroup = [];
   const shareGroup = [];
   const organizeGroup = [];
   const dangerGroup = [];
 
-  if (clientOnly) {
+  if (webRestricted) {
     if (openPreview) primaryGroup.push(localizedButton("查看说明", openPreview));
   } else {
     if (openPreview) primaryGroup.push(localizedButton("预览", openPreview));
-    if (previewType(item)) primaryGroup.push(localizedButton("在新标签页查看", () => openPreviewTab(item)));
+    if (type) primaryGroup.push(localizedButton("在新标签页查看", () => openPreviewTab(item)));
     primaryGroup.push(localizedButton("下载", () => download(item)));
+    if (isLocalClient && /^(video|audio)\//.test(type ?? "")) {
+      primaryGroup.push(localizedButton("复制流地址", () =>
+        copyLinkText(localStreamAddress(item), (msg) => notice(msg), "已复制流媒体地址")
+      ));
+    }
   }
   if (directUrl) {
     const links = formatImageLinks(directUrl, item.name);
@@ -874,7 +899,12 @@ function refreshFilesWithFeedback() {
     content: onFiles ? [$("entries"), $("empty"), $("folder-tree")] : [$("folder-tree")],
     reveal: () => (onFiles ? [$("entries"), $("folder-tree")] : [$("folder-tree")]),
     revealBlocks: () => (onFiles ? [$("empty")] : []),
-    task: () => (onFiles ? refresh(null, loadFolderTree()) : loadFolderTree()),
+    task: async () => {
+      if (isLocalClient) {
+        await api("/api/local/sync", { method: "POST" }).catch(() => {});
+      }
+      return onFiles ? refresh(null, loadFolderTree()) : loadFolderTree();
+    },
     onSuccess: () => toasts.show(translate("已刷新"), { level: "info", duration: 1600 })
   });
 }
@@ -1133,8 +1163,15 @@ function renameInline(item, title) {
 }
 
 async function download(item) {
-  if (isClientOnlyFile(item)) {
+  if (isWebRestricted(item)) {
     notice("该文件由本地客户端上传，请使用本地客户端下载或打开。", true);
+    return;
+  }
+  if (isLocalClient) {
+    const anchor = document.createElement("a");
+    anchor.href = localStreamAddress(item) + "?download=1";
+    anchor.download = item.name;
+    anchor.click();
     return;
   }
   const blob = await api(itemPath(item) + "/download", {}, "blob");
@@ -1147,6 +1184,12 @@ async function download(item) {
 }
 
 function previewAddress(item) {
+  if (isLocalClient) {
+    const url = new URL("/html-preview", location.origin);
+    url.searchParams.set("id", item.id);
+    url.searchParams.set("local", "1");
+    return url.href;
+  }
   if (item.share_code && !shareExpired(item)) {
     return shareAddress(item);
   }
@@ -1163,7 +1206,7 @@ function openPreviewTab(item) {
   const tab = window.open("about:blank", "_blank");
   if (!tab) throw new Error(translate("浏览器拦截了新标签页，请允许弹出窗口后重试。"));
   tab.opener = null;
-  if (new URL(address).pathname === "/html-preview") tab.sessionStorage.setItem("cloud-drive-token", token);
+  if (!isLocalClient && new URL(address).pathname === "/html-preview") tab.sessionStorage.setItem("cloud-drive-token", token);
   tab.location.replace(address);
 }
 
@@ -1172,6 +1215,7 @@ const preview = createMediaPreview($("preview-dialog"), {
   download,
   address: previewAddress,
   openTab: openPreviewTab,
+  isLocalMode: () => isLocalClient,
   translate
 });
 
@@ -1205,7 +1249,7 @@ function shareStatus(item) {
 }
 
 function shareAddress(item) {
-  return location.origin + "/s/" + item.share_code;
+  return publicOrigin() + "/s/" + item.share_code;
 }
 
 async function copyShare(item) {
@@ -1265,7 +1309,7 @@ function buildLinkContextItems(item) {
     );
     if (item.kind === "folder" && item.image_host) {
       primaryGroup.push(localizedButton("复制 API", () =>
-        copyLinkText(`${location.origin}/api/image/${item.id}`, (msg) => notice(msg), "已复制图床 API 地址")
+        copyLinkText(`${publicOrigin()}/api/image/${item.id}`, (msg) => notice(msg), "已复制图床 API 地址")
       ));
     }
   }
@@ -1356,7 +1400,7 @@ function renderFilteredLinks() {
       menu.append(open);
       if (item.kind === "folder" && item.image_host) {
         menu.append(localizedButton("复制 API", () =>
-          copyLinkText(`${location.origin}/api/image/${item.id}`, (msg) => notice(msg), "已复制图床 API 地址")
+          copyLinkText(`${publicOrigin()}/api/image/${item.id}`, (msg) => notice(msg), "已复制图床 API 地址")
         ));
       }
     }
@@ -1543,7 +1587,11 @@ function buildTokensBlankContextItems() {
 async function refreshTokens(folderTree = null) {
   const sequence = ++tokensListing;
   const endpointEl = $("webdav-endpoint-url");
-  if (endpointEl) endpointEl.textContent = `${location.origin}/dav`;
+  if (endpointEl) endpointEl.textContent = isLocalClient ? (config.localWebdavUrl || `${location.origin}/dav/`) : `${location.origin}/dav`;
+  const hintEl = document.querySelector("#webdav-bar .webdav-hint");
+  if (hintEl && isLocalClient) {
+    localizeValue(hintEl, () => translate("本地全速挂载（支持 ≤2 GiB 读写与播放器拖动）"));
+  }
   const [{ tokens, today_utc: todayUtc }] = await Promise.all([
     api("/api/tokens"),
     folderTree
@@ -1761,7 +1809,7 @@ function updateBatchControls() {
   $("batch-clear").hidden = totalSelected === 0;
   $("batch-clear").disabled = batchBusy;
 
-  const selectedImages = [...selectedBatchMap.values()].filter((item) => Boolean(directImageAddress(item)));
+  const selectedImages = [...selectedBatchMap.values()].filter((item) => Boolean(entryDirectImageUrl(item)));
   $("batch-copy-urls").hidden = $("batch-copy-md").hidden = selectedImages.length === 0;
   $("batch-copy-urls").disabled = $("batch-copy-md").disabled = batchBusy;
   for (const check of checks) check.disabled = batchBusy;
@@ -1836,7 +1884,8 @@ function openMoveDialog(items) {
 
 function renderItem(item, entries) {
   const folder = item.kind === "folder";
-  const clientOnly = isClientOnlyFile(item);
+  const mtprotoFile = isClientOnlyFile(item);
+  const webRestricted = isWebRestricted(item);
   const type = previewType(item);
   const openPreview = () => preview(item, entries);
   const li = document.createElement("li");
@@ -1902,7 +1951,7 @@ function renderItem(item, entries) {
   const tile = document.createElement("span");
   tile.className = "file-tile" + (folder ? " folder-tile" : "");
   tile.setAttribute("aria-hidden", "true");
-  if (!folder && !clientOnly && (type?.startsWith("image/") || type?.startsWith("video/"))) {
+  if (!folder && !webRestricted && !(isLocalClient && Number(item.size ?? 0) > 20 * MiB) && (type?.startsWith("image/") || type?.startsWith("video/"))) {
     tile.dataset.coverType = type;
     tile.dataset.coverSource = itemPath(item) + (type.startsWith("image/") ? "/preview" : "/download");
   }
@@ -1934,10 +1983,15 @@ function renderItem(item, entries) {
   if (shareBadge) statusRow.append(shareBadge);
   const imgBadge = imageHostBadge(item);
   if (imgBadge) statusRow.append(imgBadge);
-  if (clientOnly) {
+  if (webRestricted) {
     const clientBadge = document.createElement("small");
     clientBadge.className = "sharing-badge is-inherited";
     localizeValue(clientBadge, () => translate("客户端大文件"));
+    statusRow.append(clientBadge);
+  } else if (isLocalClient && mtprotoFile) {
+    const clientBadge = document.createElement("small");
+    clientBadge.className = "sharing-badge is-inherited";
+    clientBadge.textContent = "MTProto";
     statusRow.append(clientBadge);
   }
   const tagsRow = document.createElement("div");
@@ -1957,7 +2011,7 @@ function renderItem(item, entries) {
     statsRow.append(size);
   }
   const inImageHost = !folder && isImageHostFolder(item.parent_id);
-  const directUrl = inImageHost ? directImageAddress(item) : null;
+  const directUrl = inImageHost ? entryDirectImageUrl(item) : null;
   if (inImageHost) statsRow.classList.add("is-image-host-stats");
   if (folder && item.referer_allowlist !== null && item.referer_allowlist !== undefined) {
     const refBadge = document.createElement("small");
@@ -2017,7 +2071,7 @@ function renderItem(item, entries) {
       const copyBtn = localizedButton("复制直链", () => copyLinkText(directUrl, (msg) => notice(msg)));
       copyBtn.className = "grid-primary-action";
       actions.append(copyBtn);
-    } else if (clientOnly) {
+    } else if (webRestricted) {
       const detailBtn = localizedButton("客户端打开", openPreview);
       detailBtn.className = "grid-primary-action";
       actions.append(detailBtn);
@@ -2026,8 +2080,13 @@ function renderItem(item, entries) {
       dlBtn.className = "grid-primary-action";
       actions.append(dlBtn);
     }
-    if (!clientOnly) menu.append(localizedButton("预览", openPreview));
+    if (!webRestricted) menu.append(localizedButton("预览", openPreview));
     else menu.append(localizedButton("查看说明", openPreview));
+    if (isLocalClient && !webRestricted && /^(video|audio)\//.test(type ?? "")) {
+      menu.append(localizedButton("复制流地址", () =>
+        copyLinkText(localStreamAddress(item), (msg) => notice(msg), "已复制流媒体地址")
+      ));
+    }
     if (directUrl) {
       menu.append(localizedButton("下载", () => download(item)));
       const links = formatImageLinks(directUrl, item.name);
@@ -2208,7 +2267,7 @@ async function refresh(focus = null, folderTree = null) {
   addDock.close({ reset: true });
   visibleEntries = result.entries;
   const hasViewsColumn = Boolean(currentFolder() && isImageHostFolder(currentFolder())) ||
-    visibleEntries.some((entry) => entry.kind !== "folder" && isImageHostFolder(entry.parent_id) && Boolean(directImageAddress(entry)));
+    visibleEntries.some((entry) => entry.kind !== "folder" && isImageHostFolder(entry.parent_id) && Boolean(entryDirectImageUrl(entry)));
   dropZone.classList.toggle("has-image-views", hasViewsColumn);
   entries.replaceChildren(...visibleEntries.map(item => renderItem(item, visibleEntries)));
   updateBatchControls();
@@ -2301,8 +2360,9 @@ async function uploadItems(items, parent = currentFolder()) {
           file = await compressImageForUpload(file, shouldCompressWebp());
         }
         const position = index++;
-        if (!file.size || file.size > config.maxUploadMiB * MiB) {
-          throw new Error(translate("文件必须大于 0 字节且不超过 {limit} MiB", { limit: config.maxUploadMiB }));
+        const maxLimitMiB = effectiveUploadLimitMiB(inImageHost);
+        if (!file.size || file.size > maxLimitMiB * MiB) {
+          throw new Error(translate("文件必须大于 0 字节且不超过 {limit} MiB", { limit: maxLimitMiB }));
         }
         const target = await ensurePath(path);
         const params = new URLSearchParams({ parent: target, name: file.name });
@@ -2385,14 +2445,14 @@ $("batch-clear")?.addEventListener("click", () => {
   updateBatchControls();
 });
 $("batch-copy-urls")?.addEventListener("click", () => {
-  const urls = [...selectedBatchMap.values()].map(directImageAddress).filter(Boolean);
+  const urls = [...selectedBatchMap.values()].map(entryDirectImageUrl).filter(Boolean);
   if (!urls.length) return;
   void copyLinkText(urls.join("\n"), (msg) => notice(msg), "已复制全部图片直链");
 });
 $("batch-copy-md")?.addEventListener("click", () => {
   const mds = [...selectedBatchMap.values()]
     .map((item) => {
-      const url = directImageAddress(item);
+      const url = entryDirectImageUrl(item);
       return url ? formatImageLinks(url, item.name).markdown : null;
     })
     .filter(Boolean);
@@ -2899,6 +2959,24 @@ async function goRoot() {
   await showWorkspaceView({ forceRefresh: true });
 }
 
-api("/api/config").then(applyConfig).catch(() => {});
-if (token) action(() => loggedIn(true))();
-else $("login").hidden = false;
+$("local-sync")?.addEventListener("click", () => void refreshFilesWithFeedback());
+document.querySelector(".brand-link")?.addEventListener("click", (event) => {
+  if (!isLocalClient) return;
+  event.preventDefault();
+  void goRoot();
+});
+
+async function bootstrap() {
+  try {
+    const cfg = await api("/api/config");
+    applyConfig(cfg);
+  } catch {}
+  if (isLocalClient) {
+    token = "local";
+    void action(() => loggedIn(true))();
+    return;
+  }
+  if (token) void action(() => loggedIn(true))();
+  else $("login").hidden = false;
+}
+void bootstrap();

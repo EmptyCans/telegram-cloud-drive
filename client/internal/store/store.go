@@ -404,6 +404,220 @@ func (s *Store) Search(ctx context.Context, query string, limit int) ([]Entry, e
 	return out, rows.Err()
 }
 
+var extensionGroups = map[string][]string{
+	"document": {"doc", "docx", "odt", "rtf", "txt", "md"},
+	"sheet":    {"xls", "xlsx", "ods", "csv", "tsv"},
+	"slides":   {"ppt", "pptx", "odp", "key"},
+	"archive":  {"zip", "rar", "7z", "tar", "gz", "bz2", "xz"},
+	"code":     {"html", "htm", "css", "js", "ts", "json", "xml", "yaml", "yml", "py", "go", "sh", "sql"},
+	"app":      {"exe", "msi", "apk", "dmg", "pkg"},
+	"image":    {"jpg", "jpeg", "png", "gif", "webp", "avif", "svg", "bmp", "tif", "tiff", "heic", "ico", "psd"},
+	"video":    {"mp4", "m4v", "mov", "webm", "ogv", "avi", "mkv", "wmv", "flv", "mpeg", "mpg"},
+	"audio":    {"mp3", "wav", "m4a", "aac", "ogg", "opus", "flac", "weba", "wma", "aiff", "mid", "midi"},
+}
+
+var entrySortSQL = map[string]string{
+	"name-asc":     "name COLLATE NOCASE ASC",
+	"name-desc":    "name COLLATE NOCASE DESC",
+	"size-asc":     "size ASC, name COLLATE NOCASE ASC",
+	"size-desc":    "size DESC, name COLLATE NOCASE ASC",
+	"created-asc":  "created_at ASC",
+	"created-desc": "created_at DESC",
+	"views-desc":   "(image_code IS NULL) ASC, created_at DESC, name COLLATE NOCASE ASC",
+	"views-asc":    "(image_code IS NULL) ASC, created_at ASC, name COLLATE NOCASE ASC",
+}
+
+type QueryOptions struct {
+	ParentID  *string
+	Query     string
+	Tag       string
+	Type      string
+	Recursive bool
+	Sort      string
+	Offset    int
+	Limit     int
+	FocusID   string
+}
+
+type QueryResult struct {
+	Entries []Entry
+	HasMore bool
+	Offset  int
+}
+
+// QueryEntries mirrors Cloudflare Worker GET /api/entries against local SQLite.
+func (s *Store) QueryEntries(ctx context.Context, opt QueryOptions) (QueryResult, error) {
+	q := strings.TrimSpace(opt.Query)
+	if len(q) > 120 {
+		q = q[:120]
+	}
+	tag := strings.TrimSpace(opt.Tag)
+	if len(tag) > 24 {
+		tag = tag[:24]
+	}
+	limit := opt.Limit
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	offset := opt.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	if offset > 1000000 {
+		offset = 1000000
+	}
+
+	typeSQL, typeVals := buildTypeFilter(opt.Type)
+	hasCriteria := q != "" || tag != "" || typeSQL != "1"
+	recursive := opt.Recursive && hasCriteria
+	orderSQL := entrySortSQL[opt.Sort]
+	if orderSQL == "" {
+		orderSQL = entrySortSQL["created-desc"]
+	}
+
+	var ctePrefix string
+	conditions := []string{"deleted_at IS NULL"}
+	var params []any
+
+	if recursive && opt.ParentID != nil && *opt.ParentID != "" {
+		ctePrefix = `WITH RECURSIVE scope_folders(id) AS (
+			SELECT id FROM entries WHERE id = ? AND kind = 'folder' AND deleted_at IS NULL
+			UNION
+			SELECT e.id FROM entries e JOIN scope_folders s ON e.parent_id = s.id
+			WHERE e.kind = 'folder' AND e.deleted_at IS NULL
+		) `
+		params = append(params, *opt.ParentID)
+		conditions = append(conditions, "parent_id IN (SELECT id FROM scope_folders)")
+	} else if !recursive {
+		if opt.ParentID == nil || *opt.ParentID == "" {
+			conditions = append(conditions, "parent_id IS NULL")
+		} else {
+			conditions = append(conditions, "parent_id = ?")
+			params = append(params, *opt.ParentID)
+		}
+	}
+	if q != "" {
+		conditions = append(conditions, "instr(lower(name), lower(?)) > 0")
+		params = append(params, q)
+	}
+	if tag != "" {
+		conditions = append(conditions, "EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)")
+		params = append(params, tag)
+	}
+	if typeSQL != "1" {
+		conditions = append(conditions, typeSQL)
+		params = append(params, typeVals...)
+	}
+
+	where := strings.Join(conditions, " AND ")
+	sortOrder := "kind DESC, " + orderSQL + ", id"
+
+	if opt.FocusID != "" {
+		focusParams := append(append([]any{}, params...), opt.FocusID)
+		var pos int
+		err := s.db.QueryRowContext(ctx,
+			ctePrefix+`SELECT position FROM (
+				SELECT id, row_number() OVER (ORDER BY `+sortOrder+`) - 1 AS position
+				FROM entries WHERE `+where+`
+			) WHERE id = ?`, focusParams...,
+		).Scan(&pos)
+		if errors.Is(err, sql.ErrNoRows) {
+			return QueryResult{}, ErrNotFound
+		}
+		if err != nil {
+			return QueryResult{}, err
+		}
+		offset = (pos / limit) * limit
+	}
+
+	queryParams := append(append([]any{}, params...), limit+1, offset)
+	rows, err := s.db.QueryContext(ctx,
+		ctePrefix+`SELECT `+entrySelectCols+` FROM entries WHERE `+where+` ORDER BY `+sortOrder+` LIMIT ? OFFSET ?`,
+		queryParams...,
+	)
+	if err != nil {
+		return QueryResult{}, err
+	}
+	defer rows.Close()
+
+	var all []Entry
+	for rows.Next() {
+		e, err := scanEntry(rows)
+		if err != nil {
+			return QueryResult{}, err
+		}
+		all = append(all, *e)
+	}
+	if err := rows.Err(); err != nil {
+		return QueryResult{}, err
+	}
+	hasMore := len(all) > limit
+	if hasMore {
+		all = all[:limit]
+	}
+	if all == nil {
+		all = []Entry{}
+	}
+	return QueryResult{Entries: all, HasMore: hasMore, Offset: offset}, nil
+}
+
+func buildTypeFilter(typ string) (string, []any) {
+	if typ == "folder" {
+		return "kind = 'folder'", nil
+	}
+	var exts []string
+	if typ == "pdf" {
+		exts = []string{"pdf"}
+	} else if group, ok := extensionGroups[typ]; ok {
+		exts = group
+	}
+	if len(exts) == 0 {
+		return "1", nil
+	}
+	parts := make([]string, 0, len(exts))
+	vals := make([]any, 0, len(exts))
+	for _, ext := range exts {
+		suffix := "." + ext
+		parts = append(parts, fmt.Sprintf("substr(lower(name), -%d) = ?", len(suffix)))
+		vals = append(vals, suffix)
+	}
+	return "kind = 'file' AND (" + strings.Join(parts, " OR ") + ")", vals
+}
+
+func (s *Store) ListFolders(ctx context.Context) ([]Entry, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+entrySelectCols+` FROM entries
+		 WHERE kind = 'folder' AND deleted_at IS NULL
+		 ORDER BY name COLLATE NOCASE, id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Entry{}
+	for rows.Next() {
+		e, err := scanEntry(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *e)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) IsInImageHost(ctx context.Context, folderID *string) (bool, error) {
+	if folderID == nil || *folderID == "" {
+		return false, nil
+	}
+	var hit int
+	err := s.db.QueryRowContext(ctx, `WITH RECURSIVE anc(id, parent_id, image_host) AS (
+		SELECT id, parent_id, image_host FROM entries WHERE id = ? AND kind = 'folder' AND deleted_at IS NULL
+		UNION ALL
+		SELECT e.id, e.parent_id, e.image_host FROM entries e JOIN anc a ON e.id = a.parent_id
+		WHERE e.kind = 'folder' AND e.deleted_at IS NULL
+	) SELECT EXISTS (SELECT 1 FROM anc WHERE image_host = 1)`, *folderID).Scan(&hit)
+	return hit != 0, err
+}
+
 func (s *Store) ResolvePath(ctx context.Context, rawPath string) (PathResolution, error) {
 	cleaned := path.Clean("/" + strings.ReplaceAll(rawPath, "\\", "/"))
 	if cleaned == "/" {

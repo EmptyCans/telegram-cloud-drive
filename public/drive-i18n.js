@@ -550,6 +550,13 @@ const messages = new Map([
   ["在文件中定位",["Locate in files","파일에서 위치 보기","ファイルで場所を表示"]],
   ["打开绑定目录",["Open bound folder","연결된 폴더 열기","バインド先フォルダーを開く"]],
   ["复制 WebDAV 地址",["Copy WebDAV URL","WebDAV 주소 복사","WebDAV URL をコピー"]],
+  ["本地",["Local","로컬","ローカル"]],
+  ["同步",["Sync","동기화","同期"]],
+  ["同步云端变更",["Sync cloud changes","클라우드 변경 동기화","クラウドの変更を同期"]],
+  ["复制流地址",["Copy stream URL","스트림 URL 복사","ストリーム URL をコピー"]],
+  ["已复制流媒体地址",["Stream URL copied","스트림 주소를 복사했습니다","ストリーム URL をコピーしました"]],
+  ["文件超过 20 MiB，请下载后用本地软件打开。",["Files over 20 MiB cannot be previewed in browser. Download to open locally.","20 MiB를 초과하는 파일은 다운로드 후 로컬 앱으로 열어주세요.","20 MiB を超えるファイルはダウンロードしてローカルアプリで開いてください。"]],
+  ["本地全速挂载（支持 ≤2 GiB 读写与播放器拖动）",["Local full-speed mount (up to 2 GiB read/write & media seeking)","로컬 고속 마운트 (최대 2 GiB 읽기/쓰기 및 미디어 탐색)","ローカル高速マウント（最大 2 GiB 読み書き・シーク対応）"]],
 ]);
 
 function preferredLanguage() {

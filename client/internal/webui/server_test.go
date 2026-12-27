@@ -103,6 +103,12 @@ func newMockCloudServer(t *testing.T) (*httptest.Server, *mockCloud) {
 		mc.mu.Lock()
 		defer mc.mu.Unlock()
 		switch {
+		case r.URL.Path == "/api/config" && r.Method == http.MethodGet:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"title":        "云盘",
+				"description":  "Test Drive",
+				"maxUploadMiB": 20,
+			})
 		case r.URL.Path == "/api/sync" && r.Method == http.MethodGet:
 			sinceSeq, _ := strconv.ParseInt(r.URL.Query().Get("since_seq"), 10, 64)
 			var out []store.Entry
@@ -215,12 +221,27 @@ func TestLocalWebDAVAndStreamRange(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	// 1. Embedded Web UI serves 200 HTML
+	// 1. Unified public/ admin.html loads at / and /api/config exposes localClient: true
 	resp, err := http.Get(ts.URL + "/")
 	if err != nil || resp.StatusCode != 200 {
 		t.Fatalf("GET /: status=%v err=%v", resp, err)
 	}
+	rootHTML, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
+	if !bytes.Contains(rootHTML, []byte("admin-page")) && !bytes.Contains(rootHTML, []byte("Telegram Cloud Drive")) {
+		t.Fatalf("unexpected root HTML")
+	}
+
+	cfgResp, err := http.Get(ts.URL + "/api/config")
+	if err != nil || cfgResp.StatusCode != 200 {
+		t.Fatalf("GET /api/config failed: %v", err)
+	}
+	var cfgPayload map[string]any
+	_ = json.NewDecoder(cfgResp.Body).Decode(&cfgPayload)
+	cfgResp.Body.Close()
+	if cfgPayload["localClient"] != true || cfgPayload["maxLocalUploadMiB"] != float64(2000) {
+		t.Fatalf("unexpected /api/config payload: %+v", cfgPayload)
+	}
 
 	// 2. WebDAV MKCOL /dav/Movies
 	req, _ := http.NewRequest("MKCOL", ts.URL+"/dav/Movies", nil)
@@ -255,7 +276,7 @@ func TestLocalWebDAVAndStreamRange(t *testing.T) {
 		t.Fatalf("WebDAV Range payload mismatch: got %d bytes", len(chunk))
 	}
 
-	// 5. /stream/<id> with Range: bytes=3000-3500 -> 206 Partial Content
+	// 5. /stream/<id> and /api/entries/<id>/download with Range: bytes=3000-3500 -> 206 Partial Content
 	resolved, err := st.ResolvePath(context.Background(), "/Movies/sample.bin")
 	if err != nil || !resolved.Exists {
 		t.Fatalf("ResolvePath failed: %v", err)
@@ -270,6 +291,42 @@ func TestLocalWebDAVAndStreamRange(t *testing.T) {
 	resp.Body.Close()
 	if !bytes.Equal(chunk2, payload[3000:3501]) {
 		t.Fatalf("/stream Range payload mismatch")
+	}
+
+	headReq, _ := http.NewRequest(http.MethodHead, ts.URL+"/api/entries/"+resolved.Entry.ID+"/download", nil)
+	headResp, err := http.DefaultClient.Do(headReq)
+	if err != nil || headResp.StatusCode != 200 || headResp.Header.Get("X-Local-Stream") == "" {
+		t.Fatalf("HEAD /api/entries/<id>/download failed: status=%v x-local-stream=%q err=%v",
+			headResp.StatusCode, headResp.Header.Get("X-Local-Stream"), err)
+	}
+	headResp.Body.Close()
+
+	// 5b. /api/folders and /api/entries query compatibility
+	foldersResp, err := http.Get(ts.URL + "/api/folders")
+	if err != nil || foldersResp.StatusCode != 200 {
+		t.Fatalf("GET /api/folders failed: %v", err)
+	}
+	var foldersOut struct {
+		Folders []map[string]any `json:"folders"`
+	}
+	_ = json.NewDecoder(foldersResp.Body).Decode(&foldersOut)
+	foldersResp.Body.Close()
+	if len(foldersOut.Folders) != 1 || foldersOut.Folders[0]["name"] != "Movies" {
+		t.Fatalf("unexpected /api/folders: %+v", foldersOut.Folders)
+	}
+
+	entriesResp, err := http.Get(ts.URL + "/api/entries?q=sample&recursive=1&sort=size-desc")
+	if err != nil || entriesResp.StatusCode != 200 {
+		t.Fatalf("GET /api/entries failed: %v", err)
+	}
+	var entriesOut struct {
+		Entries []store.Entry `json:"entries"`
+		HasMore bool          `json:"hasMore"`
+	}
+	_ = json.NewDecoder(entriesResp.Body).Decode(&entriesOut)
+	entriesResp.Body.Close()
+	if len(entriesOut.Entries) != 1 || entriesOut.Entries[0].Name != "sample.bin" {
+		t.Fatalf("unexpected /api/entries recursive search: %+v", entriesOut.Entries)
 	}
 
 	// 6. WebDAV MOVE (rename) & DELETE

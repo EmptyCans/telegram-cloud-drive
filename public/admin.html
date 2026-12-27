@@ -26,7 +26,10 @@
     <div class="header-inner">
       <a class="brand brand-link" href="/" aria-label="返回首页">
         <img class="brand-mark" src="/logo.svg" alt="" width="36" height="36">
-        <div><h1 id="title">云盘</h1><p id="description" hidden></p></div>
+        <div class="brand-copy">
+          <div class="brand-title-row"><h1 id="title">云盘</h1><span id="local-mode-badge" class="local-mode-badge" hidden>本地</span></div>
+          <p id="description" hidden></p>
+        </div>
       </a>
       <nav id="account-actions" class="account-nav" aria-label="网盘管理" hidden>
         <div class="account-nav-tabs">
@@ -47,6 +50,10 @@
       <div class="header-nav-skeleton" aria-hidden="true"><span></span><span></span><span></span></div>
       <div class="row header-actions">
         <div class="row admin-session-utils">
+          <button id="local-sync" type="button" aria-label="同步云端变更" title="同步云端变更" hidden>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+            <span class="account-btn-label">同步</span>
+          </button>
           <button id="settings" type="button" aria-label="设置" title="设置">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
             <span class="account-btn-label">设置</span>

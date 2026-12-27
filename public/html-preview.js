@@ -55,17 +55,58 @@ function downloadFallback(messageKey, url, name) {
 async function loadPreview() {
   const params = new URLSearchParams(location.search);
   const id = params.get("id");
+  const localMode = params.get("local") === "1";
   const code = location.pathname.match(/^\/s\/([a-zA-Z0-9_-]{12}|[a-f0-9]{18})$/)?.[1];
   if (!code && location.hash) throw Object.assign(new Error("分享链接已失效，请索取新的短链接。"), { homeLink: true });
   if (!code && !/^[a-f0-9-]{36}$/.test(id ?? "")) throw Object.assign(new Error("文件地址无效。"), { homeLink: true });
   const publicAccess = Boolean(code);
-  const token = publicAccess ? null : sessionStorage.getItem("cloud-drive-token");
-  if (!publicAccess && !token) throw Object.assign(new Error("请登录云盘后重新打开该文件。"), { adminLink: true, homeLink: true });
+  const token = (publicAccess || localMode) ? null : sessionStorage.getItem("cloud-drive-token");
+  if (!publicAccess && !localMode && !token) throw Object.assign(new Error("请登录云盘后重新打开该文件。"), { adminLink: true, homeLink: true });
 
   const path = code
     ? "/api/share/" + code + "/download"
     : "/api/entries/" + id + "/download";
-  const options = publicAccess ? { credentials: "omit" } : { headers: { Authorization: "Bearer " + token } };
+  const options = (publicAccess || localMode) ? { credentials: "omit" } : { headers: { Authorization: "Bearer " + token } };
+
+  if (localMode && !publicAccess) {
+    const headResp = await fetch(path, { ...options, method: "HEAD", priority: "high", signal: downloadTimeout });
+    if (!headResp.ok) {
+      throw Object.assign(new Error("无法打开文件，请重试。"), { homeLink: true });
+    }
+    const headFilename = headResp.headers.get("Content-Disposition")?.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
+    const headName = headFilename ? decodeURIComponent(headFilename) : translate("文件");
+    document.title = headName;
+    const headType = previewType({ name: headName, mime: headResp.headers.get("X-File-Mime") });
+    const streamPath = headResp.headers.get("X-Local-Stream") || path;
+    const headLen = Number(headResp.headers.get("Content-Length")) || 0;
+    if (!headType) {
+      downloadFallback("此格式无法在线预览，请返回网盘下载。", streamPath + "?download=1", headName);
+      return;
+    }
+    const headKind = headType.split("/")[0];
+    if (headKind === "video" || headKind === "audio") {
+      const player = document.createElement(headKind);
+      player.className = "shared-media-player";
+      player.controls = true;
+      player.preload = "metadata";
+      player.playsInline = true;
+      if (headKind === "video") player.classList.add("shared-video-full");
+      player.setAttribute("aria-label", headName);
+      player.addEventListener("error", () => {
+        player.hidden = true;
+        downloadFallback("浏览器无法播放此文件。", streamPath + "?download=1", headName);
+      });
+      player.src = streamPath;
+      showStatusContainer(false);
+      document.body.append(player);
+      return;
+    }
+    if (headLen > 20 * 1024 * 1024) {
+      downloadFallback("文件超过 20 MiB，请下载后用本地软件打开。", streamPath + "?download=1", headName);
+      return;
+    }
+  }
+
   const response = await fetch(path, { ...options, priority: "high", signal: downloadTimeout });
   if (!response.ok) {
     const { error } = await response.json().catch(() => ({}));

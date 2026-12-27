@@ -25,7 +25,7 @@ export function entryImageType(item) {
   return hostableImages.has(type) ? type : null;
 }
 
-export function directImageAddress(item) {
+export function directImageAddress(item, origin = location.origin) {
   if (isClientOnlyFile(item)) return null;
   const type = entryImageType(item);
   if (!type) return null;
@@ -33,7 +33,7 @@ export function directImageAddress(item) {
   if (!code) return null;
   const ext = mimeExtensions.get(type) ??
     item.name?.match(/\.(jpe?g|png|gif|webp|avif)$/i)?.[1]?.toLowerCase()?.replace("jpeg", "jpg") ?? "png";
-  return `${location.origin}/i/${code}.${ext}`;
+  return `${origin}/i/${code}.${ext}`;
 }
 
 export function formatImageLinks(url, name = "image") {

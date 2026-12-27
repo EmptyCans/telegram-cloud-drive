@@ -256,6 +256,23 @@ body.admin-page:has(#session-loading:not([hidden])) .header-nav-skeleton { displ
 .brand-link:hover .brand-title, .brand-link:hover h1 { color: var(--accent-strong); }
 .brand-title { display: block; font-size: 19px; font-weight: 700; letter-spacing: -0.018em; line-height: 1.25; color: var(--text); }
 .brand h1 { font-size: 19px; font-weight: 700; }
+.brand-copy { min-width: 0; }
+.brand-title-row { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.local-mode-badge {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid #c7d6fe;
+  background: #eff4ff;
+  color: #1e40af;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.45;
+  letter-spacing: 0.01em;
+}
+.local-mode-badge[hidden] { display: none; }
 .brand p { font-size: 12px; margin-top: 1px; overflow-wrap: anywhere; }
 .file-tile, .empty-mark {
   display: inline-grid; place-items: center; flex: none; color: var(--accent); background: var(--accent-soft); border-radius: 10px;
