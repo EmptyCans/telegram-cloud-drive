@@ -301,6 +301,10 @@ func (s *Server) handleOpenEntry(mode HandlerMode) http.HandlerFunc {
 			writeErr(w, http.StatusBadRequest, "不支持用系统应用打开目录")
 			return
 		}
+		if ext, blocked := sysopen.BlockedExecutableExtension(entry.Name); blocked {
+			writeErr(w, http.StatusForbidden, fmt.Sprintf("出于安全考虑，禁止直接运行可执行或脚本文件（%s），请下载到本地并确认安全后再手动打开", ext))
+			return
+		}
 
 		snap := s.snapshot()
 		op := s.opener()
@@ -514,6 +518,7 @@ func writeFileAtomically(dir, target string, data []byte) error {
 	if err := replaceFile(tmpPath, target); err != nil {
 		return err
 	}
+	sysopen.MarkFileFromInternet(target)
 	ok = true
 	return nil
 }
@@ -558,6 +563,7 @@ func streamToFileAtomically(ctx context.Context, dir, target string, src io.Read
 	if err := replaceFile(tmpPath, target); err != nil {
 		return fmt.Errorf("落盘本地缓存文件失败: %w", err)
 	}
+	sysopen.MarkFileFromInternet(target)
 	ok = true
 	return nil
 }

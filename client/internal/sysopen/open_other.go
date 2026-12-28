@@ -12,7 +12,12 @@ func ResolveDefaultMediaPlayer(_ string) (string, bool) {
 	return "", false
 }
 
+func MarkFileFromInternet(_ string) {}
+
 func OpenFileWithDefaultApp(filePath string) error {
+	if ext, blocked := BlockedExecutableExtension(filePath); blocked {
+		return fmt.Errorf("出于安全考虑，禁止直接运行可执行或脚本文件（%s），请下载到本地确认安全后再手动打开", ext)
+	}
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":

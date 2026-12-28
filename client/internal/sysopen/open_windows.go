@@ -4,6 +4,7 @@ package sysopen
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -79,9 +80,24 @@ func ResolveDefaultMediaPlayer(ext string) (string, bool) {
 	return exePath, true
 }
 
+const motwZoneIdentifier = "[ZoneTransfer]\r\nZoneId=3\r\n"
+
+// MarkFileFromInternet writes the Windows Mark-of-the-Web (Zone.Identifier ADS)
+// on NTFS volumes so Office, PDF readers, and archive handlers apply Protected View.
+func MarkFileFromInternet(filePath string) {
+	trimmed := strings.TrimSpace(filePath)
+	if trimmed == "" {
+		return
+	}
+	_ = os.WriteFile(trimmed+":Zone.Identifier", []byte(motwZoneIdentifier), 0o600)
+}
+
 // OpenFileWithDefaultApp opens a local file using the Windows default shell handler.
 // If the extension has no registered handler, it falls back to the native "Open With" dialog.
 func OpenFileWithDefaultApp(filePath string) error {
+	if ext, blocked := BlockedExecutableExtension(filePath); blocked {
+		return fmt.Errorf("出于安全考虑，禁止直接运行可执行或脚本文件（%s），请下载到本地确认安全后再手动打开", ext)
+	}
 	absPath, err := filepath.Abs(filePath)
 	if err != nil {
 		return err

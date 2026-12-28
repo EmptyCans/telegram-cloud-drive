@@ -823,3 +823,44 @@ func TestServeEntryMediaWaitsForMTProtoConnecting(t *testing.T) {
 		t.Fatalf("body = %q (err=%v), want %q", string(body), err, string(payload))
 	}
 }
+
+func TestOpenEntryBlocksDangerousExecutablesBeforeDownloadAndMarksSafeFiles(t *testing.T) {
+	opener := &fakeOpener{}
+	_, st, media, intTS, _ := newDesktopTestServer(t, opener)
+
+	media.files[9101] = []byte("MZ-pretend-exe")
+	media.files[9102] = []byte("%PDF-1.7 safe document")
+	seedEntry(t, st, "exe-1", "setup.exe", "application/octet-stream", 14, "9101", 60)
+	seedEntry(t, st, "ps1-1", "run.ps1", "text/plain", 14, "9101", 61)
+	seedEntry(t, st, "pdf-1", "manual.pdf", "application/pdf", 22, "9102", 62)
+
+	for _, blockedID := range []string{"exe-1", "ps1-1"} {
+		req, _ := http.NewRequest(http.MethodPost, intTS.URL+"/api/local/open-entry", strings.NewReader(`{"id":"`+blockedID+`"}`))
+		req.Header.Set("X-Desktop-Token", "desktop-secret-token")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for dangerous executable %s, got %d", blockedID, resp.StatusCode)
+		}
+	}
+	if opener.openFileCalls != 0 {
+		t.Fatalf("expected 0 OS open calls for blocked executables, got %d", opener.openFileCalls)
+	}
+
+	// Safe PDF must materialize and invoke OpenFileWithDefaultApp cleanly.
+	pdfReq, _ := http.NewRequest(http.MethodPost, intTS.URL+"/api/local/open-entry", strings.NewReader(`{"id":"pdf-1"}`))
+	pdfReq.Header.Set("X-Desktop-Token", "desktop-secret-token")
+	pdfReq.Header.Set("Content-Type", "application/json")
+	pdfResp, err := http.DefaultClient.Do(pdfReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pdfResp.Body.Close()
+	if pdfResp.StatusCode != http.StatusOK || opener.openFileCalls != 1 {
+		t.Fatalf("expected 200 and 1 open call for safe PDF, got status=%d calls=%d", pdfResp.StatusCode, opener.openFileCalls)
+	}
+}

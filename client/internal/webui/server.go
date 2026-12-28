@@ -322,6 +322,7 @@ func (s *Server) HandlerWithMode(mode HandlerMode) http.Handler {
 			return
 		}
 		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		fileServer.ServeHTTP(w, r)
 	})
 
@@ -383,12 +384,44 @@ func (s *Server) HandlerWithMode(mode HandlerMode) http.Handler {
 			}
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = io.WriteString(w, `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="color-scheme" content="light"><title>Web UI 已关闭</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#fafafa;color:#09090b;font:14px/1.6 "Segoe UI",system-ui,sans-serif}.card{max-width:420px;padding:24px 28px;background:#fff;border:1px solid #e4e4e7;border-radius:12px}h1{margin:0 0 8px;font-size:17px}p{margin:0;color:#52525b}</style></head><body><div class="card"><h1>外部浏览器 Web UI 已关闭</h1><p>当前客户端已禁用外部浏览器访问。请直接通过桌面客户端窗口使用，或在桌面端「设置 → 本地客户端」或系统托盘中重新开启。</p></div></body></html>`)
 			return
 		}
+		if !isSameOriginExternalRequest(r) {
+			writeErr(w, http.StatusForbidden, "已拒绝跨站请求（Origin / Sec-Fetch-Site 校验不通过）")
+			return
+		}
 		mux.ServeHTTP(w, r)
 	})
+}
+
+func isSameOriginExternalRequest(r *http.Request) bool {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	}
+	if sfs := strings.TrimSpace(strings.ToLower(r.Header.Get("Sec-Fetch-Site"))); sfs != "" && sfs != "same-origin" && sfs != "none" {
+		return false
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		if strings.EqualFold(origin, "null") {
+			return false
+		}
+		u, err := url.Parse(origin)
+		if err != nil || u.Host == "" || !strings.EqualFold(u.Host, r.Host) {
+			return false
+		}
+		return true
+	}
+	if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
+		u, err := url.Parse(ref)
+		if err != nil || u.Host == "" || !strings.EqualFold(u.Host, r.Host) {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) handleDesktopAuth(w http.ResponseWriter, r *http.Request) {
@@ -447,6 +480,10 @@ func (s *Server) serveHTMLFile(w http.ResponseWriter, r *http.Request, name stri
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+	w.Header().Set("Content-Security-Policy", "frame-ancestors 'self'")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "same-origin")
 	w.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {
 		_, _ = w.Write(data)

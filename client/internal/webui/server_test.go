@@ -813,3 +813,83 @@ func TestStreamRouteCloudFallbackRewritesPathAndSupportsInternalDownload(t *test
 		t.Fatalf("expected rewritten cloud path /api/entries/%s/preview, got %q", entryID, lastCloudPath)
 	}
 }
+
+func TestModeExternalSameOriginCSRFAndSecurityHeaders(t *testing.T) {
+	cloudSrv, _ := newMockCloudServer(t)
+	defer cloudSrv.Close()
+
+	dir := t.TempDir()
+	cfg := &config.Config{
+		DataDir: dir,
+		Cloud:   config.CloudConfig{BaseURL: cloudSrv.URL, AdminToken: "token-12345678"},
+		Server:  config.ServerConfig{Listen: "127.0.0.1:8788"},
+	}
+	cfg.Normalize()
+	st, err := store.Open(filepath.Join(dir, "mirror.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cl := cloud.New(cfg.Cloud.BaseURL, cfg.Cloud.AdminToken)
+	sy := syncer.New(cl, st, 100)
+	srv := NewServer(cfg, st, cl, sy, nil)
+	extHandler := srv.HandlerWithMode(ModeExternal)
+
+	// 1. HTML entry points on ModeExternal emit clickjacking & MIME-sniffing protection headers.
+	getRoot := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8788/", nil)
+	rootW := httptest.NewRecorder()
+	extHandler.ServeHTTP(rootW, getRoot)
+	if rootW.Code != http.StatusOK {
+		t.Fatalf("GET / status=%d", rootW.Code)
+	}
+	if rootW.Header().Get("X-Frame-Options") != "SAMEORIGIN" || rootW.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("missing security headers on local HTML response: %+v", rootW.Header())
+	}
+
+	// 2. Cross-site / cross-port / null-Origin state-changing POSTs are blocked with 403.
+	blockedCases := []struct {
+		name         string
+		origin       string
+		secFetchSite string
+	}{
+		{name: "external site Origin", origin: "https://evil.example", secFetchSite: "cross-site"},
+		{name: "sandboxed iframe null Origin", origin: "null", secFetchSite: "cross-site"},
+		{name: "cross-port localhost Origin", origin: "http://127.0.0.1:3000", secFetchSite: "same-site"},
+		{name: "Sec-Fetch-Site cross-site without Origin", origin: "", secFetchSite: "cross-site"},
+	}
+	for _, tc := range blockedCases {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8788/api/sync?full=1", nil)
+		req.RemoteAddr = "127.0.0.1:51234"
+		if tc.origin != "" {
+			req.Header.Set("Origin", tc.origin)
+		}
+		if tc.secFetchSite != "" {
+			req.Header.Set("Sec-Fetch-Site", tc.secFetchSite)
+		}
+		w := httptest.NewRecorder()
+		extHandler.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("case %q: expected 403 CSRF rejection, got %d (%s)", tc.name, w.Code, w.Body.String())
+		}
+	}
+
+	// 3. Same-origin browser POST and non-browser CLI POST succeed with 200.
+	sameOriginReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8788/api/sync", nil)
+	sameOriginReq.RemoteAddr = "127.0.0.1:51234"
+	sameOriginReq.Header.Set("Origin", "http://127.0.0.1:8788")
+	sameOriginReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	sameW := httptest.NewRecorder()
+	extHandler.ServeHTTP(sameW, sameOriginReq)
+	if sameW.Code != http.StatusOK {
+		t.Fatalf("expected same-origin POST /api/sync 200, got %d (%s)", sameW.Code, sameW.Body.String())
+	}
+
+	cliReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8788/api/sync", nil)
+	cliReq.RemoteAddr = "127.0.0.1:51234"
+	cliW := httptest.NewRecorder()
+	extHandler.ServeHTTP(cliW, cliReq)
+	if cliW.Code != http.StatusOK {
+		t.Fatalf("expected local CLI POST /api/sync 200, got %d (%s)", cliW.Code, cliW.Body.String())
+	}
+}

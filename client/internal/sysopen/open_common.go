@@ -211,3 +211,66 @@ func isWindowsReservedName(stem string) bool {
 		return false
 	}
 }
+
+var blockedExecutableExts = map[string]struct{}{
+	".app":               {},
+	".appx":              {},
+	".bat":               {},
+	".cmd":               {},
+	".com":               {},
+	".command":           {},
+	".cpl":               {},
+	".desktop":           {},
+	".diagcab":           {},
+	".exe":               {},
+	".gadget":            {},
+	".hta":               {},
+	".inf":               {},
+	".jar":               {},
+	".js":                {},
+	".jse":               {},
+	".library-ms":        {},
+	".lnk":               {},
+	".msc":               {},
+	".msi":               {},
+	".msix":              {},
+	".msp":               {},
+	".pif":               {},
+	".ps1":               {},
+	".psd1":              {},
+	".psm1":              {},
+	".reg":               {},
+	".scf":               {},
+	".scr":               {},
+	".sct":               {},
+	".settingcontent-ms": {},
+	".sh":                {},
+	".url":               {},
+	".vbe":               {},
+	".vbs":               {},
+	".wsf":               {},
+	".wsh":               {},
+}
+
+// BlockedExecutableExtension reports whether nameOrPath carries a dangerous
+// executable, script, installer, or shortcut extension that must not be
+// directly invoked via ShellExecute / OS default open handlers.
+func BlockedExecutableExtension(nameOrPath string) (string, bool) {
+	cleaned := strings.TrimSpace(strings.ReplaceAll(nameOrPath, "\\", "/"))
+	if cleaned == "" {
+		return "", false
+	}
+	base := filepath.Base(cleaned)
+	if idx := strings.IndexByte(base, ':'); idx >= 0 {
+		base = base[:idx]
+	}
+	base = strings.TrimRight(base, ". ")
+	ext := strings.ToLower(filepath.Ext(base))
+	if ext == "" {
+		return "", false
+	}
+	if _, blocked := blockedExecutableExts[ext]; blocked {
+		return ext, true
+	}
+	return "", false
+}

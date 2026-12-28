@@ -3,6 +3,7 @@ package sysopen
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -87,5 +88,44 @@ func TestSanitizeFilename(t *testing.T) {
 	}
 	if len([]rune(got)) > 120 {
 		t.Fatalf("sanitized name too long: %d runes", len([]rune(got)))
+	}
+}
+
+func TestBlockedExecutableExtensionAndMarkOfTheWeb(t *testing.T) {
+	for _, dangerous := range []string{
+		"installer.EXE",
+		"script.bat",
+		"deploy.ps1",
+		"dropper.cmd...",
+		"shortcut.lnk   ",
+		"payload.js",
+		"archive.msi:$DATA",
+		`C:\Temp\autorun.hta`,
+	} {
+		if _, blocked := BlockedExecutableExtension(dangerous); !blocked {
+			t.Fatalf("expected %q to be blocked as dangerous executable", dangerous)
+		}
+		if err := OpenFileWithDefaultApp(dangerous); err == nil {
+			t.Fatalf("expected OpenFileWithDefaultApp(%q) to refuse execution", dangerous)
+		}
+	}
+
+	for _, safe := range []string{"report.pdf", "notes.txt", "slides.pptx", "movie.mkv", "photo.png"} {
+		if ext, blocked := BlockedExecutableExtension(safe); blocked {
+			t.Fatalf("expected %q to be allowed, got blocked ext %q", safe, ext)
+		}
+	}
+
+	if runtime.GOOS == "windows" {
+		sample := filepath.Join(t.TempDir(), "downloaded.docx")
+		if err := os.WriteFile(sample, []byte("docx-bytes"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		MarkFileFromInternet(sample)
+		if ads, err := os.ReadFile(sample + ":Zone.Identifier"); err == nil {
+			if !strings.Contains(string(ads), "ZoneId=3") {
+				t.Fatalf("expected ZoneId=3 in Zone.Identifier ADS, got %q", string(ads))
+			}
+		}
 	}
 }
