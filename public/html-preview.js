@@ -7,6 +7,21 @@ const errorActions = document.getElementById("preview-error-actions");
 const frame = document.querySelector("iframe");
 localizeDrive();
 const embedded = window.parent !== window;
+if (embedded) {
+  document.addEventListener("keydown", (event) => {
+    if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      window.parent.postMessage({ type: "tcd-preview-hotkey", key: "Escape" }, location.origin);
+      return;
+    }
+    if ((event.key === "ArrowLeft" || event.key === "ArrowRight") && !event.shiftKey) {
+      if (event.target?.closest?.("input, textarea, select, [contenteditable]:not([contenteditable='false'])")) return;
+      event.preventDefault();
+      window.parent.postMessage({ type: "tcd-preview-hotkey", key: event.key }, location.origin);
+    }
+  });
+}
 if (new URLSearchParams(location.search).get("local") === "1") {
   document.addEventListener("contextmenu", (event) => {
     if (!event.defaultPrevented) event.preventDefault();

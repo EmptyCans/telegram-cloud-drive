@@ -121,6 +121,7 @@ export function initWorkspaceRouter(ctx) {
         await commands.loadFolderTree();
       }
       state.folders = targetParentId ? folderPath(targetParentId) : [];
+      state.selectedBatchMap.clear();
       commands.resetFilters();
       syncWorkspaceLocation(folderHash(currentFolder()), { replace: true });
       await commands.refreshFiles(entry.id);
@@ -208,6 +209,7 @@ export function initWorkspaceRouter(ctx) {
         } else {
           state.folders = restored;
         }
+        state.selectedBatchMap.clear();
         commands.resetFilters();
         folderChanged = true;
       }
@@ -225,6 +227,7 @@ export function initWorkspaceRouter(ctx) {
 
   async function goRoot() {
     state.folders = [];
+    state.selectedBatchMap.clear();
     commands.resetFilters();
     commands.setAdminSidebarOpen(false);
     syncWorkspaceLocation("");

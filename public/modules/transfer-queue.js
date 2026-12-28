@@ -247,8 +247,11 @@ export function initTransferQueue(ctx) {
     await upload(files, target);
   }));
 
+  const canAcceptFileUploadGesture = () =>
+    !$("manager").hidden && !$("file-view").hidden && !document.querySelector("dialog[open]");
+
   document.addEventListener("paste", action(async (event) => {
-    if ($("manager").hidden || $("file-view").hidden || document.querySelector("dialog[open]")) return;
+    if (!canAcceptFileUploadGesture()) return;
     const files = pastedFiles(event);
     if (!files.length) return;
     event.preventDefault();
@@ -257,6 +260,10 @@ export function initTransferQueue(ctx) {
 
   $("manager").addEventListener("dragover", (event) => {
     if (state.draggedItem || !event.dataTransfer.types.includes("Files")) return;
+    if (!canAcceptFileUploadGesture()) {
+      showUploadTarget(undefined);
+      return;
+    }
     event.preventDefault();
     event.dataTransfer.dropEffect = state.uploading ? "none" : "copy";
     const target = folderUnderPointer(event) ?? $("drop-zone");
@@ -267,6 +274,10 @@ export function initTransferQueue(ctx) {
   });
   $("manager").addEventListener("drop", action(async (event) => {
     if (state.draggedItem || !event.dataTransfer.types.includes("Files")) return;
+    if (!canAcceptFileUploadGesture()) {
+      showUploadTarget(undefined);
+      return;
+    }
     event.preventDefault();
     showUploadTarget(undefined);
     const parent = folderUnderPointer(event)?.dataset.uploadParent ?? currentFolder();

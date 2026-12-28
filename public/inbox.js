@@ -935,7 +935,7 @@ sidebar?.addEventListener("contextmenu", (event) => {
   contextMenu?.open(event, buildBlankAreaContextItems({ fromTree: true }));
 });
 document.addEventListener("paste", (event) => {
-  if (!canAcceptUploads() || $("inbox-preview").open) return;
+  if (!canAcceptUploads() || document.querySelector("dialog[open]")) return;
   const files = pastedFiles(event);
   if (!files.length) return;
   event.preventDefault();
@@ -949,7 +949,7 @@ function isFileDrag(event) {
 window.addEventListener("dragover", (event) => {
   if (!isFileDrag(event)) return;
   event.preventDefault();
-  const ready = canAcceptUploads() && !$("inbox-preview").open;
+  const ready = canAcceptUploads() && !document.querySelector("dialog[open]");
   event.dataTransfer.dropEffect = ready ? "copy" : "none";
   dropZone?.classList.toggle("upload-target", ready);
 });
@@ -962,7 +962,7 @@ window.addEventListener("drop", (event) => {
   if (!isFileDrag(event)) return;
   event.preventDefault();
   dropZone?.classList.remove("upload-target");
-  if (canAcceptUploads() && !$("inbox-preview").open) {
+  if (canAcceptUploads() && !document.querySelector("dialog[open]")) {
     void uploadItems(droppedItems(event.dataTransfer));
   }
 });

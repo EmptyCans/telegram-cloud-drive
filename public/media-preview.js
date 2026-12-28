@@ -283,20 +283,37 @@ export function createMediaPreview(dialog, { load, download, address, openTab, o
     if (event.target === dialog) dialog.close();
   });
   dialog.addEventListener("close", () => { if (!dialog.open) clear(); });
+  function navigateByArrow(key) {
+    const isPrev = key === "ArrowLeft";
+    const navBtn = isPrev ? previous : next;
+    const targetIndex = index + (isPrev ? -1 : 1);
+    if (targetIndex >= 0 && targetIndex < items.length) {
+      show(targetIndex);
+      pulseNavButton(navBtn);
+    }
+    if (!navBtn.disabled) navBtn.focus({ preventScroll: true });
+    else dialog.focus({ preventScroll: true });
+    recordShortcutUse();
+  }
+
   document.addEventListener("keydown", (event) => {
     if (!dialog.open || event.altKey || event.ctrlKey || event.metaKey) return;
     if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
       event.preventDefault();
-      const isPrev = event.key === "ArrowLeft";
-      const navBtn = isPrev ? previous : next;
-      const targetIndex = index + (isPrev ? -1 : 1);
-      if (targetIndex >= 0 && targetIndex < items.length) {
-        show(targetIndex);
-        pulseNavButton(navBtn);
-      }
-      if (!navBtn.disabled) navBtn.focus({ preventScroll: true });
-      else dialog.focus({ preventScroll: true });
+      navigateByArrow(event.key);
+    }
+  });
+
+  window.addEventListener("message", (event) => {
+    if (!dialog.open || event.origin !== location.origin) return;
+    const activeFrame = content.querySelector("iframe");
+    if (!activeFrame || event.source !== activeFrame.contentWindow) return;
+    if (event.data?.type !== "tcd-preview-hotkey") return;
+    if (event.data.key === "Escape") {
       recordShortcutUse();
+      dialog.close();
+    } else if (event.data.key === "ArrowLeft" || event.data.key === "ArrowRight") {
+      navigateByArrow(event.data.key);
     }
   });
 

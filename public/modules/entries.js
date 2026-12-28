@@ -63,6 +63,7 @@ export function initEntriesModule(ctx) {
   } = ctx;
 
   bindFilterDrawer($("admin-filter-toggle"), $("admin-toolbar-filters"));
+  let batchScopeFolderId = null;
   const searchForm = $("search");
   let searchTimer;
 
@@ -261,6 +262,7 @@ export function initEntriesModule(ctx) {
   async function openFolder(folder) {
     const path = folderPath(folder.id);
     state.folders = path.length ? path : [folder];
+    state.selectedBatchMap.clear();
     resetFilters();
     setAdminSidebarOpen(false);
     syncWorkspaceLocation(folderHash(currentFolder()));
@@ -681,7 +683,7 @@ export function initEntriesModule(ctx) {
     input.type = "text";
     input.className = "rename-input";
     input.value = suffix ? item.name.slice(0, -suffix.length) : item.name;
-    input.maxLength = 180 - suffix.length;
+    input.maxLength = Math.max(1, 180 - suffix.length);
     localizeValue(input, () => translate("新名称"), "@aria-label");
     editor.append(input);
     if (suffix) {
@@ -1270,6 +1272,11 @@ export function initEntriesModule(ctx) {
   }
 
   async function refresh(focus = null, folderTree = null) {
+    const activeFolderId = currentFolder();
+    if (batchScopeFolderId !== null && batchScopeFolderId !== activeFolderId) {
+      state.selectedBatchMap.clear();
+    }
+    batchScopeFolderId = activeFolderId;
     const sequence = ++state.listing;
     const useRecursive = Boolean(state.recursive && (state.query || state.tag || state.fileType));
     const params = new URLSearchParams({
@@ -1316,6 +1323,7 @@ export function initEntriesModule(ctx) {
         if (index > 0) crumbs.append(makeSep());
         const crumb = button(folder.name, async () => {
           state.folders = state.folders.slice(0, index + 1);
+          state.selectedBatchMap.clear();
           resetFilters();
           syncWorkspaceLocation(folderHash(currentFolder()));
           await refresh();

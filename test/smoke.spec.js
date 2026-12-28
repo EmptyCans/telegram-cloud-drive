@@ -1,5 +1,6 @@
 import { SELF, env, reset } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+import { previewType } from "../public/media-types.js";
 import { adminHeaders, readResponseText, seedFile, testUrl } from "./helpers/seed.js";
 import { telegramMock } from "./helpers/telegram-mock.js";
 
@@ -113,5 +114,25 @@ describe("Worker Vitest Harness & Migration Smoke Suite", () => {
     await expect(() => fetch("https://example.com/probe")).rejects.toThrow(
       /Blocked unmocked outbound fetch/
     );
+  });
+
+  it("supports inline preview resolution for all built-in text note formats", async () => {
+    for (const ext of ["txt", "json", "csv", "xml", "yml", "yaml", "log"]) {
+      expect(previewType({ name: `note.${ext}`, mime: "application/octet-stream" })).toBe("text/plain");
+    }
+    expect(previewType({ name: "readme.markdown", mime: "application/octet-stream" })).toBe("text/markdown");
+
+    const note = await seedFile(env.DB, {
+      name: "settings.json",
+      mime: "application/json",
+      content: '{"ok":true}',
+      shareCode: "JsonNote1234"
+    });
+    expect(note.shareCode).toBe("JsonNote1234");
+    const shareRes = await SELF.fetch(testUrl("/s/JsonNote1234"), {
+      headers: { Accept: "text/html" }
+    });
+    expect(shareRes.status).toBe(200);
+    expect(shareRes.headers.get("Content-Type")).toContain("text/html");
   });
 });

@@ -1,6 +1,9 @@
 const types = new Map([
   ["pdf", "application/pdf"], ["html", "text/html"], ["htm", "text/html"],
-  ["md", "text/markdown"], ["txt", "text/plain"],
+  ["md", "text/markdown"], ["markdown", "text/markdown"],
+  ["txt", "text/plain"], ["json", "text/plain"], ["csv", "text/plain"],
+  ["xml", "text/plain"], ["yml", "text/plain"], ["yaml", "text/plain"],
+  ["log", "text/plain"],
   ["docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"],
   ["xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"],
   ["jpg", "image/jpeg"], ["jpeg", "image/jpeg"], ["png", "image/png"],
