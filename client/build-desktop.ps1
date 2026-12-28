@@ -10,6 +10,7 @@ Push-Location $repoRoot
 try {
   Write-Host "1/4 Building preview renderers..."
   npm run build:preview
+  if ($LASTEXITCODE -ne 0) { throw "npm run build:preview failed with exit code $LASTEXITCODE" }
 
   $embedDir = Join-Path $repoRoot "client/internal/webui/embedded_public"
   if (Test-Path $embedDir) { Remove-Item -Recurse -Force $embedDir }
@@ -22,12 +23,14 @@ try {
 
   Write-Host "3/4 Compiling standalone tcd-desktop (-tags embed_public -ldflags '-s -w -H=windowsgui')..."
   go -C client build -tags embed_public -ldflags "-s -w -H=windowsgui" -o $desktopPath ./cmd/tcd-desktop
+  if ($LASTEXITCODE -ne 0) { throw "tcd-desktop build failed with exit code $LASTEXITCODE" }
   Write-Host "    Built: $desktopPath"
 
   if (-not $DesktopOnly) {
     $cliPath = if ([System.IO.Path]::IsPathRooted($OutCLI)) { $OutCLI } else { Join-Path $repoRoot $OutCLI }
     Write-Host "4/4 Compiling standalone tcd-client (-tags embed_public)..."
     go -C client build -tags embed_public -ldflags "-s -w" -o $cliPath ./cmd/tcd-client
+    if ($LASTEXITCODE -ne 0) { throw "tcd-client build failed with exit code $LASTEXITCODE" }
     Write-Host "    Built: $cliPath"
   }
   Write-Host "Done!"

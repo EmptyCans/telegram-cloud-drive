@@ -1,0 +1,117 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - master
+      - "feat/**"
+      - "fix/**"
+      - "refactor/**"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cloud-and-frontend:
+    name: Cloud Worker & Shared Frontend
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build offline preview renderers
+        run: npm run build:preview
+
+      - name: Check JS syntax, HTML importmaps & module contracts
+        run: npm run check
+
+      - name: Verify D1 SQL migrations on fresh local database
+        run: npx wrangler d1 migrations apply DB --local
+
+      - name: Run Worker & WebDAV integration tests
+        run: npm test
+
+      - name: Verify Wrangler bundle & Static Assets dry-run
+        run: npm run deploy -- --dry-run
+
+  local-client:
+    name: Go Desktop & Headless Client
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: client/go.mod
+          cache-dependency-path: client/go.sum
+
+      - name: Install frontend build dependencies
+        run: npm ci
+
+      - name: Run go vet
+        run: go -C client vet ./...
+
+      - name: Run Go unit tests with race detector
+        shell: pwsh
+        run: |
+          if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
+            foreach ($dir in @("C:\mingw64\bin", "C:\msys64\mingw64\bin", "C:\msys64\ucrt64\bin")) {
+              if (Test-Path "$dir\gcc.exe") {
+                $env:PATH = "$dir;$env:PATH"
+                break
+              }
+            }
+          }
+          if (Get-Command gcc -ErrorAction SilentlyContinue) {
+            $env:CGO_ENABLED = "1"
+            go -C client test -race ./...
+          } else {
+            Write-Warning "gcc not found on runner; running Go unit tests without -race"
+            go -C client test ./...
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Go unit tests failed" }
+
+      - name: Verify Linux headless CLI cross-compilation (*_other.go)
+        shell: pwsh
+        run: |
+          $env:GOOS = "linux"
+          $env:GOARCH = "amd64"
+          $env:CGO_ENABLED = "0"
+          go -C client build -ldflags "-s -w" -o "$env:RUNNER_TEMP/tcd-client-linux" ./cmd/tcd-client
+          if ($LASTEXITCODE -ne 0) { throw "Linux CLI cross-build failed" }
+
+      - name: Build standalone embedded tcd-desktop & tcd-client binaries
+        shell: pwsh
+        run: |
+          ./client/build-desktop.ps1
+          foreach ($bin in @("client/bin/tcd-desktop.exe", "client/bin/tcd-client.exe")) {
+            if (-not (Test-Path $bin) -or (Get-Item $bin).Length -le 0) {
+              throw "Expected non-empty binary output at $bin"
+            }
+          }
