@@ -1,0 +1,677 @@
+import { clearCoverCache } from "../media-covers.js";
+import { localizeValue, translate } from "../drive-i18n.js";
+import { formatEntrySize } from "../entry-format.js";
+import { copyLinkText } from "../image-bed.js";
+import { confirmAction, setAlertBox, setFieldInvalid } from "../ui-feedback.js";
+
+export function initSettingsModule(ctx) {
+  const {
+    $,
+    state,
+    commands,
+    onLogout,
+    clearFormValidation,
+    notice,
+    applyConfig,
+    api
+  } = ctx;
+
+  let localConfigData = null;
+  let localProxyMode = "auto";
+  let localSettingsSection = "cloud";
+  let localBaselineSnapshot = "";
+
+  function displayListenHost(listen) {
+    const raw = String(listen || "127.0.0.1:8788").trim();
+    if (raw.startsWith("0.0.0.0:")) return "127.0.0.1:" + raw.slice("0.0.0.0:".length);
+    if (raw.startsWith("[::]:")) return "127.0.0.1:" + raw.slice("[::]:".length);
+    if (raw.startsWith(":")) return "127.0.0.1" + raw;
+    return raw;
+  }
+
+  function formatShortConfigPath(path) {
+    const raw = String(path || "").trim();
+    if (!raw) return "config.toml";
+    const parts = raw.split(/[/\\]+/).filter(Boolean);
+    return parts.length >= 2 ? parts.slice(-2).join("/") : raw;
+  }
+
+  function setLocalInlineStatus(el, text = "", kind = "") {
+    if (!el) return;
+    el.textContent = text;
+    el.hidden = !text;
+    el.classList.remove("is-success", "is-error", "is-info");
+    if (kind) el.classList.add(`is-${kind}`);
+  }
+
+  function setSettingsSection(section, { scrollTop = true } = {}) {
+    const valid = ["cloud", "telegram", "network", "services"].includes(section) ? section : "cloud";
+    localSettingsSection = valid;
+    for (const tab of document.querySelectorAll(".settings-nav-item[data-settings-section]")) {
+      const active = tab.dataset.settingsSection === valid;
+      tab.setAttribute("aria-selected", String(active));
+      tab.tabIndex = active ? 0 : -1;
+    }
+    for (const panel of document.querySelectorAll(".settings-panel[data-settings-panel]")) {
+      panel.hidden = panel.dataset.settingsPanel !== valid;
+    }
+    if (scrollTop) {
+      const canvas = $("settings-canvas");
+      if (canvas) canvas.scrollTop = 0;
+    }
+  }
+
+  function revealSettingsField(field) {
+    const panel = field?.closest?.("[data-settings-panel]")?.dataset.settingsPanel;
+    if (panel && panel !== localSettingsSection) setSettingsSection(panel, { scrollTop: false });
+    const details = field?.closest?.("details");
+    if (details) details.open = true;
+  }
+
+  function captureLocalFormSnapshot() {
+    const form = $("local-settings-form");
+    if (!form) return "";
+    const snapshot = { proxy_mode: localProxyMode };
+    for (const el of form.elements) {
+      if (!el.name || el.hasAttribute("data-drive-language")) continue;
+      snapshot[el.name] = el.type === "checkbox" ? el.checked : el.value;
+    }
+    return JSON.stringify(snapshot);
+  }
+
+  function isLocalSettingsDirty() {
+    return Boolean(localConfigData && captureLocalFormSnapshot() !== localBaselineSnapshot);
+  }
+
+  function updateLocalSettingsDock() {
+    const dock = $("settings-save-dock");
+    if (!dock || !localConfigData) return;
+    const dirty = isLocalSettingsDirty();
+    const needsSetup = !localConfigData.configured?.cloud;
+    const hasRuntimeErr = Boolean(localConfigData.status?.mtproto_error || localConfigData.status?.external_error);
+    dock.hidden = !dirty && !needsSetup && !hasRuntimeErr;
+    const resetBtn = $("reset-local-settings");
+    if (resetBtn) resetBtn.hidden = !dirty;
+    const labelEl = $("settings-save-dock-label");
+    if (labelEl) {
+      const key = dirty
+        ? "有未保存的更改"
+        : (needsSetup ? "完成基础配置后保存并应用" : "检测到运行异常，可修改后保存重试");
+      localizeValue(labelEl, () => translate(key));
+    }
+  }
+
+  function syncLocalProxyModeUI(mode) {
+    localProxyMode = mode || "auto";
+    for (const btn of document.querySelectorAll("#local-proxy-mode [data-proxy-mode]")) {
+      btn.setAttribute("aria-pressed", String(btn.dataset.proxyMode === localProxyMode));
+    }
+    const urlRow = $("local-proxy-url-row");
+    if (urlRow) urlRow.hidden = localProxyMode !== "manual";
+    const cloudProxyRow = $("local-proxy-cloud-row");
+    if (cloudProxyRow) cloudProxyRow.hidden = localProxyMode === "direct";
+    const effEl = $("local-proxy-effective");
+    if (effEl) {
+      if (localProxyMode === "direct") {
+        effEl.textContent = translate("已设为强制直连，不经过任何代理");
+      } else if (localProxyMode === "manual") {
+        effEl.textContent = translate("支持 http:// 与 socks5:// 代理地址");
+      } else {
+        const eff = localConfigData?.status?.effective_proxy;
+        const src = localConfigData?.status?.proxy_source;
+        effEl.textContent = eff
+          ? translate("当前自动生效：{proxy}（{source}）", { proxy: eff, source: src || "auto" })
+          : translate("当前未检测到系统或环境变量代理，将直连 Telegram");
+      }
+    }
+  }
+
+  function syncLocalServerFieldStates() {
+    const form = $("local-settings-form");
+    if (!form) return;
+    const webUIOn = form.elements.namedItem("server_enable_web_ui").checked;
+    const webDAVOn = form.elements.namedItem("server_enable_webdav").checked;
+    const listenInput = form.elements.namedItem("server_listen");
+    listenInput.disabled = !webUIOn && !webDAVOn;
+    const preview = $("local-webdav-preview");
+    if (preview) preview.hidden = !webDAVOn;
+    const urlEl = $("local-settings-webdav-url");
+    if (urlEl) urlEl.textContent = `http://${displayListenHost(listenInput.value || "127.0.0.1:8788")}/dav/`;
+  }
+
+  function populateLocalConfigForm(data) {
+    localConfigData = data;
+    const form = $("local-settings-form");
+    if (!form || !data) return;
+    clearFormValidation(form, $("local-settings-error"));
+
+    const cloudReady = Boolean(data.configured?.cloud);
+    $("local-onboarding-callout").hidden = cloudReady;
+    const backBtn = $("back-from-settings");
+    if (backBtn) backBtn.disabled = !cloudReady;
+
+    const fullPath = data.config_path || "";
+    $("local-config-path").textContent = formatShortConfigPath(fullPath);
+    const copyPathBtn = $("local-copy-config-path");
+    if (copyPathBtn) copyPathBtn.title = fullPath ? `${fullPath} — ${translate("复制配置文件路径")}` : translate("复制配置文件路径");
+
+    const mtBadge = $("local-status-mtproto");
+    const mtState = data.status?.mtproto_state || "unconfigured";
+    const mtLabels = {
+      ready: "已就绪",
+      connecting: "连接中…",
+      disabled: "已关闭",
+      error: "异常",
+      unconfigured: "未配置"
+    };
+    mtBadge.textContent = translate(mtLabels[mtState] || "未配置");
+    mtBadge.className = "settings-telemetry-state " + (mtState === "ready" ? "is-ok" : mtState === "connecting" ? "is-warn" : mtState === "error" ? "is-error" : "is-muted");
+    if ($("settings-nav-dot-tg")) $("settings-nav-dot-tg").hidden = mtState !== "error";
+
+    const chBadge = $("local-status-channel");
+    const bound = Boolean(data.status?.channel_bound);
+    chBadge.textContent = translate(bound ? "已绑定" : "未绑定");
+    chBadge.className = "settings-telemetry-state " + (bound ? "is-ok" : "is-muted");
+
+    const extBadge = $("local-status-external");
+    const extOn = Boolean(data.status?.external_listening);
+    const extErr = data.status?.external_error || "";
+    extBadge.textContent = extErr
+      ? translate("监听失败")
+      : (extOn ? translate("运行中") : translate("已关闭"));
+    extBadge.className = "settings-telemetry-state " + (extErr ? "is-error" : extOn ? "is-ok" : "is-muted");
+    if ($("settings-nav-dot-ext")) $("settings-nav-dot-ext").hidden = !extErr;
+
+    const warnings = [];
+    if (data.status?.mtproto_error) warnings.push(`MTProto: ${data.status.mtproto_error}`);
+    if (extErr) warnings.push(`Server: ${extErr}`);
+    const warnEl = $("local-runtime-warning");
+    warnEl.textContent = warnings.join("\n");
+    warnEl.hidden = warnings.length === 0;
+
+    form.elements.namedItem("cloud_base_url").value = data.cloud?.base_url || "";
+    const adminTokenInput = form.elements.namedItem("cloud_admin_token");
+    adminTokenInput.value = "";
+    adminTokenInput.type = "password";
+    adminTokenInput.placeholder = data.cloud?.has_admin_token
+      ? translate("已配置（{masked}，留空保持不变）", { masked: data.cloud.admin_token_masked || "••••••" })
+      : translate("与云端 ADMIN_TOKEN 一致");
+
+    form.elements.namedItem("tg_api_id").value = data.telegram?.api_id > 0 ? String(data.telegram.api_id) : "";
+    const apiHashInput = form.elements.namedItem("tg_api_hash");
+    apiHashInput.value = "";
+    apiHashInput.type = "password";
+    apiHashInput.placeholder = data.telegram?.has_api_hash
+      ? translate("已配置（{masked}，留空保持不变）", { masked: data.telegram.api_hash_masked || "••••••" })
+      : translate("从 my.telegram.org 获取");
+
+    const botTokenInput = form.elements.namedItem("tg_bot_token");
+    botTokenInput.value = "";
+    botTokenInput.type = "password";
+    botTokenInput.placeholder = data.telegram?.has_bot_token
+      ? translate("已配置（{masked}，留空保持不变）", { masked: data.telegram.bot_token_masked || "••••••" })
+      : translate("建议使用独立 Bot B（与云端 Bot A 分开）");
+
+    form.elements.namedItem("tg_storage_chat_id").value = data.telegram?.storage_chat_id || "";
+    form.elements.namedItem("tg_upload_threads").value = String(data.telegram?.upload_threads ?? 4);
+    form.elements.namedItem("tg_download_prefetch_mib").value = String(data.telegram?.download_prefetch_mib ?? 4);
+
+    form.elements.namedItem("proxy_url").value = data.proxy?.url || "";
+    form.elements.namedItem("proxy_cloud").checked = data.proxy?.proxy_cloud !== false;
+    syncLocalProxyModeUI(data.proxy?.mode || "auto");
+
+    form.elements.namedItem("server_enable_web_ui").checked = data.server?.enable_web_ui !== false;
+    form.elements.namedItem("server_enable_webdav").checked = data.server?.enable_webdav !== false;
+    form.elements.namedItem("server_prefer_cloud_preview").checked = Boolean(data.server?.prefer_cloud_preview);
+    form.elements.namedItem("server_media_cache_max_mib").value = String(data.server?.media_cache_max_mib ?? 200);
+    const cacheUsageEl = $("local-cache-usage");
+    if (cacheUsageEl) {
+      const cBytes = Number(data.status?.cache_bytes ?? 0);
+      const cFiles = Number(data.status?.cache_files ?? 0);
+      cacheUsageEl.textContent = cFiles > 0
+        ? translate("已缓存 {size}（{count} 项）", { size: formatEntrySize(cBytes), count: cFiles })
+        : translate("暂无本地缓存");
+    }
+    form.elements.namedItem("server_listen").value = data.server?.listen || "127.0.0.1:8788";
+    form.elements.namedItem("server_webdav_username").value = data.server?.webdav_username || "";
+    const davPassInput = form.elements.namedItem("server_webdav_password");
+    davPassInput.value = "";
+    davPassInput.type = "password";
+    davPassInput.placeholder = data.server?.has_webdav_password
+      ? translate("已设置密码（留空保持不变）")
+      : translate("密码（留空免密）");
+    const clearRow = $("local-webdav-clear-row");
+    clearRow.hidden = !data.server?.has_webdav_password;
+    form.elements.namedItem("server_clear_webdav_password").checked = false;
+
+    form.elements.namedItem("sync_interval_seconds").value = String(data.sync?.interval_seconds ?? 30);
+    form.elements.namedItem("sync_page_size").value = String(data.sync?.page_size ?? 500);
+    form.elements.namedItem("desktop_close_to_tray").checked = data.desktop?.close_to_tray !== false;
+    form.elements.namedItem("desktop_start_minimized").checked = Boolean(data.desktop?.start_minimized);
+    const playerInput = form.elements.namedItem("desktop_external_player");
+    if (playerInput) playerInput.value = data.desktop?.external_player || "";
+
+    for (const toggleBtn of form.querySelectorAll(".dialog-secret-toggle")) {
+      toggleBtn.setAttribute("aria-pressed", "false");
+    }
+    syncLocalServerFieldStates();
+    localBaselineSnapshot = captureLocalFormSnapshot();
+    updateLocalSettingsDock();
+  }
+
+  async function loadLocalConfig() {
+    const data = await api("/api/local/config");
+    populateLocalConfigForm(data);
+    return data;
+  }
+
+  async function refreshLocalSettingsPage() {
+    setSettingsSection(localSettingsSection);
+    setLocalInlineStatus($("local-test-cloud-result"));
+    setLocalInlineStatus($("local-bind-channel-result"));
+    clearFormValidation($("local-settings-form"), $("local-settings-error"));
+    try {
+      await loadLocalConfig();
+    } catch (error) {
+      setAlertBox($("local-settings-error"), error.message, { error: true });
+    }
+  }
+
+  async function exitLocalSettings() {
+    if (!localConfigData?.configured?.cloud && state.config.configured?.cloud === false) return;
+    if (isLocalSettingsDirty()) {
+      const ok = await confirmAction({
+        title: "放弃未保存的更改？",
+        message: translate("你有尚未保存的客户端设置更改，离开后这些修改将丢失。"),
+        confirmLabel: translate("放弃并返回"),
+        danger: true
+      }, translate);
+      if (!ok) return;
+      populateLocalConfigForm(localConfigData);
+    }
+    commands.navigateWorkspace(state.lastWorkspaceView || "files");
+  }
+
+  function collectLocalConfigPayload() {
+    const form = $("local-settings-form");
+    const errorEl = $("local-settings-error");
+    clearFormValidation(form, errorEl);
+
+    const baseURL = form.elements.namedItem("cloud_base_url").value.trim().replace(/\/+$/, "");
+    const adminToken = form.elements.namedItem("cloud_admin_token").value.trim();
+    const apiIDRaw = form.elements.namedItem("tg_api_id").value.trim();
+    const apiID = apiIDRaw === "" ? 0 : Number(apiIDRaw);
+    const apiHash = form.elements.namedItem("tg_api_hash").value.trim();
+    const botToken = form.elements.namedItem("tg_bot_token").value.trim();
+    const chatIDStr = form.elements.namedItem("tg_storage_chat_id").value.trim();
+    const proxyURL = form.elements.namedItem("proxy_url").value.trim();
+    const listen = form.elements.namedItem("server_listen").value.trim() || "127.0.0.1:8788";
+    const interval = Number(form.elements.namedItem("sync_interval_seconds").value);
+    const pageSizeVal = Number(form.elements.namedItem("sync_page_size").value);
+    const uploadThreads = Number(form.elements.namedItem("tg_upload_threads").value);
+    const prefetchMiB = Number(form.elements.namedItem("tg_download_prefetch_mib").value);
+
+    const failField = (field, message) => {
+      revealSettingsField(field);
+      setFieldInvalid(field, true);
+      setAlertBox(errorEl, message, { error: true });
+      field.focus();
+      return null;
+    };
+
+    if (localProxyMode === "manual" && !proxyURL) {
+      return failField(form.elements.namedItem("proxy_url"), translate("手动代理模式请填写代理地址（如 http://127.0.0.1:7897 或 socks5://127.0.0.1:1080）"));
+    }
+    if (!Number.isInteger(interval) || interval < 5 || interval > 3600) {
+      return failField(form.elements.namedItem("sync_interval_seconds"), translate("后台同步间隔须为 5–3600 秒的整数"));
+    }
+    if (apiIDRaw !== "" && (!Number.isInteger(apiID) || apiID < 0)) {
+      return failField(form.elements.namedItem("tg_api_id"), translate("API ID 必须为正整数"));
+    }
+    if (chatIDStr && !/^-?\d+$/.test(chatIDStr)) {
+      return failField(form.elements.namedItem("tg_storage_chat_id"), translate("存储频道 ID 须为数字（例如 -1001234567890）"));
+    }
+
+    const cloudPayload = { base_url: baseURL };
+    if (adminToken) cloudPayload.admin_token = adminToken;
+
+    const tgPayload = {
+      api_id: apiID,
+      storage_chat_id: chatIDStr,
+      upload_threads: Number.isInteger(uploadThreads) ? uploadThreads : 4,
+      download_prefetch_mib: Number.isInteger(prefetchMiB) ? prefetchMiB : 4
+    };
+    if (apiHash) tgPayload.api_hash = apiHash;
+    if (botToken) tgPayload.bot_token = botToken;
+
+    const mediaCacheMiB = Number(form.elements.namedItem("server_media_cache_max_mib").value);
+    if (!Number.isInteger(mediaCacheMiB) || mediaCacheMiB < 0 || mediaCacheMiB > 4096) {
+      return failField(form.elements.namedItem("server_media_cache_max_mib"), translate("本地媒体缓存上限须为 0–4096 MiB 的整数"));
+    }
+
+    const serverPayload = {
+      listen,
+      enable_web_ui: form.elements.namedItem("server_enable_web_ui").checked,
+      enable_webdav: form.elements.namedItem("server_enable_webdav").checked,
+      prefer_cloud_preview: form.elements.namedItem("server_prefer_cloud_preview").checked,
+      media_cache_max_mib: mediaCacheMiB,
+      webdav_username: form.elements.namedItem("server_webdav_username").value.trim(),
+      clear_webdav_password: form.elements.namedItem("server_clear_webdav_password").checked
+    };
+    const davPass = form.elements.namedItem("server_webdav_password").value;
+    if (davPass) serverPayload.webdav_password = davPass;
+
+    return {
+      cloud: cloudPayload,
+      telegram: tgPayload,
+      proxy: {
+        mode: localProxyMode,
+        url: localProxyMode === "manual" ? proxyURL : "",
+        proxy_cloud: form.elements.namedItem("proxy_cloud").checked
+      },
+      sync: {
+        interval_seconds: interval,
+        page_size: Number.isInteger(pageSizeVal) ? pageSizeVal : 500
+      },
+      server: serverPayload,
+      desktop: {
+        close_to_tray: form.elements.namedItem("desktop_close_to_tray").checked,
+        start_minimized: form.elements.namedItem("desktop_start_minimized").checked,
+        external_player: (form.elements.namedItem("desktop_external_player")?.value || "").trim()
+      }
+    };
+  }
+
+  async function saveLocalSettings({ showNotice = true } = {}) {
+    const payload = collectLocalConfigPayload();
+    if (!payload) return null;
+    const saveBtn = $("save-local-settings");
+    const errorEl = $("local-settings-error");
+    if (saveBtn) saveBtn.disabled = true;
+    try {
+      const saved = await api("/api/local/config", {
+        method: "PUT",
+        json: payload,
+        signal: typeof AbortSignal?.timeout === "function" ? AbortSignal.timeout(30000) : undefined
+      });
+      populateLocalConfigForm(saved);
+      const freshCfg = await api("/api/config");
+      applyConfig(freshCfg);
+      if (saved.configured?.cloud) {
+        await commands.loadFolderTree();
+        state.filesLoaded = false;
+      }
+      if (showNotice) {
+        if (saved.status?.mtproto_error || saved.status?.external_error) {
+          notice(translate("配置已保存，但部分后台服务启动异常，请查看上方状态提示。"), "info");
+        } else {
+          notice(translate("本地客户端配置已保存并热生效。"));
+        }
+      }
+      return saved;
+    } catch (error) {
+      setAlertBox(errorEl, error.message, { error: true });
+      errorEl?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      return null;
+    } finally {
+      if (saveBtn) saveBtn.disabled = false;
+    }
+  }
+
+  $("back-from-settings")?.addEventListener("click", () => void exitLocalSettings());
+  $("settings").addEventListener("click", () => {
+    if (state.isLocalClient) {
+      if (!document.body.classList.contains("is-settings-mode")) {
+        commands.navigateWorkspace("settings");
+      }
+      return;
+    }
+    const form = $("settings-form");
+    clearFormValidation(form, $("settings-form-error"));
+    for (const name of ["title", "description", "maxUploadMiB"]) form.elements.namedItem(name).value = state.config[name];
+    $("settings-dialog").showModal();
+  });
+
+  const settingsNavTabs = [...document.querySelectorAll(".settings-nav-item[data-settings-section]")];
+  for (const tab of settingsNavTabs) {
+    tab.addEventListener("click", () => setSettingsSection(tab.dataset.settingsSection));
+    tab.addEventListener("keydown", (event) => {
+      const idx = settingsNavTabs.indexOf(tab);
+      if (idx < 0) return;
+      if (event.key === "ArrowDown" || event.key === "ArrowRight") {
+        event.preventDefault();
+        const next = settingsNavTabs[(idx + 1) % settingsNavTabs.length];
+        setSettingsSection(next.dataset.settingsSection);
+        next.focus();
+      } else if (event.key === "ArrowUp" || event.key === "ArrowLeft") {
+        event.preventDefault();
+        const prev = settingsNavTabs[(idx - 1 + settingsNavTabs.length) % settingsNavTabs.length];
+        setSettingsSection(prev.dataset.settingsSection);
+        prev.focus();
+      } else if (event.key === "Home") {
+        event.preventDefault();
+        setSettingsSection(settingsNavTabs[0].dataset.settingsSection);
+        settingsNavTabs[0].focus();
+      } else if (event.key === "End") {
+        event.preventDefault();
+        const last = settingsNavTabs.at(-1);
+        setSettingsSection(last.dataset.settingsSection);
+        last.focus();
+      }
+    });
+  }
+
+  $("local-copy-config-path")?.addEventListener("click", () => {
+    const fullPath = localConfigData?.config_path;
+    if (fullPath) void copyLinkText(fullPath, (msg) => notice(msg), "已复制配置文件路径");
+  });
+  $("local-pick-player")?.addEventListener("click", async () => {
+    const btn = $("local-pick-player");
+    btn.disabled = true;
+    try {
+      const res = await api("/api/local/pick-file", {
+        method: "POST",
+        json: { title: translate("选择外部播放器") },
+        signal: typeof AbortSignal?.timeout === "function" ? AbortSignal.timeout(120000) : undefined
+      });
+      if (res?.path) {
+        const input = $("local-settings-form")?.elements.namedItem("desktop_external_player");
+        if (input) {
+          input.value = res.path;
+          updateLocalSettingsDock();
+        }
+      }
+    } catch (error) {
+      notice(error.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  $("local-settings-form")?.addEventListener("input", (event) => {
+    if (event.target?.hasAttribute?.("data-drive-language")) return;
+    updateLocalSettingsDock();
+  });
+  $("local-settings-form")?.addEventListener("change", (event) => {
+    if (event.target?.hasAttribute?.("data-drive-language")) return;
+    updateLocalSettingsDock();
+  });
+  document.addEventListener("keydown", (event) => {
+    if (!document.body.classList.contains("is-settings-mode")) return;
+    if (document.querySelector("dialog[open]")) return;
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+      event.preventDefault();
+      if (!$("save-local-settings")?.disabled) void saveLocalSettings({ showNotice: true });
+      return;
+    }
+    if (event.key === "Escape" && !document.querySelector(".ui-select.is-open")) {
+      event.preventDefault();
+      void exitLocalSettings();
+    }
+  });
+  $("reset-local-settings")?.addEventListener("click", () => {
+    if (localConfigData) {
+      populateLocalConfigForm(localConfigData);
+      setLocalInlineStatus($("local-test-cloud-result"));
+      setLocalInlineStatus($("local-bind-channel-result"));
+      notice(translate("已还原未保存的更改。"), "info");
+    }
+  });
+  for (const modeBtn of document.querySelectorAll("#local-proxy-mode [data-proxy-mode]")) {
+    modeBtn.addEventListener("click", () => {
+      syncLocalProxyModeUI(modeBtn.dataset.proxyMode);
+      updateLocalSettingsDock();
+    });
+  }
+  for (const toggleBtn of document.querySelectorAll("[data-secret-toggle]")) {
+    toggleBtn.addEventListener("click", () => {
+      const fieldName = toggleBtn.dataset.secretToggle;
+      const input = $("local-settings-form")?.elements.namedItem(fieldName);
+      if (!input) return;
+      const showing = input.type === "text";
+      input.type = showing ? "password" : "text";
+      toggleBtn.setAttribute("aria-pressed", String(!showing));
+      localizeValue(toggleBtn, () => translate(showing ? "显示密钥" : "隐藏密钥"), "@aria-label");
+      localizeValue(toggleBtn, () => translate(showing ? "显示密钥" : "隐藏密钥"), "title");
+    });
+  }
+  $("local-settings-form")?.elements.namedItem("server_enable_web_ui")?.addEventListener("change", syncLocalServerFieldStates);
+  $("local-settings-form")?.elements.namedItem("server_enable_webdav")?.addEventListener("change", syncLocalServerFieldStates);
+  $("local-settings-form")?.elements.namedItem("server_listen")?.addEventListener("input", syncLocalServerFieldStates);
+  $("local-copy-webdav")?.addEventListener("click", () => {
+    const davUrl = $("local-settings-webdav-url")?.textContent;
+    if (davUrl) void copyLinkText(davUrl, (msg) => notice(msg), "已复制 WebDAV 地址");
+  });
+  $("local-test-cloud")?.addEventListener("click", async () => {
+    const form = $("local-settings-form");
+    const btn = $("local-test-cloud");
+    const resultEl = $("local-test-cloud-result");
+    const baseURL = form.elements.namedItem("cloud_base_url").value.trim().replace(/\/+$/, "");
+    const adminToken = form.elements.namedItem("cloud_admin_token").value.trim();
+    btn.disabled = true;
+    setLocalInlineStatus(resultEl, translate("正在测试连接…"), "info");
+    try {
+      const res = await api("/api/local/test-cloud", {
+        method: "POST",
+        json: { base_url: baseURL, admin_token: adminToken }
+      });
+      setLocalInlineStatus(
+        resultEl,
+        translate("连接成功：{title}（云端单文件上限 {limit} MiB）", { title: res.title || "云盘", limit: res.maxUploadMiB || 20 }),
+        "success"
+      );
+    } catch (error) {
+      setLocalInlineStatus(resultEl, error.message, "error");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  $("local-bind-channel")?.addEventListener("click", async () => {
+    const btn = $("local-bind-channel");
+    const resultEl = $("local-bind-channel-result");
+    btn.disabled = true;
+    setLocalInlineStatus(resultEl, translate("正在保存并连接 Telegram，若几秒内未自动完成，请在存储频道发送任意一条消息…"), "info");
+    try {
+      const saved = await saveLocalSettings({ showNotice: false });
+      if (!saved) {
+        setLocalInlineStatus(resultEl);
+        return;
+      }
+      const chatID = $("local-settings-form").elements.namedItem("tg_storage_chat_id").value.trim();
+      const res = await api("/api/local/bind-channel", {
+        method: "POST",
+        json: { storage_chat_id: chatID },
+        signal: typeof AbortSignal?.timeout === "function" ? AbortSignal.timeout(70000) : undefined
+      });
+      setLocalInlineStatus(
+        resultEl,
+        translate("频道绑定成功：{title}", { title: res.title || res.chat_id }),
+        "success"
+      );
+      await loadLocalConfig();
+      applyConfig(await api("/api/config"));
+    } catch (error) {
+      setLocalInlineStatus(resultEl, error.message, "error");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  $("local-clear-cache")?.addEventListener("click", async () => {
+    const btn = $("local-clear-cache");
+    btn.disabled = true;
+    try {
+      await api("/api/local/clear-cache", { method: "POST" });
+      clearCoverCache();
+      const cacheUsageEl = $("local-cache-usage");
+      if (cacheUsageEl) cacheUsageEl.textContent = translate("暂无本地缓存");
+      notice(translate("已清理本地缩略图与媒体预览缓存。"));
+    } catch (error) {
+      setAlertBox($("local-settings-error"), error.message, { error: true });
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  $("local-full-resync")?.addEventListener("click", async () => {
+    const btn = $("local-full-resync");
+    btn.disabled = true;
+    try {
+      const res = await api("/api/local/sync?full=1", {
+        method: "POST",
+        signal: typeof AbortSignal?.timeout === "function" ? AbortSignal.timeout(60000) : undefined
+      });
+      await commands.loadFolderTree();
+      await commands.refreshFiles();
+      notice(translate("全量重建镜像完成，共同步 {count} 条记录。", { count: res.applied_rows ?? 0 }));
+    } catch (error) {
+      setAlertBox($("local-settings-error"), error.message, { error: true });
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  $("local-settings-form")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    await saveLocalSettings({ showNotice: true });
+  });
+  $("settings-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.target;
+    const errorEl = $("settings-form-error");
+    clearFormValidation(form, errorEl);
+    const titleInput = form.elements.namedItem("title");
+    const maxInput = form.elements.namedItem("maxUploadMiB");
+    const title = titleInput.value.trim();
+    const maxUploadMiB = Number(maxInput.value);
+    if (!title || !Number.isInteger(maxUploadMiB) || maxUploadMiB < 1 || maxUploadMiB > 20) {
+      if (!title) setFieldInvalid(titleInput, true);
+      if (!Number.isInteger(maxUploadMiB) || maxUploadMiB < 1 || maxUploadMiB > 20) setFieldInvalid(maxInput, true);
+      setAlertBox(errorEl, translate("请填写站点名称，上传限制须为 1–20 MiB"), { error: true });
+      (!title ? titleInput : maxInput).focus();
+      return;
+    }
+    const submitBtn = form.querySelector("button.primary");
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      const payload = {
+        title,
+        description: form.elements.namedItem("description").value.trim(),
+        maxUploadMiB
+      };
+      applyConfig(await api("/api/config", { method: "PUT", json: payload }));
+      $("settings-dialog").close();
+      notice(translate("设置已保存。其他地区可能稍后更新。"));
+    } catch (error) {
+      setAlertBox(errorEl, error.message, { error: true });
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  });
+
+  onLogout(() => {
+    $("settings-dialog").close();
+  });
+
+  Object.assign(commands, {
+    refreshLocalSettingsPage,
+    exitLocalSettings,
+    isLocalSettingsDirty
+  });
+}
