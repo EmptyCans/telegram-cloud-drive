@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 
@@ -78,6 +79,39 @@ type Stats struct {
 	DirectFiles  int64 `json:"direct_files"`
 	MTProtoFiles int64 `json:"mtproto_files"`
 	TotalBytes   int64 `json:"total_bytes"`
+}
+
+type TelegramRef struct {
+	ChatID    int64
+	MessageID int
+}
+
+func ResolveTelegramRef(rawChatID *string, rawMsgID *string, defaultChatID int64) (TelegramRef, bool) {
+	if rawMsgID == nil {
+		return TelegramRef{}, false
+	}
+	midStr := strings.TrimSpace(*rawMsgID)
+	if midStr == "" {
+		return TelegramRef{}, false
+	}
+	mid, err := strconv.Atoi(midStr)
+	if err != nil || mid <= 0 {
+		return TelegramRef{}, false
+	}
+	cid := defaultChatID
+	if rawChatID != nil {
+		if cidStr := strings.TrimSpace(*rawChatID); cidStr != "" {
+			parsed, err := strconv.ParseInt(cidStr, 10, 64)
+			if err != nil || parsed == 0 {
+				return TelegramRef{}, false
+			}
+			cid = parsed
+		}
+	}
+	if cid == 0 {
+		return TelegramRef{}, false
+	}
+	return TelegramRef{ChatID: cid, MessageID: mid}, true
 }
 
 type PathResolution struct {
@@ -646,6 +680,194 @@ func (s *Store) IsInImageHost(ctx context.Context, folderID *string) (bool, erro
 		WHERE e.kind = 'folder' AND e.deleted_at IS NULL
 	) SELECT EXISTS (SELECT 1 FROM anc WHERE image_host = 1)`, *folderID).Scan(&hit)
 	return hit != 0, err
+}
+
+// CollectUnsharedTelegramRefs returns all Telegram message references under rootEntryID
+// (including rootEntryID itself if it is a file) that are not referenced by any active
+// file outside that subtree, grouped by effective Telegram chat ID.
+func (s *Store) CollectUnsharedTelegramRefs(ctx context.Context, rootEntryID string, defaultChatID int64) (map[int64][]int, error) {
+	rootEntryID = strings.TrimSpace(rootEntryID)
+	if rootEntryID == "" {
+		return nil, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `WITH RECURSIVE subtree(id) AS (
+		SELECT id FROM entries WHERE id = ? AND deleted_at IS NULL
+		UNION ALL
+		SELECT e.id FROM entries e
+		JOIN subtree sub ON e.parent_id = sub.id
+		WHERE e.deleted_at IS NULL
+	)
+	SELECT id, telegram_chat_id, telegram_message_id
+	FROM entries
+	WHERE id IN (SELECT id FROM subtree)
+	  AND kind = 'file'
+	  AND deleted_at IS NULL
+	  AND telegram_message_id IS NOT NULL
+	  AND telegram_message_id != ''`, rootEntryID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var candidates []TelegramRef
+	var excludedIDs []string
+	for rows.Next() {
+		var id string
+		var rawChat, rawMsg sql.NullString
+		if err := rows.Scan(&id, &rawChat, &rawMsg); err != nil {
+			return nil, err
+		}
+		excludedIDs = append(excludedIDs, id)
+		if ref, ok := ResolveTelegramRef(nullStrPtr(rawChat), nullStrPtr(rawMsg), defaultChatID); ok {
+			candidates = append(candidates, ref)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return s.FilterUnsharedTelegramRefs(ctx, candidates, excludedIDs, defaultChatID)
+}
+
+// CollectChildFileTelegramRefs collects active file entries at (parentID, name)
+// before an overwrite request is proxied to the cloud Worker.
+func (s *Store) CollectChildFileTelegramRefs(ctx context.Context, parentID *string, name string, defaultChatID int64) ([]TelegramRef, []string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, nil, nil
+	}
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if parentID == nil || *parentID == "" {
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT id, telegram_chat_id, telegram_message_id
+			 FROM entries
+			 WHERE parent_id IS NULL AND name = ? AND kind = 'file' AND deleted_at IS NULL`,
+			name,
+		)
+	} else {
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT id, telegram_chat_id, telegram_message_id
+			 FROM entries
+			 WHERE parent_id = ? AND name = ? AND kind = 'file' AND deleted_at IS NULL`,
+			*parentID, name,
+		)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+
+	var candidates []TelegramRef
+	var ids []string
+	for rows.Next() {
+		var id string
+		var rawChat, rawMsg sql.NullString
+		if err := rows.Scan(&id, &rawChat, &rawMsg); err != nil {
+			return nil, nil, err
+		}
+		ids = append(ids, id)
+		if ref, ok := ResolveTelegramRef(nullStrPtr(rawChat), nullStrPtr(rawMsg), defaultChatID); ok {
+			candidates = append(candidates, ref)
+		}
+	}
+	return candidates, ids, rows.Err()
+}
+
+// FilterUnsharedTelegramRefs removes any candidate (ChatID, MessageID) that is still
+// referenced by an active file entry outside excludedEntryIDs.
+func (s *Store) FilterUnsharedTelegramRefs(ctx context.Context, candidates []TelegramRef, excludedEntryIDs []string, defaultChatID int64) (map[int64][]int, error) {
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	seenCandidate := make(map[TelegramRef]struct{}, len(candidates))
+	unique := make([]TelegramRef, 0, len(candidates))
+	msgSet := make(map[string]struct{}, len(candidates))
+	msgList := make([]string, 0, len(candidates))
+	for _, ref := range candidates {
+		if ref.ChatID == 0 || ref.MessageID <= 0 {
+			continue
+		}
+		if _, dup := seenCandidate[ref]; dup {
+			continue
+		}
+		seenCandidate[ref] = struct{}{}
+		unique = append(unique, ref)
+		msgStr := strconv.Itoa(ref.MessageID)
+		if _, exists := msgSet[msgStr]; !exists {
+			msgSet[msgStr] = struct{}{}
+			msgList = append(msgList, msgStr)
+		}
+	}
+	if len(unique) == 0 {
+		return nil, nil
+	}
+
+	excluded := make(map[string]struct{}, len(excludedEntryIDs))
+	for _, id := range excludedEntryIDs {
+		if id != "" {
+			excluded[id] = struct{}{}
+		}
+	}
+
+	stillActive := make(map[TelegramRef]struct{})
+	const chunkSize = 400
+	for start := 0; start < len(msgList); start += chunkSize {
+		end := start + chunkSize
+		if end > len(msgList) {
+			end = len(msgList)
+		}
+		chunk := msgList[start:end]
+		placeholders := strings.Repeat("?,", len(chunk))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]any, len(chunk))
+		for i, m := range chunk {
+			args[i] = m
+		}
+		rows, err := s.db.QueryContext(ctx,
+			`SELECT id, telegram_chat_id, telegram_message_id
+			 FROM entries
+			 WHERE deleted_at IS NULL
+			   AND kind = 'file'
+			   AND telegram_message_id IN (`+placeholders+`)`,
+			args...,
+		)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id string
+			var rawChat, rawMsg sql.NullString
+			if err := rows.Scan(&id, &rawChat, &rawMsg); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if _, skip := excluded[id]; skip {
+				continue
+			}
+			if ref, ok := ResolveTelegramRef(nullStrPtr(rawChat), nullStrPtr(rawMsg), defaultChatID); ok {
+				stillActive[ref] = struct{}{}
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+
+	out := make(map[int64][]int)
+	for _, ref := range unique {
+		if _, active := stillActive[ref]; active {
+			continue
+		}
+		out[ref.ChatID] = append(out[ref.ChatID], ref.MessageID)
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
 }
 
 func (s *Store) ResolvePath(ctx context.Context, rawPath string) (PathResolution, error) {

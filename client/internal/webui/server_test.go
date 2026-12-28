@@ -155,6 +155,25 @@ func newMockCloudServer(t *testing.T) (*httptest.Server, *mockCloud) {
 		case r.URL.Path == "/api/entries/register" && r.Method == http.MethodPost:
 			var body cloud.RegisterRequest
 			_ = json.NewDecoder(r.Body).Decode(&body)
+			var replaced []cloud.ReplacedRef
+			if body.Overwrite {
+				now := time.Now().UTC().Format(time.RFC3339Nano)
+				for id, existing := range mc.entries {
+					sameParent := (existing.ParentID == nil && body.Parent == nil) ||
+						(existing.ParentID != nil && body.Parent != nil && *existing.ParentID == *body.Parent)
+					if existing.DeletedAt == nil && existing.Kind == "file" && existing.Name == body.Name && sameParent {
+						mc.seq++
+						existing.DeletedAt = &now
+						existing.SyncSeq = mc.seq
+						mc.entries[id] = existing
+						replaced = append(replaced, cloud.ReplacedRef{
+							ID:                existing.ID,
+							TelegramChatID:    existing.TelegramChatID,
+							TelegramMessageID: existing.TelegramMessageID,
+						})
+					}
+				}
+			}
 			mc.seq++
 			mc.nextID++
 			id := fmt.Sprintf("00000000-0000-0000-0000-%012d", mc.nextID)
@@ -170,7 +189,7 @@ func newMockCloudServer(t *testing.T) (*httptest.Server, *mockCloud) {
 			}
 			mc.entries[id] = e
 			w.WriteHeader(http.StatusCreated)
-			_ = json.NewEncoder(w).Encode(cloud.RegisterResponse{Entry: e})
+			_ = json.NewEncoder(w).Encode(cloud.RegisterResponse{Entry: e, Replaced: replaced})
 		case r.Method == http.MethodPatch:
 			id := r.URL.Path[len("/api/entries/"):]
 			var body map[string]any
@@ -191,14 +210,30 @@ func newMockCloudServer(t *testing.T) (*httptest.Server, *mockCloud) {
 			mc.entries[id] = e
 			_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
 		case r.Method == http.MethodDelete:
-			id := r.URL.Path[len("/api/entries/"):]
-			e := mc.entries[id]
-			mc.seq++
+			targetID := r.URL.Path[len("/api/entries/"):]
+			toDelete := map[string]bool{targetID: true}
+			changed := true
+			for changed {
+				changed = false
+				for id, existing := range mc.entries {
+					if !toDelete[id] && existing.DeletedAt == nil && existing.ParentID != nil && toDelete[*existing.ParentID] {
+						toDelete[id] = true
+						changed = true
+					}
+				}
+			}
 			now := time.Now().UTC().Format(time.RFC3339Nano)
-			e.DeletedAt = &now
-			e.SyncSeq = mc.seq
-			mc.entries[id] = e
-			_ = json.NewEncoder(w).Encode(map[string]int{"removed": 1})
+			removed := 0
+			for id := range toDelete {
+				if e, ok := mc.entries[id]; ok && e.DeletedAt == nil {
+					mc.seq++
+					e.DeletedAt = &now
+					e.SyncSeq = mc.seq
+					mc.entries[id] = e
+					removed++
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]int{"removed": removed})
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -565,5 +600,109 @@ func TestLocalConfigAPIAndModeGating(t *testing.T) {
 	intHandler.ServeHTTP(cachedFullW, cloudReq)
 	if cachedFullW.Code != http.StatusOK || !bytes.Equal(cachedFullW.Body.Bytes(), cloudPayload) {
 		t.Fatalf("expected disk LRU cache hit after cloud closed, got status=%d", cachedFullW.Code)
+	}
+}
+
+func TestWebUIOverwriteAndFolderDeleteReclaimTelegramMessages(t *testing.T) {
+	cloudSrv, mc := newMockCloudServer(t)
+	defer cloudSrv.Close()
+
+	dir := t.TempDir()
+	cfg := &config.Config{
+		DataDir:  dir,
+		Cloud:    config.CloudConfig{BaseURL: cloudSrv.URL, AdminToken: "test-token-12345"},
+		Telegram: config.TelegramConfig{StorageChatID: -1001234567890},
+		Server:   config.ServerConfig{Listen: "127.0.0.1:8788"},
+		Sync:     config.SyncConfig{PageSize: 100},
+	}
+	st, err := store.Open(filepath.Join(dir, "mirror.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cl := cloud.New(cfg.Cloud.BaseURL, cfg.Cloud.AdminToken)
+	sy := syncer.New(cl, st, 100)
+	media := newMockMedia()
+	srv := NewServer(cfg, st, cl, sy, media)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. Upload initial file via /api/upload?mode=mtproto -> msg 1001, then overwrite=1 -> msg 1002; msg 1001 must be deleted.
+	up1, err := http.Post(ts.URL+"/api/upload?name=video.mp4&mode=mtproto", "application/octet-stream", bytes.NewReader([]byte("v1-payload")))
+	if err != nil || up1.StatusCode != http.StatusCreated {
+		t.Fatalf("initial /api/upload failed: status=%v err=%v", up1, err)
+	}
+	up1.Body.Close()
+
+	up2, err := http.Post(ts.URL+"/api/upload?name=video.mp4&mode=mtproto&overwrite=1", "application/octet-stream", bytes.NewReader([]byte("v2-payload")))
+	if err != nil || up2.StatusCode != http.StatusCreated {
+		t.Fatalf("overwrite /api/upload failed: status=%v err=%v", up2, err)
+	}
+	up2.Body.Close()
+
+	media.mu.Lock()
+	_, msg1001Alive := media.files[1001]
+	_, msg1002Alive := media.files[1002]
+	media.mu.Unlock()
+	if msg1001Alive || !msg1002Alive {
+		t.Fatalf("expected msg 1001 reclaimed and msg 1002 retained, got 1001=%v 1002=%v", msg1001Alive, msg1002Alive)
+	}
+
+	// 2. Create folder tree and delete the folder via DELETE /api/entries/<folderID>; nested messages must be reclaimed while shared copies survive.
+	mkResp, err := http.Post(ts.URL+"/api/folders", "application/json", bytes.NewReader([]byte(`{"name":"Docs"}`)))
+	if err != nil || mkResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/folders failed: %v", err)
+	}
+	var folder struct {
+		ID string `json:"id"`
+	}
+	_ = json.NewDecoder(mkResp.Body).Decode(&folder)
+	mkResp.Body.Close()
+
+	for _, name := range []string{"nested-only.pdf", "shared-doc.pdf"} {
+		resp, err := http.Post(ts.URL+"/api/upload?parent="+folder.ID+"&name="+name+"&mode=mtproto", "application/octet-stream", bytes.NewReader([]byte("doc-"+name)))
+		if err != nil || resp.StatusCode != http.StatusCreated {
+			t.Fatalf("upload %s failed: %v", name, err)
+		}
+		resp.Body.Close()
+	}
+
+	// Add an active copy at root sharing msg 1004 ("shared-doc.pdf").
+	mc.mu.Lock()
+	for _, e := range mc.entries {
+		if e.Name == "shared-doc.pdf" && e.DeletedAt == nil {
+			mc.seq++
+			mc.nextID++
+			clone := e
+			clone.ID = fmt.Sprintf("00000000-0000-0000-0000-%012d", mc.nextID)
+			clone.ParentID = nil
+			clone.Name = "shared-root-copy.pdf"
+			clone.SyncSeq = mc.seq
+			mc.entries[clone.ID] = clone
+			break
+		}
+	}
+	mc.mu.Unlock()
+	if _, err := sy.SyncOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	delReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/entries/"+folder.ID, nil)
+	delResp, err := http.DefaultClient.Do(delReq)
+	if err != nil || delResp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE folder failed: status=%v err=%v", delResp, err)
+	}
+	delResp.Body.Close()
+
+	media.mu.Lock()
+	_, msg1003Alive := media.files[1003]
+	_, msg1004Alive := media.files[1004]
+	media.mu.Unlock()
+	if msg1003Alive {
+		t.Fatalf("expected nested folder file msg 1003 to be deleted from Telegram")
+	}
+	if !msg1004Alive {
+		t.Fatalf("expected shared ref msg 1004 to be preserved for active root copy")
 	}
 }

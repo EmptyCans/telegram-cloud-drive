@@ -590,23 +590,23 @@ func runRemove(ctx context.Context, cfg *config.Config, st *store.Store, args []
 		return err
 	}
 
+	var batches map[int64][]int
+	if cfg.ValidateTelegram() == nil {
+		batches, _ = st.CollectUnsharedTelegramRefs(ctx, entry.ID, cfg.Telegram.StorageChatID)
+	}
 	if _, err := cl.DeleteEntry(ctx, entry.ID); err != nil {
 		return err
 	}
-	// If Telegram credentials are configured and entry is a file with msg id, also try MTProto delete (no 48h cap).
-	if entry.Kind == "file" && entry.TelegramMessageID != nil && cfg.ValidateTelegram() == nil {
-		cid := cfg.Telegram.StorageChatID
-		if entry.TelegramChatID != nil && *entry.TelegramChatID != "" {
-			if parsed, err := strconv.ParseInt(*entry.TelegramChatID, 10, 64); err == nil {
-				cid = parsed
-			}
-		}
-		if mid, err := strconv.Atoi(*entry.TelegramMessageID); err == nil && mid > 0 {
-			if eng, err := tg.NewEngine(cfg, st); err == nil {
-				if err := eng.Start(ctx); err == nil {
-					_ = eng.DeleteMessages(ctx, cid, []int{mid})
-					_ = eng.Close()
+	// If Telegram credentials are configured, reclaim unshared file/subtree messages via MTProto (no 48h cap).
+	if len(batches) > 0 && cfg.ValidateTelegram() == nil {
+		if eng, err := tg.NewEngine(cfg, st); err == nil {
+			if err := eng.Start(ctx); err == nil {
+				for cid, mids := range batches {
+					if cid != 0 && len(mids) > 0 {
+						_ = eng.DeleteMessages(ctx, cid, mids)
+					}
 				}
+				_ = eng.Close()
 			}
 		}
 	}

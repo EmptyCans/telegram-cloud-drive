@@ -1396,7 +1396,10 @@ func (s *Server) handleEntryByID(w http.ResponseWriter, r *http.Request) {
 
 	switch r.Method {
 	case http.MethodDelete:
-		entry, _ := s.store.GetByID(r.Context(), id)
+		var batches map[int64][]int
+		if snap.media != nil {
+			batches, _ = s.store.CollectUnsharedTelegramRefs(r.Context(), id, snap.cfg.Telegram.StorageChatID)
+		}
 		rec := newBodyRecorder()
 		status, err := snap.cloud.ProxyRequest(rec, r, nil, 0)
 		if err != nil {
@@ -1404,17 +1407,7 @@ func (s *Server) handleEntryByID(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if status >= 200 && status < 300 {
-			if snap.media != nil && entry != nil && entry.Kind == "file" && entry.TelegramMessageID != nil {
-				cid := snap.cfg.Telegram.StorageChatID
-				if entry.TelegramChatID != nil && *entry.TelegramChatID != "" {
-					if parsed, err := strconv.ParseInt(*entry.TelegramChatID, 10, 64); err == nil {
-						cid = parsed
-					}
-				}
-				if mid, err := strconv.Atoi(*entry.TelegramMessageID); err == nil && mid > 0 {
-					_ = snap.media.DeleteMessages(r.Context(), cid, []int{mid})
-				}
-			}
+			s.deleteTelegramBatches(r.Context(), snap.media, batches)
 			if snap.syncer != nil {
 				_, _ = snap.syncer.SyncOnce(r.Context())
 			}
@@ -1565,10 +1558,17 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	size, err := io.Copy(tmp, fileReader)
+	maxBytes := int64(maxLocalUploadMiB) * miBBytes
+	size, err := io.Copy(tmp, io.LimitReader(fileReader, maxBytes+1))
 	if err != nil {
 		markTransferErr("接收文件数据失败: " + err.Error())
 		writeErr(w, http.StatusBadRequest, "接收文件数据失败: "+err.Error())
+		return
+	}
+	if size > maxBytes {
+		msg := fmt.Sprintf("单文件不能超过 %d MiB", maxLocalUploadMiB)
+		markTransferErr(msg)
+		writeErr(w, http.StatusRequestEntityTooLarge, msg)
 		return
 	}
 	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
@@ -1596,12 +1596,12 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusRequestEntityTooLarge, msg)
 			return
 		}
-		s.proxySmallUploadToCloud(w, r, snap, tmp, size, reqContentType, txID)
+		s.proxySmallUploadToCloud(w, r, snap, tmp, size, reqContentType, txID, parentID, name, overwrite)
 		return
 	}
 
 	if !forceMTProto && size > 0 && size <= int64(cloudLimitMiB)*miBBytes {
-		if s.proxySmallUploadToCloud(w, r, snap, tmp, size, reqContentType, txID) {
+		if s.proxySmallUploadToCloud(w, r, snap, tmp, size, reqContentType, txID, parentID, name, overwrite) {
 			return
 		}
 		return
@@ -1687,10 +1687,27 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	if snap.syncer != nil {
 		_, _ = snap.syncer.SyncOnce(r.Context())
 	}
+	if len(regResp.Replaced) > 0 && snap.media != nil {
+		candidates, excludedIDs := cloud.ReplacedTelegramRefs(regResp.Replaced, snap.cfg.Telegram.StorageChatID)
+		if batches, ferr := s.store.FilterUnsharedTelegramRefs(r.Context(), candidates, excludedIDs, snap.cfg.Telegram.StorageChatID); ferr == nil {
+			s.deleteTelegramBatches(r.Context(), snap.media, batches)
+		}
+	}
 	s.updateTransfer(txID, func(t *TransferState) {
 		t.Status = "done"
 	})
 	writeJSON(w, http.StatusCreated, regResp)
+}
+
+func (s *Server) deleteTelegramBatches(ctx context.Context, media dav.MediaBackend, batches map[int64][]int) {
+	if media == nil || len(batches) == 0 {
+		return
+	}
+	for cid, mids := range batches {
+		if cid != 0 && len(mids) > 0 {
+			_ = media.DeleteMessages(ctx, cid, mids)
+		}
+	}
 }
 
 type progressReader struct {
@@ -1711,7 +1728,14 @@ func (p *progressReader) Read(b []byte) (int, error) {
 	return n, err
 }
 
-func (s *Server) proxySmallUploadToCloud(w http.ResponseWriter, r *http.Request, snap runtimeSnapshot, tmp *os.File, size int64, contentType string, txID string) bool {
+func (s *Server) proxySmallUploadToCloud(w http.ResponseWriter, r *http.Request, snap runtimeSnapshot, tmp *os.File, size int64, contentType string, txID string, parentID *string, name string, overwrite bool) bool {
+	var (
+		overwriteCandidates []store.TelegramRef
+		overwriteIDs        []string
+	)
+	if overwrite && snap.media != nil && snap.cfg != nil {
+		overwriteCandidates, overwriteIDs, _ = s.store.CollectChildFileTelegramRefs(r.Context(), parentID, name, snap.cfg.Telegram.StorageChatID)
+	}
 	clone := r.Clone(r.Context())
 	if clone.URL != nil {
 		q := clone.URL.Query()
@@ -1764,6 +1788,11 @@ func (s *Server) proxySmallUploadToCloud(w http.ResponseWriter, r *http.Request,
 		}
 		if snap.syncer != nil {
 			_, _ = snap.syncer.SyncOnce(r.Context())
+		}
+		if len(overwriteCandidates) > 0 && snap.media != nil && snap.cfg != nil {
+			if batches, ferr := s.store.FilterUnsharedTelegramRefs(r.Context(), overwriteCandidates, overwriteIDs, snap.cfg.Telegram.StorageChatID); ferr == nil {
+				s.deleteTelegramBatches(r.Context(), snap.media, batches)
+			}
 		}
 		if txID != "" {
 			s.updateTransfer(txID, func(t *TransferState) {

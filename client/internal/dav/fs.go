@@ -44,6 +44,84 @@ type Config struct {
 	Media         MediaBackend
 }
 
+const maxDavUploadBytes int64 = 2000 * 1024 * 1024
+
+type putTrackerKey struct{}
+type copyReadTrackerKey struct{}
+
+type putBodyTracker struct {
+	rc       io.ReadCloser
+	expected int64
+
+	mu      sync.Mutex
+	read    int64
+	sawEOF  bool
+	readErr error
+}
+
+func (t *putBodyTracker) Read(p []byte) (int, error) {
+	if t.rc == nil {
+		t.mu.Lock()
+		t.sawEOF = true
+		t.mu.Unlock()
+		return 0, io.EOF
+	}
+	n, err := t.rc.Read(p)
+	t.mu.Lock()
+	t.read += int64(n)
+	if errors.Is(err, io.EOF) {
+		t.sawEOF = true
+	} else if err != nil && t.readErr == nil {
+		t.readErr = err
+	}
+	t.mu.Unlock()
+	return n, err
+}
+
+func (t *putBodyTracker) Close() error {
+	if t.rc == nil {
+		return nil
+	}
+	return t.rc.Close()
+}
+
+func (t *putBodyTracker) VerifyComplete() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.readErr != nil {
+		return t.readErr
+	}
+	if !t.sawEOF {
+		return io.ErrUnexpectedEOF
+	}
+	if t.expected >= 0 && t.read != t.expected {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+
+type copyReadTracker struct {
+	mu  sync.Mutex
+	err error
+}
+
+func (c *copyReadTracker) recordErr(err error) {
+	if err == nil || errors.Is(err, io.EOF) {
+		return
+	}
+	c.mu.Lock()
+	if c.err == nil {
+		c.err = err
+	}
+	c.mu.Unlock()
+}
+
+func (c *copyReadTracker) Err() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.err
+}
+
 func NewHandler(cfg Config) http.Handler {
 	if cfg.Prefix == "" {
 		cfg.Prefix = "/dav"
@@ -71,6 +149,17 @@ func NewHandler(cfg Config) http.Handler {
 				http.Error(w, "Unauthorized", http.StatusUnauthorized)
 				return
 			}
+		}
+		switch r.Method {
+		case http.MethodPut:
+			tracker := &putBodyTracker{
+				rc:       r.Body,
+				expected: r.ContentLength,
+			}
+			r = r.WithContext(context.WithValue(r.Context(), putTrackerKey{}, tracker))
+			r.Body = tracker
+		case "COPY":
+			r = r.WithContext(context.WithValue(r.Context(), copyReadTrackerKey{}, &copyReadTracker{}))
 		}
 		h.ServeHTTP(w, r)
 	})
@@ -100,7 +189,13 @@ func (d *driveFS) Mkdir(ctx context.Context, name string, _ os.FileMode) error {
 		return err
 	}
 	if res.Exists {
-		return os.ErrExist
+		if ctx.Value(copyReadTrackerKey{}) != nil && res.Entry.Kind == "file" {
+			if err := d.removeEntry(ctx, res.Entry.ID); err != nil {
+				return err
+			}
+		} else {
+			return os.ErrExist
+		}
 	}
 	if !res.ParentExists {
 		return os.ErrNotExist
@@ -108,7 +203,9 @@ func (d *driveFS) Mkdir(ctx context.Context, name string, _ os.FileMode) error {
 	if _, err := d.cloud.CreateFolder(ctx, res.ParentID, res.Name); err != nil {
 		return mapCloudErr(err)
 	}
-	_, _ = d.syncer.SyncOnce(ctx)
+	if d.syncer != nil {
+		_, _ = d.syncer.SyncOnce(ctx)
+	}
 	return nil
 }
 
@@ -127,6 +224,32 @@ func (d *driveFS) Stat(ctx context.Context, name string) (os.FileInfo, error) {
 	return entryToFileInfo(res.Entry), nil
 }
 
+func (d *driveFS) deleteMessageBatches(ctx context.Context, batches map[int64][]int) {
+	if d.media == nil || len(batches) == 0 {
+		return
+	}
+	for cid, mids := range batches {
+		if cid != 0 && len(mids) > 0 {
+			_ = d.media.DeleteMessages(ctx, cid, mids)
+		}
+	}
+}
+
+func (d *driveFS) removeEntry(ctx context.Context, entryID string) error {
+	var batches map[int64][]int
+	if d.media != nil {
+		batches, _ = d.store.CollectUnsharedTelegramRefs(ctx, entryID, d.storageChatID)
+	}
+	if _, err := d.cloud.DeleteEntry(ctx, entryID); err != nil {
+		return mapCloudErr(err)
+	}
+	d.deleteMessageBatches(ctx, batches)
+	if d.syncer != nil {
+		_, _ = d.syncer.SyncOnce(ctx)
+	}
+	return nil
+}
+
 func (d *driveFS) RemoveAll(ctx context.Context, name string) error {
 	p := cleanDavPath(name)
 	if p == "/" {
@@ -139,22 +262,12 @@ func (d *driveFS) RemoveAll(ctx context.Context, name string) error {
 	if !res.Exists {
 		return os.ErrNotExist
 	}
-	if _, err := d.cloud.DeleteEntry(ctx, res.Entry.ID); err != nil {
-		return mapCloudErr(err)
+	// During WebDAV COPY onto an existing file, x/net/webdav calls RemoveAll(dst) before reading src.
+	// Defer file replacement to davWriteFile.Close() (or Mkdir if src is a folder) so an aborted COPY preserves dst.
+	if ctx.Value(copyReadTrackerKey{}) != nil && res.Entry.Kind == "file" {
+		return nil
 	}
-	if d.media != nil && res.Entry.Kind == "file" && res.Entry.TelegramMessageID != nil {
-		cid := d.storageChatID
-		if res.Entry.TelegramChatID != nil && *res.Entry.TelegramChatID != "" {
-			if parsed, err := strconv.ParseInt(*res.Entry.TelegramChatID, 10, 64); err == nil {
-				cid = parsed
-			}
-		}
-		if mid, err := strconv.Atoi(*res.Entry.TelegramMessageID); err == nil && mid > 0 {
-			_ = d.media.DeleteMessages(ctx, cid, []int{mid})
-		}
-	}
-	_, _ = d.syncer.SyncOnce(ctx)
-	return nil
+	return d.removeEntry(ctx, res.Entry.ID)
 }
 
 func (d *driveFS) Rename(ctx context.Context, oldName, newName string) error {
@@ -181,9 +294,14 @@ func (d *driveFS) Rename(ctx context.Context, oldName, newName string) error {
 		return os.ErrNotExist
 	}
 	if dst.Exists {
+		var batches map[int64][]int
+		if d.media != nil {
+			batches, _ = d.store.CollectUnsharedTelegramRefs(ctx, dst.Entry.ID, d.storageChatID)
+		}
 		if _, err := d.cloud.DeleteEntry(ctx, dst.Entry.ID); err != nil {
 			return mapCloudErr(err)
 		}
+		d.deleteMessageBatches(ctx, batches)
 	}
 
 	sameParent := ptrEqual(src.ParentID, dst.ParentID)
@@ -197,7 +315,9 @@ func (d *driveFS) Rename(ctx context.Context, oldName, newName string) error {
 			return mapCloudErr(err)
 		}
 	}
-	_, _ = d.syncer.SyncOnce(ctx)
+	if d.syncer != nil {
+		_, _ = d.syncer.SyncOnce(ctx)
+	}
 	return nil
 }
 
@@ -229,12 +349,17 @@ func (d *driveFS) OpenFile(ctx context.Context, name string, flag int, _ os.File
 		if err != nil {
 			return nil, err
 		}
+		putTracker, _ := ctx.Value(putTrackerKey{}).(*putBodyTracker)
+		copyTracker, _ := ctx.Value(copyReadTrackerKey{}).(*copyReadTracker)
 		return &davWriteFile{
-			fs:       d,
-			parentID: res.ParentID,
-			name:     res.Name,
-			tmp:      tmpFile,
-			tmpPath:  tmpFile.Name(),
+			fs:          d,
+			reqCtx:      ctx,
+			putTracker:  putTracker,
+			copyTracker: copyTracker,
+			parentID:    res.ParentID,
+			name:        res.Name,
+			tmp:         tmpFile,
+			tmpPath:     tmpFile.Name(),
 		}, nil
 	}
 
@@ -255,10 +380,12 @@ func (d *driveFS) OpenFile(ctx context.Context, name string, flag int, _ os.File
 			info:     entryToFileInfo(res.Entry),
 		}, nil
 	}
+	copyTracker, _ := ctx.Value(copyReadTrackerKey{}).(*copyReadTracker)
 	return &davReadFile{
-		fs:    d,
-		entry: res.Entry,
-		info:  entryToFileInfo(res.Entry),
+		fs:          d,
+		entry:       res.Entry,
+		info:        entryToFileInfo(res.Entry),
+		copyTracker: copyTracker,
 	}, nil
 }
 
@@ -356,13 +483,14 @@ func (d *davDir) Readdir(count int) ([]os.FileInfo, error) {
 }
 
 type davReadFile struct {
-	fs     *driveFS
-	entry  *store.Entry
-	info   entryFileInfo
-	mu     sync.Mutex
-	stream *tg.StreamReader
-	offset int64
-	closed bool
+	fs          *driveFS
+	entry       *store.Entry
+	info        entryFileInfo
+	copyTracker *copyReadTracker
+	mu          sync.Mutex
+	stream      *tg.StreamReader
+	offset      int64
+	closed      bool
 }
 
 func (f *davReadFile) Stat() (os.FileInfo, error) { return f.info, nil }
@@ -415,13 +543,22 @@ func (f *davReadFile) Read(p []byte) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.closed {
+		if f.copyTracker != nil {
+			f.copyTracker.recordErr(io.ErrClosedPipe)
+		}
 		return 0, io.ErrClosedPipe
 	}
 	if err := f.ensureStreamLocked(); err != nil {
+		if f.copyTracker != nil {
+			f.copyTracker.recordErr(err)
+		}
 		return 0, err
 	}
 	n, err := f.stream.Read(p)
 	f.offset += int64(n)
+	if f.copyTracker != nil {
+		f.copyTracker.recordErr(err)
+	}
 	return n, err
 }
 
@@ -467,13 +604,17 @@ func (f *davReadFile) Close() error {
 }
 
 type davWriteFile struct {
-	fs       *driveFS
-	parentID *string
-	name     string
-	tmp      *os.File
-	tmpPath  string
-	written  int64
-	closed   bool
+	fs          *driveFS
+	reqCtx      context.Context
+	putTracker  *putBodyTracker
+	copyTracker *copyReadTracker
+	parentID    *string
+	name        string
+	tmp         *os.File
+	tmpPath     string
+	written     int64
+	writeErr    error
+	closed      bool
 }
 
 func (w *davWriteFile) Read(p []byte) (int, error)           { return w.tmp.Read(p) }
@@ -484,8 +625,24 @@ func (w *davWriteFile) Stat() (os.FileInfo, error) {
 }
 
 func (w *davWriteFile) Write(p []byte) (int, error) {
+	if w.writeErr != nil {
+		return 0, w.writeErr
+	}
+	if w.reqCtx != nil {
+		if err := w.reqCtx.Err(); err != nil {
+			w.writeErr = err
+			return 0, err
+		}
+	}
+	if w.written+int64(len(p)) > maxDavUploadBytes {
+		w.writeErr = fmt.Errorf("file size exceeds %d MiB limit", maxDavUploadBytes/(1024*1024))
+		return 0, w.writeErr
+	}
 	n, err := w.tmp.Write(p)
 	w.written += int64(n)
+	if err != nil {
+		w.writeErr = err
+	}
 	return n, err
 }
 
@@ -494,20 +651,47 @@ func (w *davWriteFile) Close() error {
 		return nil
 	}
 	w.closed = true
-	defer os.Remove(w.tmpPath)
+	defer func() {
+		_ = w.tmp.Close()
+		_ = os.Remove(w.tmpPath)
+	}()
+
+	if w.writeErr != nil {
+		return w.writeErr
+	}
+	if w.reqCtx != nil {
+		if err := w.reqCtx.Err(); err != nil {
+			return err
+		}
+	}
+	if w.putTracker != nil {
+		if err := w.putTracker.VerifyComplete(); err != nil {
+			return fmt.Errorf("incomplete WebDAV PUT body: %w", err)
+		}
+	}
+	if w.copyTracker != nil {
+		if err := w.copyTracker.Err(); err != nil {
+			return fmt.Errorf("incomplete WebDAV COPY source read: %w", err)
+		}
+	}
 
 	fi, statErr := w.tmp.Stat()
 	if statErr != nil {
-		_ = w.tmp.Close()
 		return statErr
 	}
 	size := fi.Size()
+	if size != w.written {
+		return io.ErrShortWrite
+	}
 	if _, err := w.tmp.Seek(0, io.SeekStart); err != nil {
-		_ = w.tmp.Close()
 		return err
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	baseCtx := context.Background()
+	if w.reqCtx != nil {
+		baseCtx = w.reqCtx
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, 30*time.Minute)
 	defer cancel()
 
 	mimeType := mime.TypeByExtension(filepath.Ext(w.name))
@@ -544,24 +728,16 @@ func (w *davWriteFile) Close() error {
 		return mapCloudErr(err)
 	}
 
-	if len(regResp.Replaced) > 0 {
-		byChat := make(map[int64][]int)
-		for _, old := range regResp.Replaced {
-			if old.TelegramChatID == nil || old.TelegramMessageID == nil {
-				continue
-			}
-			cid, err1 := strconv.ParseInt(*old.TelegramChatID, 10, 64)
-			mid, err2 := strconv.Atoi(*old.TelegramMessageID)
-			if err1 == nil && err2 == nil && mid > 0 {
-				byChat[cid] = append(byChat[cid], mid)
-			}
-		}
-		for cid, mids := range byChat {
-			_ = w.fs.media.DeleteMessages(ctx, cid, mids)
+	if w.fs.syncer != nil {
+		_, _ = w.fs.syncer.SyncOnce(ctx)
+	}
+	if len(regResp.Replaced) > 0 && w.fs.media != nil {
+		candidates, excludedIDs := cloud.ReplacedTelegramRefs(regResp.Replaced, w.fs.storageChatID)
+		batches, ferr := w.fs.store.FilterUnsharedTelegramRefs(ctx, candidates, excludedIDs, w.fs.storageChatID)
+		if ferr == nil {
+			w.fs.deleteMessageBatches(ctx, batches)
 		}
 	}
-
-	_, _ = w.fs.syncer.SyncOnce(ctx)
 	return nil
 }
 

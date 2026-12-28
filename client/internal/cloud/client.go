@@ -82,6 +82,23 @@ type RegisterResponse struct {
 	Replaced []ReplacedRef `json:"replaced"`
 }
 
+func ReplacedTelegramRefs(replaced []ReplacedRef, defaultChatID int64) ([]store.TelegramRef, []string) {
+	if len(replaced) == 0 {
+		return nil, nil
+	}
+	refs := make([]store.TelegramRef, 0, len(replaced))
+	ids := make([]string, 0, len(replaced))
+	for _, old := range replaced {
+		if old.ID != "" {
+			ids = append(ids, old.ID)
+		}
+		if ref, ok := store.ResolveTelegramRef(old.TelegramChatID, old.TelegramMessageID, defaultChatID); ok {
+			refs = append(refs, ref)
+		}
+	}
+	return refs, ids
+}
+
 type CreateFolderResponse struct {
 	ID       string  `json:"id"`
 	ParentID *string `json:"parent_id"`
