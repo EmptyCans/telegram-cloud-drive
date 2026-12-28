@@ -509,16 +509,21 @@ type QueryResult struct {
 	Offset  int
 }
 
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || len(s) <= maxRunes {
+		return s
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes])
+}
+
 // QueryEntries mirrors Cloudflare Worker GET /api/entries against local SQLite.
 func (s *Store) QueryEntries(ctx context.Context, opt QueryOptions) (QueryResult, error) {
-	q := strings.TrimSpace(opt.Query)
-	if len(q) > 120 {
-		q = q[:120]
-	}
-	tag := strings.TrimSpace(opt.Tag)
-	if len(tag) > 24 {
-		tag = tag[:24]
-	}
+	q := truncateRunes(strings.TrimSpace(opt.Query), 120)
+	tag := truncateRunes(strings.TrimSpace(opt.Tag), 24)
 	limit := opt.Limit
 	if limit <= 0 || limit > 200 {
 		limit = 50

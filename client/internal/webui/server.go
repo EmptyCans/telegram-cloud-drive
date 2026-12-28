@@ -1207,13 +1207,15 @@ func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, "请先在本地客户端设置中配置云端地址与管理员密钥")
 		return
 	}
+	var (
+		res syncer.Result
+		err error
+	)
 	if r.URL.Query().Get("full") == "1" {
-		if err := s.store.ResetSyncState(r.Context()); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
+		res, err = snap.syncer.FullResync(r.Context())
+	} else {
+		res, err = snap.syncer.SyncOnce(r.Context())
 	}
-	res, err := snap.syncer.SyncOnce(r.Context())
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return

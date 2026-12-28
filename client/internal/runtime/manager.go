@@ -41,35 +41,49 @@ type StateSnapshot struct {
 	ConfigExists  bool
 }
 
+type mtprotoEngine interface {
+	dav.MediaBackend
+	Start(ctx context.Context) error
+	Close() error
+	BindChannel(ctx context.Context, chatID int64) (int64, string, error)
+	SetOnStorageEvent(fn func(reason string))
+	SetOnExit(fn func(err error))
+}
+
 type Manager struct {
-	opts          Options
-	internalToken string
+	opts               Options
+	internalToken      string
+	mtprotoBaseBackoff time.Duration
+	newEngineFn        func(cfg *config.Config, st *store.Store) (mtprotoEngine, error)
 
 	opMu    sync.Mutex
 	baseCtx context.Context
 	cancel  context.CancelFunc
 
-	mu            sync.RWMutex
-	closed        bool
-	cfg           *config.Config
-	configExists  bool
-	store         *store.Store
-	cloud         *cloud.Client
-	syncer        *syncer.Syncer
-	syncCancel    context.CancelFunc
-	engine        *tg.Engine
-	media         dav.MediaBackend
-	tgGen         uint64
-	mtprotoState  string
-	mtprotoError  string
-	webServer     *webui.Server
-	intServer     *http.Server
-	intAddr       string
-	extServer       *http.Server
-	extConfigListen string
-	extAddr         string
-	extListening    bool
-	extError        string
+	mu                 sync.RWMutex
+	closed             bool
+	cfg                *config.Config
+	configExists       bool
+	store              *store.Store
+	cloud              *cloud.Client
+	syncer             *syncer.Syncer
+	syncCancel         context.CancelFunc
+	engine             mtprotoEngine
+	media              dav.MediaBackend
+	tgGen              uint64
+	tgRetryAttempt     int
+	tgReconnectTimer   *time.Timer
+	lastEffectiveProxy string
+	mtprotoState       string
+	mtprotoError       string
+	webServer          *webui.Server
+	intServer          *http.Server
+	intAddr            string
+	extServer          *http.Server
+	extConfigListen    string
+	extAddr            string
+	extListening       bool
+	extError           string
 }
 
 func NewManager(opts Options) (*Manager, error) {
@@ -173,6 +187,10 @@ func (m *Manager) closeResourcesLocked() {
 	m.mu.Lock()
 	m.closed = true
 	m.tgGen++
+	if m.tgReconnectTimer != nil {
+		m.tgReconnectTimer.Stop()
+		m.tgReconnectTimer = nil
+	}
 	syncCancel := m.syncCancel
 	m.syncCancel = nil
 	eng := m.engine
@@ -460,6 +478,7 @@ func resolveCloudProxy(cfg *config.Config) string {
 func (m *Manager) rebuildCloudAndSync(cfg *config.Config, resetMirror bool) {
 	m.mu.Lock()
 	oldCancel := m.syncCancel
+	oldSyncer := m.syncer
 	m.syncCancel = nil
 	baseCtx := m.baseCtx
 	m.mu.Unlock()
@@ -469,7 +488,11 @@ func (m *Manager) rebuildCloudAndSync(cfg *config.Config, resetMirror bool) {
 	}
 
 	if resetMirror && m.store != nil {
-		_ = m.store.ResetSyncState(context.Background())
+		if oldSyncer != nil {
+			_ = oldSyncer.ResetState(context.Background())
+		} else {
+			_ = m.store.ResetSyncState(context.Background())
+		}
 		_ = m.store.DeleteKV(context.Background(), "site_config")
 	}
 
@@ -505,15 +528,82 @@ func (m *Manager) rebuildCloudAndSync(cfg *config.Config, resetMirror bool) {
 	}()
 }
 
+func (m *Manager) createEngine(cfg *config.Config) (mtprotoEngine, error) {
+	if m.newEngineFn != nil {
+		return m.newEngineFn(cfg, m.store)
+	}
+	return tg.NewEngine(cfg, m.store)
+}
+
+func (m *Manager) scheduleMTProtoReconnectLocked(gen uint64, attempt int) {
+	if m.closed || m.opts.CloudOnly || m.tgGen != gen {
+		return
+	}
+	if m.tgReconnectTimer != nil {
+		m.tgReconnectTimer.Stop()
+		m.tgReconnectTimer = nil
+	}
+	base := m.mtprotoBaseBackoff
+	if base <= 0 {
+		base = 3 * time.Second
+	}
+	maxDelay := 60 * time.Second
+	if base < 500*time.Millisecond {
+		maxDelay = base * 8
+	}
+	delay := base
+	for i := 1; i < attempt && delay < maxDelay; i++ {
+		delay *= 2
+		if delay > maxDelay {
+			delay = maxDelay
+		}
+	}
+	m.tgReconnectTimer = time.AfterFunc(delay, func() {
+		m.mu.RLock()
+		stale := m.closed || m.tgGen != gen
+		m.mu.RUnlock()
+		if stale {
+			return
+		}
+		m.opMu.Lock()
+		defer m.opMu.Unlock()
+		m.mu.RLock()
+		stillValid := !m.closed && m.tgGen == gen && m.engine == nil
+		m.mu.RUnlock()
+		if !stillValid {
+			return
+		}
+		_ = m.startMTProtoAttempt(false, false)
+	})
+}
+
 func (m *Manager) restartMTProto(clearSession bool) chan error {
+	return m.startMTProtoAttempt(clearSession, true)
+}
+
+func (m *Manager) startMTProtoAttempt(clearSession bool, resetAttempt bool) chan error {
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil
+	}
 	m.tgGen++
 	gen := m.tgGen
+	if m.tgReconnectTimer != nil {
+		m.tgReconnectTimer.Stop()
+		m.tgReconnectTimer = nil
+	}
+	if resetAttempt {
+		m.tgRetryAttempt = 0
+	}
+	attempt := m.tgRetryAttempt
 	oldEng := m.engine
 	m.engine = nil
 	m.media = nil
 	cfg := m.cfg.Clone()
 	baseCtx := m.baseCtx
+	effProxy, _ := tg.ResolveProxyURL(cfg.Proxy.URL)
+	m.lastEffectiveProxy = effProxy
 	m.mu.Unlock()
 
 	if oldEng != nil {
@@ -522,8 +612,10 @@ func (m *Manager) restartMTProto(clearSession bool) chan error {
 
 	if m.opts.CloudOnly {
 		m.mu.Lock()
-		m.mtprotoState = "disabled"
-		m.mtprotoError = ""
+		if !m.closed && m.tgGen == gen {
+			m.mtprotoState = "disabled"
+			m.mtprotoError = ""
+		}
 		m.mu.Unlock()
 		m.pushRuntimeToWebServer()
 		return nil
@@ -531,8 +623,10 @@ func (m *Manager) restartMTProto(clearSession bool) chan error {
 
 	if !cfg.TelegramConfigured() {
 		m.mu.Lock()
-		m.mtprotoState = "unconfigured"
-		m.mtprotoError = ""
+		if !m.closed && m.tgGen == gen {
+			m.mtprotoState = "unconfigured"
+			m.mtprotoError = ""
+		}
 		m.mu.Unlock()
 		m.pushRuntimeToWebServer()
 		return nil
@@ -542,11 +636,13 @@ func (m *Manager) restartMTProto(clearSession bool) chan error {
 		_ = os.Remove(cfg.SessionPath())
 	}
 
-	eng, err := tg.NewEngine(cfg, m.store)
+	eng, err := m.createEngine(cfg)
 	if err != nil {
 		m.mu.Lock()
-		m.mtprotoState = "error"
-		m.mtprotoError = err.Error()
+		if !m.closed && m.tgGen == gen {
+			m.mtprotoState = "error"
+			m.mtprotoError = err.Error()
+		}
 		m.mu.Unlock()
 		m.pushRuntimeToWebServer()
 		ch := make(chan error, 1)
@@ -564,9 +660,34 @@ func (m *Manager) restartMTProto(clearSession bool) chan error {
 		}
 	})
 
+	eng.SetOnExit(func(exitErr error) {
+		errMsg := "Telegram MTProto 连接已断开"
+		if exitErr != nil && !errors.Is(exitErr, context.Canceled) {
+			errMsg = exitErr.Error()
+		}
+		m.mu.Lock()
+		stale := m.closed || m.tgGen != gen
+		if !stale {
+			m.mtprotoState = "error"
+			m.mtprotoError = errMsg
+			m.engine = nil
+			m.media = nil
+			m.tgRetryAttempt = 1
+			m.scheduleMTProtoReconnectLocked(gen, m.tgRetryAttempt)
+			log.Printf("[runtime] Telegram MTProto 运行期意外退出，将在后台自动重连: %v", exitErr)
+		}
+		m.mu.Unlock()
+		if !stale {
+			m.pushRuntimeToWebServer()
+			m.emitStateChange()
+		}
+	})
+
 	m.mu.Lock()
-	m.mtprotoState = "connecting"
-	m.mtprotoError = ""
+	if !m.closed && m.tgGen == gen {
+		m.mtprotoState = "connecting"
+		m.mtprotoError = ""
+	}
 	m.mu.Unlock()
 	m.pushRuntimeToWebServer()
 
@@ -581,10 +702,13 @@ func (m *Manager) restartMTProto(clearSession bool) chan error {
 				m.mtprotoError = err.Error()
 				m.engine = nil
 				m.media = nil
-				log.Printf("[runtime] Telegram MTProto 连接失败: %v", err)
+				m.tgRetryAttempt = attempt + 1
+				m.scheduleMTProtoReconnectLocked(gen, m.tgRetryAttempt)
+				log.Printf("[runtime] Telegram MTProto 连接失败（将在后台自动重试 #%d）: %v", m.tgRetryAttempt, err)
 			} else {
 				m.mtprotoState = "ready"
 				m.mtprotoError = ""
+				m.tgRetryAttempt = 0
 				m.engine = eng
 				m.media = eng
 				log.Printf("[runtime] Telegram MTProto 已就绪")
@@ -641,21 +765,35 @@ func (m *Manager) UpdateConfig(ctx context.Context, next *config.Config) (webui.
 		return m.RuntimeStatus(), fmt.Errorf("保存配置文件失败: %w", err)
 	}
 
+	newEffProxy, _ := tg.ResolveProxyURL(updated.Proxy.URL)
 	baseURLChanged := old.Cloud.BaseURL != "" && old.Cloud.BaseURL != updated.Cloud.BaseURL
 	cloudProxyChanged := old.Proxy.URL != updated.Proxy.URL || old.Proxy.CloudProxyEnabled() != updated.Proxy.CloudProxyEnabled()
 	cloudChanged := old.Cloud != updated.Cloud || cloudProxyChanged
 	syncChanged := cloudChanged || old.Sync != updated.Sync
-	botTokenChanged := old.Telegram.BotToken != updated.Telegram.BotToken
-	tgChanged := old.Telegram != updated.Telegram || old.Proxy.URL != updated.Proxy.URL
+	clearSession := old.Telegram.BotToken != updated.Telegram.BotToken ||
+		(old.Telegram.APIID != 0 && old.Telegram.APIID != updated.Telegram.APIID) ||
+		(old.Telegram.APIHash != "" && old.Telegram.APIHash != updated.Telegram.APIHash)
 	externalChanged := old.Server.Listen != updated.Server.Listen ||
 		old.Server.WebUIEnabled() != updated.Server.WebUIEnabled() ||
 		old.Server.WebDAVEnabled() != updated.Server.WebDAVEnabled()
 
 	m.mu.Lock()
+	prevEffProxy := m.lastEffectiveProxy
+	prevMTProtoState := m.mtprotoState
 	m.cfg = updated.Clone()
 	m.configExists = true
 	extCurrentlyListening := m.extListening
 	m.mu.Unlock()
+
+	if !cloudProxyChanged && updated.Proxy.CloudProxyEnabled() && newEffProxy != prevEffProxy {
+		syncChanged = true
+	}
+	needMTProtoRetry := updated.TelegramConfigured() && !m.opts.CloudOnly &&
+		(prevMTProtoState == "error" || prevMTProtoState == "unconfigured")
+	tgChanged := old.Telegram != updated.Telegram ||
+		old.Proxy.URL != updated.Proxy.URL ||
+		newEffProxy != prevEffProxy ||
+		needMTProtoRetry
 
 	if syncChanged {
 		m.rebuildCloudAndSync(updated, baseURLChanged)
@@ -663,7 +801,7 @@ func (m *Manager) UpdateConfig(ctx context.Context, next *config.Config) (webui.
 
 	var tgDone chan error
 	if tgChanged {
-		tgDone = m.restartMTProto(botTokenChanged)
+		tgDone = m.restartMTProto(clearSession)
 	}
 
 	m.pushRuntimeToWebServer()
@@ -706,15 +844,12 @@ func (m *Manager) SetWebDAVEnabled(ctx context.Context, enabled bool) error {
 func (m *Manager) TriggerSync(ctx context.Context, full bool) (syncer.Result, error) {
 	m.mu.RLock()
 	sy := m.syncer
-	st := m.store
 	m.mu.RUnlock()
 	if sy == nil {
 		return syncer.Result{}, errors.New("请先配置云端地址与管理员密钥")
 	}
-	if full && st != nil {
-		if err := st.ResetSyncState(ctx); err != nil {
-			return syncer.Result{}, err
-		}
+	if full {
+		return sy.FullResync(ctx)
 	}
 	return sy.SyncOnce(ctx)
 }
@@ -753,7 +888,7 @@ func (m *Manager) BindChannel(ctx context.Context, chatID int64) (*webui.BindCha
 	}, nil
 }
 
-func (m *Manager) ensureMTProtoReady(ctx context.Context) (*tg.Engine, error) {
+func (m *Manager) ensureMTProtoReady(ctx context.Context) (mtprotoEngine, error) {
 	m.mu.RLock()
 	eng := m.engine
 	state := m.mtprotoState

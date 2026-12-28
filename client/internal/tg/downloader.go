@@ -87,8 +87,27 @@ func (r *StreamReader) Close() error {
 	return nil
 }
 
+func (r *StreamReader) isClosed() bool {
+	r.mu.Lock()
+	closed := r.closed
+	r.mu.Unlock()
+	return closed
+}
+
+func (r *StreamReader) expectedChunkLen(idx int64) int {
+	chunkOffset := idx * r.chunkSize
+	if chunkOffset >= r.size {
+		return 0
+	}
+	rem := r.size - chunkOffset
+	if rem > r.chunkSize {
+		return int(r.chunkSize)
+	}
+	return int(rem)
+}
+
 func (r *StreamReader) Seek(offset int64, whence int) (int64, error) {
-	if r.closed {
+	if r.isClosed() {
 		return 0, errors.New("stream closed")
 	}
 	var next int64
@@ -110,7 +129,7 @@ func (r *StreamReader) Seek(offset int64, whence int) (int64, error) {
 }
 
 func (r *StreamReader) Read(p []byte) (int, error) {
-	if r.closed {
+	if r.isClosed() {
 		return 0, io.ErrClosedPipe
 	}
 	if len(p) == 0 {
@@ -129,6 +148,9 @@ func (r *StreamReader) Read(p []byte) (int, error) {
 		return 0, err
 	}
 	if inChunkOffset >= len(data) {
+		if r.offset < r.size {
+			return 0, io.ErrUnexpectedEOF
+		}
 		return 0, io.EOF
 	}
 
@@ -196,8 +218,16 @@ func (r *StreamReader) startFetchLocked(idx int64) chan prefetchResult {
 	offset := idx * r.chunkSize
 	limit := int(r.chunkSize)
 
+	expected := r.expectedChunkLen(idx)
 	go func() {
 		data, err := r.fetch(r.ctx, offset, limit)
+		if err == nil {
+			if len(data) < expected {
+				err = io.ErrUnexpectedEOF
+			} else if len(data) > expected {
+				data = data[:expected]
+			}
+		}
 		r.mu.Lock()
 		delete(r.prefetch, idx)
 		if err == nil && !r.closed && r.cache != nil {

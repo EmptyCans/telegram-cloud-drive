@@ -3,7 +3,9 @@ package tg
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
+	"sync"
 	"sync/atomic"
 	"testing"
 )
@@ -126,4 +128,42 @@ func TestStreamReaderConcurrentPipelinedPrefetch(t *testing.T) {
 	if maxInFlight.Load() > 5 {
 		t.Fatalf("expected bounded prefetch concurrency, got maxInFlight=%d", maxInFlight.Load())
 	}
+}
+
+func TestStreamReaderShortReadReturnsUnexpectedEOFAndCloseRace(t *testing.T) {
+	// 1. Short read before reaching declared file size must return io.ErrUnexpectedEOF instead of silent io.EOF.
+	shortSR := NewStreamReader(context.Background(), 2000, 512, 4, func(_ context.Context, _ int64, _ int) ([]byte, error) {
+		return make([]byte, 200), nil
+	})
+	defer shortSR.Close()
+
+	_, err := io.ReadAll(shortSR)
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("expected io.ErrUnexpectedEOF on truncated chunk, got %v", err)
+	}
+
+	// 2. Concurrent Close() while Read() and Seek() are active must be race-free.
+	raceSR := NewStreamReader(context.Background(), 8192, 512, 4, func(ctx context.Context, _ int64, limit int) ([]byte, error) {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		default:
+			return make([]byte, limit), nil
+		}
+	})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		buf := make([]byte, 128)
+		for i := 0; i < 50; i++ {
+			_, _ = raceSR.Seek(int64((i*64)%4096), io.SeekStart)
+			_, _ = raceSR.Read(buf)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		_ = raceSR.Close()
+	}()
+	wg.Wait()
 }

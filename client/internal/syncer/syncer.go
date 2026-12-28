@@ -43,7 +43,25 @@ func New(cloudClient *cloud.Client, st *store.Store, pageSize int) *Syncer {
 func (s *Syncer) SyncOnce(ctx context.Context) (Result, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.syncLocked(ctx)
+}
 
+func (s *Syncer) FullResync(ctx context.Context) (Result, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.store.ResetSyncState(ctx); err != nil {
+		return Result{}, fmt.Errorf("reset sync state: %w", err)
+	}
+	return s.syncLocked(ctx)
+}
+
+func (s *Syncer) ResetState(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.store.ResetSyncState(ctx)
+}
+
+func (s *Syncer) syncLocked(ctx context.Context) (Result, error) {
 	start := time.Now()
 	st, err := s.store.GetSyncState(ctx)
 	if err != nil {
@@ -64,6 +82,9 @@ func (s *Syncer) SyncOnce(ctx context.Context) (Result, error) {
 			}
 			seq, id = 0, ""
 			continue
+		}
+		if page.HasMore && page.NextSeq == seq && page.NextID == id {
+			return res, fmt.Errorf("sync cursor stalled at seq=%d id=%q", seq, id)
 		}
 		syncedAt := page.ServerTime
 		if syncedAt == "" {

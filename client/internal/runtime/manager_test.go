@@ -4,15 +4,21 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/innboom/telegram-cloud-drive/client/internal/config"
+	"github.com/innboom/telegram-cloud-drive/client/internal/store"
+	"github.com/innboom/telegram-cloud-drive/client/internal/tg"
 )
 
 func newFakeCloudWorker(t *testing.T, expectedToken string) *httptest.Server {
@@ -263,5 +269,120 @@ func TestExternalListenerZeroTeardownAndConflictRecovery(t *testing.T) {
 	}
 	if !mgr.RuntimeStatus().ExternalListening {
 		t.Fatalf("expected external listener still healthy after rapid WebUI toggles")
+	}
+}
+
+type fakeMTProtoEngine struct {
+	startFn func(ctx context.Context) error
+	mu      sync.Mutex
+	onExit  func(error)
+}
+
+func (f *fakeMTProtoEngine) Start(ctx context.Context) error { return f.startFn(ctx) }
+func (f *fakeMTProtoEngine) Close() error                    { return nil }
+func (f *fakeMTProtoEngine) BindChannel(context.Context, int64) (int64, string, error) {
+	return 123, "Test", nil
+}
+func (f *fakeMTProtoEngine) SetOnStorageEvent(func(string)) {}
+func (f *fakeMTProtoEngine) SetOnExit(fn func(error)) {
+	f.mu.Lock()
+	f.onExit = fn
+	f.mu.Unlock()
+}
+func (f *fakeMTProtoEngine) triggerExit(err error) {
+	f.mu.Lock()
+	fn := f.onExit
+	f.mu.Unlock()
+	if fn != nil {
+		fn(err)
+	}
+}
+func (f *fakeMTProtoEngine) UploadStream(context.Context, int64, string, string, io.Reader, int64, func(int64, int64)) (*tg.UploadResult, error) {
+	return nil, errors.New("not used")
+}
+func (f *fakeMTProtoEngine) OpenStream(context.Context, int64, int, int64) (*tg.StreamReader, int64, error) {
+	return nil, 0, errors.New("not used")
+}
+func (f *fakeMTProtoEngine) DeleteMessages(context.Context, int64, []int) error { return nil }
+
+func TestMTProtoAutoReconnectAndUnexpectedExitRecovery(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.toml")
+	cfg, _, err := config.LoadOrDefault(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Telegram.APIID = 123456
+	cfg.Telegram.APIHash = "0123456789abcdef0123456789abcdef"
+	cfg.Telegram.BotToken = "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11"
+	cfg.Telegram.StorageChatID = -1001234567890
+	cfg.Server.EnableWebUI = config.BoolPtr(false)
+	cfg.Server.EnableWebDAV = config.BoolPtr(false)
+	cfg.Normalize()
+	if err := cfg.Save(); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr, err := NewManager(Options{
+		ConfigPath: cfgPath,
+		DesktopApp: true,
+		CloudOnly:  false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.mtprotoBaseBackoff = 35 * time.Millisecond
+
+	var attempts atomic.Int32
+	var latestEng atomic.Pointer[fakeMTProtoEngine]
+	mgr.newEngineFn = func(_ *config.Config, _ *store.Store) (mtprotoEngine, error) {
+		eng := &fakeMTProtoEngine{}
+		eng.startFn = func(_ context.Context) error {
+			n := attempts.Add(1)
+			// Fail attempt 1 (simulating proxy not started yet at boot), succeed on attempt 2,
+			// then after unexpected exit fail attempt 3 and succeed on attempt 4.
+			if n == 1 || n == 3 {
+				return errors.New("proxy connection refused")
+			}
+			latestEng.Store(eng)
+			return nil
+		}
+		return eng, nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	waitForState := func(want string) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if mgr.RuntimeStatus().MTProtoState == want {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for MTProtoState=%q (got %+v, attempts=%d)", want, mgr.RuntimeStatus(), attempts.Load())
+	}
+
+	// 1. Boot failure must automatically backoff-retry and reach "ready" without user intervention.
+	waitForState("ready")
+	if attempts.Load() < 2 {
+		t.Fatalf("expected >=2 attempts after boot retry, got %d", attempts.Load())
+	}
+
+	// 2. Simulate unexpected mid-run client.Run exit -> must immediately leave zombie "ready" and auto-recover!
+	eng := latestEng.Load()
+	if eng == nil {
+		t.Fatal("expected active fake engine")
+	}
+	eng.triggerExit(errors.New("transport connection lost"))
+	waitForState("ready")
+	if attempts.Load() < 4 {
+		t.Fatalf("expected auto-reconnect after unexpected exit (attempts >= 4), got %d", attempts.Load())
 	}
 }

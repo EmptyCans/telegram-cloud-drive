@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gotd/td/bin"
 	"github.com/gotd/td/session"
 	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/telegram/dcs"
@@ -53,12 +54,28 @@ type Engine struct {
 
 	changeMu       sync.RWMutex
 	onStorageEvent func(reason string)
+	onExit         func(err error)
 }
 
 func (e *Engine) SetOnStorageEvent(fn func(reason string)) {
 	e.changeMu.Lock()
 	e.onStorageEvent = fn
 	e.changeMu.Unlock()
+}
+
+func (e *Engine) SetOnExit(fn func(err error)) {
+	e.changeMu.Lock()
+	e.onExit = fn
+	e.changeMu.Unlock()
+}
+
+func (e *Engine) emitExit(err error) {
+	e.changeMu.RLock()
+	fn := e.onExit
+	e.changeMu.RUnlock()
+	if fn != nil {
+		fn(err)
+	}
 }
 
 func (e *Engine) emitStorageEvent(reason string) {
@@ -165,6 +182,7 @@ func (e *Engine) Start(ctx context.Context) error {
 		UpdateHandler:    dispatcher,
 		DialTimeout:      10 * time.Second,
 		ExchangeTimeout:  15 * time.Second,
+		RequestTimeout:   func(bin.Encoder) time.Duration { return 45 * time.Second },
 		FilePoolSize:     2,
 		FileConnRequests: 4,
 		UploadPoolSize:   int64(e.cfg.Telegram.UploadThreads),
@@ -187,6 +205,7 @@ func (e *Engine) Start(ctx context.Context) error {
 
 	go func() {
 		defer close(e.runDone)
+		var started bool
 		err := client.Run(runCtx, func(innerCtx context.Context) error {
 			status, err := client.Auth().Status(innerCtx)
 			if err != nil {
@@ -199,6 +218,7 @@ func (e *Engine) Start(ctx context.Context) error {
 					return err
 				}
 			}
+			started = true
 			ready <- nil
 			<-innerCtx.Done()
 			return nil
@@ -207,6 +227,9 @@ func (e *Engine) Start(ctx context.Context) error {
 		select {
 		case ready <- err:
 		default:
+		}
+		if started && runCtx.Err() == nil {
+			e.emitExit(err)
 		}
 	}()
 
