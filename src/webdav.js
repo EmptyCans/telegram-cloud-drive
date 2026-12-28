@@ -454,20 +454,38 @@ export async function handleWebDav(request, workerEnv, ctx, url, deps) {
     }
     const imageCode = size > 0 && parentChain.inImageHost && deps.imageTypes.has(mime) ? deps.newShareCode() : null;
 
-    const { results: existingRows } = await db.prepare(
-      "SELECT id, kind, telegram_chat_id, telegram_message_id, created_at FROM entries WHERE parent_id IS ?1 AND name = ?2 AND deleted_at IS NULL"
-    ).bind(target.parentId, name).all();
-    if (existingRows.some((row) => row.kind === "folder")) {
+    const folderConflict = await db.prepare(
+      "SELECT id FROM entries WHERE parent_id IS ?1 AND name = ?2 AND kind = 'folder' AND deleted_at IS NULL LIMIT 1"
+    ).bind(target.parentId, name).first();
+    if (folderConflict) {
       if (messageId) await deps.telegram(workerEnv, "deleteMessage", new URLSearchParams({ chat_id: chatId, message_id: messageId })).catch(() => {});
       throw new deps.HttpError(409, "目标路径是目录，无法写入文件");
     }
 
+    if (auth.tokenRow) {
+      const recorded = await deps.recordTokenUpload(db, auth.tokenRow, size);
+      if (!recorded) {
+        if (messageId) await deps.telegram(workerEnv, "deleteMessage", new URLSearchParams({ chat_id: chatId, message_id: messageId })).catch(() => {});
+        throw new deps.HttpError(429, "该上传凭证今日上传额度已满或已被作废");
+      }
+    }
+
     const newId = crypto.randomUUID();
-    const [, , insertResult] = await db.batch([
+    const [, updateResult, insertResult] = await db.batch([
       deps.bumpSyncSeqStmt(db),
       db.prepare(
-        `UPDATE entries SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), share_code = NULL, share_expires_at = NULL, sync_seq = ${deps.currentSyncSeqExpr}
-         WHERE parent_id IS ?1 AND name = ?2 AND kind = 'file' AND deleted_at IS NULL`
+        `UPDATE entries
+         SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+             share_code = NULL,
+             share_expires_at = NULL,
+             sync_seq = ${deps.currentSyncSeqExpr}
+         WHERE parent_id IS ?1
+           AND name = ?2
+           AND kind = 'file'
+           AND deleted_at IS NULL
+           AND (?1 IS NULL OR EXISTS (SELECT 1 FROM entries WHERE id = ?1 AND kind = 'folder' AND deleted_at IS NULL))
+           AND NOT EXISTS (SELECT 1 FROM entries WHERE parent_id IS ?1 AND name = ?2 AND kind = 'folder' AND deleted_at IS NULL)
+         RETURNING id, telegram_chat_id, telegram_message_id, created_at`
       ).bind(target.parentId, name),
       db.prepare(
         `INSERT INTO entries (id, parent_id, kind, name, mime, size, telegram_file_id, telegram_message_id, telegram_chat_id, tags, image_host, image_code, storage_mode, sync_seq)
@@ -479,23 +497,15 @@ export async function handleWebDav(request, workerEnv, ctx, url, deps) {
     ]);
 
     if (!insertResult.results?.length && !insertResult.meta?.changes) {
+      if (auth.tokenRow && deps.refundTokenUpload) {
+        await deps.refundTokenUpload(db, auth.tokenRow, size);
+      }
       if (messageId) await deps.telegram(workerEnv, "deleteMessage", new URLSearchParams({ chat_id: chatId, message_id: messageId })).catch(() => {});
       throw new deps.HttpError(409, "写入冲突，请重试");
     }
 
-    if (auth.tokenRow) {
-      const recorded = await deps.recordTokenUpload(db, auth.tokenRow, size);
-      if (!recorded) {
-        await db.batch([
-          deps.bumpSyncSeqStmt(db),
-          db.prepare(`UPDATE entries SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), sync_seq = ${deps.currentSyncSeqExpr} WHERE id = ?1`).bind(newId)
-        ]).catch(() => {});
-        if (messageId) await deps.telegram(workerEnv, "deleteMessage", new URLSearchParams({ chat_id: chatId, message_id: messageId })).catch(() => {});
-        throw new deps.HttpError(429, "该上传凭证今日上传额度已满或已被作废");
-      }
-    }
-
-    const oldFiles = existingRows.filter((row) => row.kind === "file" && row.telegram_message_id);
+    const replacedRows = updateResult.results ?? [];
+    const oldFiles = replacedRows.filter((row) => row.telegram_message_id);
     if (oldFiles.length) {
       const cleanup = deps.cleanupTelegramMessages(db, workerEnv, oldFiles, "skip").catch(() => {});
       if (ctx?.waitUntil) ctx.waitUntil(cleanup);
@@ -504,7 +514,7 @@ export async function handleWebDav(request, workerEnv, ctx, url, deps) {
 
     const etag = davEtag({ id: newId, name });
     return new Response(null, {
-      status: existingRows.length ? 204 : 201,
+      status: replacedRows.length ? 204 : 201,
       headers: { "ETag": etag, "Cache-Control": "no-store" }
     });
   }
@@ -556,11 +566,27 @@ export async function handleWebDav(request, workerEnv, ctx, url, deps) {
       if (target.entry.kind === "folder") {
         await checkMoveRefererCompatible(db, target.entry.id, destTarget.parentId, deps);
       }
-      if (destTarget.exists) {
+      if (destTarget.exists && destTarget.entry.kind === "folder") {
         await removeAllDuplicatesAt(db, cleanupEnv, destTarget.parentId, destTarget.name);
       }
-      const [, { results: movedRows }] = await db.batch([
+      const [, replacedFileRes, { results: movedRows }] = await db.batch([
         deps.bumpSyncSeqStmt(db),
+        db.prepare(
+          `UPDATE entries
+           SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+               share_code = NULL,
+               share_expires_at = NULL,
+               sync_seq = ${deps.currentSyncSeqExpr}
+           WHERE parent_id IS ?1
+             AND name = ?2
+             AND id != ?3
+             AND kind = 'file'
+             AND deleted_at IS NULL
+             AND EXISTS (SELECT 1 FROM entries src WHERE src.id = ?3 AND src.deleted_at IS NULL)
+             AND (?1 IS NULL OR EXISTS (SELECT 1 FROM entries WHERE id = ?1 AND kind = 'folder' AND deleted_at IS NULL))
+             AND NOT EXISTS (SELECT 1 FROM entries dup WHERE dup.parent_id IS ?1 AND dup.name = ?2 AND dup.kind = 'folder' AND dup.deleted_at IS NULL AND dup.id != ?3)
+           RETURNING id, telegram_chat_id, telegram_message_id, created_at`
+        ).bind(destTarget.parentId, destTarget.name, target.entry.id),
         db.prepare(
           `UPDATE entries SET parent_id = ?1, name = ?2, sync_seq = ${deps.currentSyncSeqExpr}
            WHERE id = ?3 AND deleted_at IS NULL
@@ -571,7 +597,13 @@ export async function handleWebDav(request, workerEnv, ctx, url, deps) {
       ]);
       const moved = movedRows?.[0];
       if (!moved) throw new deps.HttpError(409, "目标位置已存在同名项目或目录已变化");
-      return new Response(null, { status: destTarget.exists ? 204 : 201, headers: { "Cache-Control": "no-store" } });
+      const replacedFiles = (replacedFileRes.results ?? []).filter((row) => row.telegram_message_id);
+      if (replacedFiles.length) {
+        const cleanup = deps.cleanupTelegramMessages(db, cleanupEnv, replacedFiles, "skip").catch(() => {});
+        if (ctx?.waitUntil) ctx.waitUntil(cleanup);
+        else await cleanup;
+      }
+      return new Response(null, { status: destTarget.exists || (replacedFileRes.results?.length ?? 0) > 0 ? 204 : 201, headers: { "Cache-Control": "no-store" } });
     }
 
     const depthHeader = request.headers.get("Depth");

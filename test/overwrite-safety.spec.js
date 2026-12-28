@@ -141,10 +141,7 @@ describe("Overwrite Atomicity & Shared Telegram Message Reference Safety", () =>
     expect(telegramMock.deletedMessages[0].messageId).toBe("3100");
   });
 
-  // Known Audit Defect [02-audit §1.1]: registerEntry overwrite soft-deletes old file before conditional INSERT;
-  // if concurrent change (e.g. same-named directory created right before batch) makes INSERT affect 0 rows,
-  // db.batch still commits the soft-delete and loses the old file while returning 409.
-  it.fails("preserves original file when registerEntry overwrite hits a concurrent conflict during batch", async () => {
+  it("preserves original file when registerEntry overwrite hits a concurrent conflict during batch", async () => {
     const folder = await seedFolder(env.DB, { name: "RaceDir" });
     const existing = await seedFile(env.DB, {
       parentId: folder.id,
@@ -194,9 +191,7 @@ describe("Overwrite Atomicity & Shared Telegram Message Reference Safety", () =>
     expect(rowAfter.deleted_at).toBeNull();
   });
 
-  // Known Audit Defect [02-audit §1.1]: registerEntry overwrite returns replaced Telegram message IDs
-  // without checking if an active WebDAV COPY clone still references the same (chat_id, message_id).
-  it.fails("omits still-referenced Telegram messages from registerEntry overwrite replaced list", async () => {
+  it("omits still-referenced Telegram messages from registerEntry overwrite replaced list", async () => {
     await seedFile(env.DB, {
       name: "movie.mkv",
       mime: "video/x-matroska",
@@ -234,9 +229,7 @@ describe("Overwrite Atomicity & Shared Telegram Message Reference Safety", () =>
     expect(leakedSharedMsg).toBe(false);
   });
 
-  // Known Audit Defect [02-audit §1.1]: cleanupTelegramMessages unconditionally adds `*:<message_id>`
-  // for every active reference, causing same numeric message_id in a different channel to block deletion.
-  it.fails("deletes Telegram message when another channel happens to have an active entry with the same message_id", async () => {
+  it("deletes Telegram message when another channel happens to have an active entry with the same message_id", async () => {
     await seedFile(env.DB, {
       name: "other-channel.txt",
       chatId: "-1001111111111",

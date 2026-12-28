@@ -162,6 +162,32 @@ describe("/api/sync Cursor Pagination, Tombstones & Sequence Monotonicity", () =
     expect(delta2.entries[0].sync_seq).toBeGreaterThan(cursor);
   });
 
+  it("reads sync_meta head_seq and entries delta in a single atomic D1 batch", async () => {
+    await seedFile(env.DB, { name: "atomic-sync.txt", content: "snapshot" });
+
+    const origBatch = env.DB.batch.bind(env.DB);
+    let batchCount = 0;
+    let batchArity = 0;
+    env.DB.batch = async (stmts) => {
+      batchCount += 1;
+      batchArity = stmts.length;
+      return origBatch(stmts);
+    };
+    try {
+      const res = await SELF.fetch(testUrl("/api/sync?since_seq=0"), {
+        headers: adminHeaders()
+      });
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body.entries).toHaveLength(1);
+      expect(body.head_seq).toBeGreaterThanOrEqual(body.entries[0].sync_seq);
+    } finally {
+      env.DB.batch = origBatch;
+    }
+    expect(batchCount).toBe(1);
+    expect(batchArity).toBe(2);
+  });
+
   // Known Audit Defect [02-audit §1.2]: Initial full sync (`since_seq = 0`) does not filter out
   // historical tombstones (`deleted_at IS NULL`), forcing newly paired clients to pull all dead rows forever.
   it.fails("excludes historical soft-deleted tombstones during initial full sync (since_seq=0)", async () => {

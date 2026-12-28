@@ -175,9 +175,7 @@ describe("WebDAV Protocol Compliance, Tree Guards & Concurrency", () => {
     expect(propEtag).toBe(headEtag);
   });
 
-  // Known Audit Defect [02-audit §1.1]: When WebDAV PUT overwrite fails recordTokenUpload due to concurrent
-  // daily quota exhaustion, rollback only soft-deletes the new row and leaves the overwritten original file soft-deleted.
-  it.fails("restores the overwritten original file when WebDAV PUT hits a concurrent daily quota limit (429)", async () => {
+  it("restores the overwritten original file when WebDAV PUT hits a concurrent daily quota limit (429)", async () => {
     await seedFile(env.DB, {
       name: "important.txt",
       content: "original-must-survive"
@@ -222,6 +220,42 @@ describe("WebDAV Protocol Compliance, Tree Guards & Concurrency", () => {
     });
     expect(getOrig.status).toBe(200);
     expect(await readResponseText(getOrig)).toBe("original-must-survive");
+  });
+
+  it("preserves original file when WebDAV PUT overwrite hits a concurrent folder conflict right before batch", async () => {
+    const existing = await seedFile(env.DB, {
+      name: "race-put.txt",
+      content: "keep-me-safe"
+    });
+
+    const origBatch = env.DB.batch.bind(env.DB);
+    let injected = false;
+    env.DB.batch = async (stmts) => {
+      if (!injected && stmts.length === 3) {
+        injected = true;
+        await env.DB.prepare(
+          "INSERT INTO entries (id, parent_id, kind, name, sync_seq) VALUES (?1, NULL, 'folder', 'race-put.txt', 88)"
+        )
+          .bind(crypto.randomUUID())
+          .run();
+      }
+      return origBatch(stmts);
+    };
+    try {
+      const res = await SELF.fetch(testUrl("/dav/race-put.txt"), {
+        method: "PUT",
+        headers: davAdmin(),
+        body: "overwrite-attempt"
+      });
+      expect(res.status).toBe(409);
+    } finally {
+      env.DB.batch = origBatch;
+    }
+
+    const rowAfter = await env.DB.prepare("SELECT deleted_at FROM entries WHERE id = ?1")
+      .bind(existing.id)
+      .first();
+    expect(rowAfter.deleted_at).toBeNull();
   });
 
   // Known Audit Defect [02-audit §1.3]: COPY with Depth: 0 on a folder skips checkMoveRefererCompatible

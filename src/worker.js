@@ -1311,10 +1311,9 @@ async function updateEntry(db, id, body, url) {
   throw new HttpError(400, "无效的修改参数");
 }
 
-async function cleanupTelegramMessages(db, env, files, legacyMode = "skip") {
-  const cutoff = Date.now() - 48 * 60 * 60 * 1000;
+async function collectActiveTelegramRefKeys(db, rawMessageIds) {
   const candidateMsgIds = [...new Set(
-    files.map((file) => file.telegram_message_id).filter((id) => typeof id === "string" && id.length > 0)
+    rawMessageIds.filter((id) => typeof id === "string" && id.length > 0)
   )];
   const sharedKeys = new Set();
   for (let start = 0; start < candidateMsgIds.length; start += 50) {
@@ -1325,10 +1324,25 @@ async function cleanupTelegramMessages(db, env, files, legacyMode = "skip") {
        WHERE deleted_at IS NULL AND telegram_message_id IN (${placeholders})`
     ).bind(...chunk).all();
     for (const ref of refs) {
-      sharedKeys.add(`${ref.telegram_chat_id ?? "*"}:${ref.telegram_message_id}`);
-      sharedKeys.add(`*:${ref.telegram_message_id}`);
+      const refChat = ref.telegram_chat_id !== null && ref.telegram_chat_id !== undefined && String(ref.telegram_chat_id).trim() !== ""
+        ? String(ref.telegram_chat_id).trim()
+        : null;
+      if (refChat) {
+        sharedKeys.add(`${refChat}:${ref.telegram_message_id}`);
+      } else {
+        sharedKeys.add(`*:${ref.telegram_message_id}`);
+      }
     }
   }
+  return sharedKeys;
+}
+
+async function cleanupTelegramMessages(db, env, files, legacyMode = "skip") {
+  const cutoff = Date.now() - 48 * 60 * 60 * 1000;
+  const sharedKeys = await collectActiveTelegramRefKeys(
+    db,
+    files.map((file) => file.telegram_message_id)
+  );
   const groups = new Map();
   let skippedShared = 0;
   for (const file of files) {
@@ -1576,20 +1590,7 @@ async function syncEntries(db, url) {
     ? 500
     : Math.max(1, Math.min(1000, Number.parseInt(rawLimit, 10) || 500));
 
-  const headRow = await db.prepare("SELECT value FROM sync_meta WHERE key = 'entries_seq'").first();
-  const headSeq = Number(headRow?.value ?? 1);
-  const serverTime = new Date().toISOString();
-  if (sinceSeq >= headSeq && !sinceId) {
-    return json({
-      entries: [],
-      head_seq: headSeq,
-      next_seq: sinceSeq,
-      next_id: "",
-      has_more: false,
-      server_time: serverTime
-    });
-  }
-
+  const headStmt = db.prepare("SELECT value FROM sync_meta WHERE key = 'entries_seq'");
   const querySql = sinceId
     ? `SELECT id, parent_id, kind, name, mime, size,
             telegram_file_id, telegram_message_id, telegram_chat_id,
@@ -1597,7 +1598,7 @@ async function syncEntries(db, url) {
             image_host, image_code, referer_allowlist, image_blocked,
             storage_mode, storage_meta, sync_seq, created_at, deleted_at
      FROM entries
-     WHERE (sync_seq > ?1) OR (sync_seq = ?1 AND id > ?2)
+     WHERE (sync_seq, id) > (?1, ?2)
      ORDER BY sync_seq ASC, id ASC
      LIMIT ?3`
     : `SELECT id, parent_id, kind, name, mime, size,
@@ -1609,9 +1610,24 @@ async function syncEntries(db, url) {
      WHERE sync_seq > ?1
      ORDER BY sync_seq ASC, id ASC
      LIMIT ?2`;
-  const { results } = sinceId
-    ? await db.prepare(querySql).bind(sinceSeq, sinceId, limit + 1).all()
-    : await db.prepare(querySql).bind(sinceSeq, limit + 1).all();
+  const entriesStmt = sinceId
+    ? db.prepare(querySql).bind(sinceSeq, sinceId, limit + 1)
+    : db.prepare(querySql).bind(sinceSeq, limit + 1);
+
+  const [headRes, entriesRes] = await db.batch([headStmt, entriesStmt]);
+  const headSeq = Number(headRes.results?.[0]?.value ?? 1);
+  const serverTime = new Date().toISOString();
+  const results = entriesRes.results ?? [];
+  if (sinceSeq >= headSeq && !sinceId && results.length === 0) {
+    return json({
+      entries: [],
+      head_seq: headSeq,
+      next_seq: sinceSeq,
+      next_id: "",
+      has_more: false,
+      server_time: serverTime
+    });
+  }
 
   const hasMore = results.length > limit;
   const page = results.slice(0, limit).map((row) => ({
@@ -1650,7 +1666,7 @@ async function syncEntries(db, url) {
   });
 }
 
-async function registerEntry(db, body, url) {
+async function registerEntry(db, env, body, url) {
   const parent = body?.parent === undefined || body?.parent === "" ? null : body.parent;
   if (parent !== null && (typeof parent !== "string" || !uuidPattern.test(parent))) {
     throw new HttpError(400, "目标目录标识无效");
@@ -1707,18 +1723,28 @@ async function registerEntry(db, body, url) {
   let inserted = null;
 
   if (overwrite) {
-    const { results: existingRows } = await db.prepare(
-      "SELECT id, kind, telegram_chat_id, telegram_message_id FROM entries WHERE parent_id IS ?1 AND name = ?2 AND deleted_at IS NULL"
-    ).bind(parent, savedName).all();
-    if (existingRows.some((row) => row.kind === "folder")) {
+    const folderConflict = await db.prepare(
+      "SELECT id FROM entries WHERE parent_id IS ?1 AND name = ?2 AND kind = 'folder' AND deleted_at IS NULL LIMIT 1"
+    ).bind(parent, savedName).first();
+    if (folderConflict) {
       throw new HttpError(409, "目标路径是目录，无法覆盖写入");
     }
     const newId = crypto.randomUUID();
-    const [, , insertResult] = await db.batch([
+    const [, updateResult, insertResult] = await db.batch([
       bumpSyncSeqStmt(db),
       db.prepare(
-        `UPDATE entries SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), share_code = NULL, share_expires_at = NULL, sync_seq = ${currentSyncSeqExpr}
-         WHERE parent_id IS ?1 AND name = ?2 AND kind = 'file' AND deleted_at IS NULL`
+        `UPDATE entries
+         SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+             share_code = NULL,
+             share_expires_at = NULL,
+             sync_seq = ${currentSyncSeqExpr}
+         WHERE parent_id IS ?1
+           AND name = ?2
+           AND kind = 'file'
+           AND deleted_at IS NULL
+           AND (?1 IS NULL OR EXISTS (SELECT 1 FROM entries WHERE id = ?1 AND kind = 'folder' AND deleted_at IS NULL))
+           AND NOT EXISTS (SELECT 1 FROM entries WHERE parent_id IS ?1 AND name = ?2 AND kind = 'folder' AND deleted_at IS NULL)
+         RETURNING id, telegram_chat_id, telegram_message_id`
       ).bind(parent, savedName),
       db.prepare(
         `INSERT INTO entries (id, parent_id, kind, name, mime, size, telegram_file_id, telegram_message_id, telegram_chat_id, tags, image_host, image_code, storage_mode, storage_meta, sync_seq)
@@ -1729,14 +1755,36 @@ async function registerEntry(db, body, url) {
       ).bind(newId, parent, savedName, mime, size, fileId, messageId, chatId, JSON.stringify(tags), imageCode, storageMode, metaJson)
     ]);
     inserted = insertResult.results?.[0] ?? null;
-    if (!inserted) throw new HttpError(409, "写入冲突，请重试");
-    replaced = existingRows
-      .filter((row) => row.kind === "file")
-      .map((row) => ({
+    if (!inserted) {
+      const parentCheck = await inspectTargetFolder(db, parent);
+      if (!parentCheck.exists) throw new HttpError(404, "目录已不存在");
+      throw new HttpError(409, "写入冲突，请重试");
+    }
+    const rawReplaced = updateResult.results ?? [];
+    const sharedKeys = await collectActiveTelegramRefKeys(
+      db,
+      rawReplaced.map((row) => row.telegram_message_id)
+    );
+    replaced = rawReplaced.map((row) => {
+      const rawMsg = typeof row.telegram_message_id === "string" && row.telegram_message_id.length > 0
+        ? row.telegram_message_id
+        : null;
+      const rawChat = row.telegram_chat_id !== null && row.telegram_chat_id !== undefined && String(row.telegram_chat_id).trim() !== ""
+        ? String(row.telegram_chat_id).trim()
+        : null;
+      const effectiveChat = rawChat ?? (env?.TELEGRAM_STORAGE_CHAT_ID ?? null);
+      const isShared = Boolean(rawMsg) && (
+        sharedKeys.has(`*:${rawMsg}`) ||
+        (effectiveChat
+          ? sharedKeys.has(`${effectiveChat}:${rawMsg}`)
+          : [...sharedKeys].some((key) => key.endsWith(`:${rawMsg}`)))
+      );
+      return {
         id: row.id,
-        telegram_chat_id: row.telegram_chat_id ?? null,
-        telegram_message_id: row.telegram_message_id ?? null
-      }));
+        telegram_chat_id: isShared ? null : (row.telegram_chat_id ?? null),
+        telegram_message_id: isShared ? null : rawMsg
+      };
+    });
   } else {
     if (autoRename) savedName = await resolveUniqueUploadName(db, parent, baseName);
     for (let attempt = 0; attempt < 4; attempt += 1) {
@@ -1837,6 +1885,17 @@ async function recordTokenUpload(db, tokenRow, bytes) {
       AND (daily_max_bytes IS NULL OR (CASE WHEN daily_date = ?1 THEN daily_bytes ELSE 0 END) + ?2 <= daily_max_bytes)`)
     .bind(today, bytes, tokenRow.id).run();
   return meta.changes > 0;
+}
+
+async function refundTokenUpload(db, tokenRow, bytes) {
+  if (!tokenRow) return;
+  const today = utcDateString();
+  await db.prepare(`UPDATE api_tokens
+    SET daily_upload_count = CASE WHEN daily_date = ?1 AND daily_upload_count > 0 THEN daily_upload_count - 1 ELSE daily_upload_count END,
+        daily_bytes = CASE WHEN daily_date = ?1 AND daily_bytes >= ?2 THEN daily_bytes - ?2 ELSE 0 END,
+        upload_count = CASE WHEN upload_count > 0 THEN upload_count - 1 ELSE 0 END,
+        total_bytes = CASE WHEN total_bytes >= ?2 THEN total_bytes - ?2 ELSE 0 END
+    WHERE id = ?3`).bind(today, bytes, tokenRow.id).run().catch(() => {});
 }
 
 async function authenticateUpload(request, db, env, { requiredScope = "image" } = {}) {
@@ -2239,6 +2298,7 @@ async function handle(request, env, ctx) {
       streamTelegramItem,
       precheckTokenDailyQuota,
       recordTokenUpload,
+      refundTokenUpload,
       bumpSyncSeqStmt,
       currentSyncSeqExpr
     });
@@ -2329,7 +2389,7 @@ async function handle(request, env, ctx) {
   }
   if (pathname === "/api/sync" && method === "GET") return syncEntries(db, url);
   if (pathname === "/api/entries/register" && method === "POST") {
-    return registerEntry(db, await bodyJson(request, 65536), url);
+    return registerEntry(db, env, await bodyJson(request, 65536), url);
   }
   if (pathname === "/api/entries" && method === "GET") return list(db, url);
   if (pathname === "/api/folders" && method === "GET") {
