@@ -1460,6 +1460,46 @@ textarea.note-popover-body:focus {
   align-items: center;
   overflow: hidden;
 }
+#entries.entries-grid > li:has(.rename-wrap) {
+  position: relative;
+  z-index: 4;
+  overflow: visible;
+}
+#entries.entries-grid .entry-title-wrap:has(.rename-wrap) {
+  height: auto;
+  min-height: 20px;
+  overflow: visible;
+}
+#entries.entries-grid .rename-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  width: 100%;
+  max-width: 100%;
+}
+#entries.entries-grid .rename-editor {
+  width: 100%;
+  border-radius: 6px;
+  font-size: 13px;
+}
+#entries.entries-grid .rename-editor input.rename-input,
+#entries.entries-grid .rename-editor input {
+  min-width: 2ch;
+  padding: 1px 2px 1px 6px;
+  line-height: 1.35;
+}
+#entries.entries-grid .rename-cancel {
+  margin-right: 1px;
+  padding: 3px 4px;
+  border-radius: 4px;
+}
+#entries.entries-grid .rename-error {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  z-index: 6;
+  box-shadow: var(--shadow-sm);
+}
 :is(#entries, #public-shares, #inbox-entries).entries-grid .entry-title {
   display: block;
   width: 100%;
@@ -1731,48 +1771,84 @@ textarea.note-popover-body:focus {
 :is(#entries, #public-shares, #inbox-entries, .inbox-list) .entry-name-start { display: block; flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 :is(#entries, #public-shares, #inbox-entries, .inbox-list) .entry-name-end { flex: 0 0 auto; white-space: nowrap; }
 
-.rename-wrap { display: grid; gap: 4px; max-width: min(100%, 420px); }
-.rename-editor {
-  display: inline-flex;
-  align-items: center;
+.rename-wrap {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
   max-width: 100%;
+}
+.rename-editor {
+  display: flex;
+  align-items: center;
+  justify-self: start;
+  width: fit-content;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
   border: 1px solid color-mix(in srgb, var(--text) 36%, var(--border));
   border-radius: 8px;
   background: var(--surface);
   box-shadow: var(--shadow-xs);
   cursor: text;
 }
+.rename-editor:focus-within {
+  border-color: color-mix(in srgb, var(--text) 52%, var(--border));
+}
+.rename-editor input.rename-input,
 .rename-editor input {
-  min-width: 4ch;
+  min-width: 6ch;
+  width: auto;
+  max-width: 100%;
   flex: 1 1 auto;
   field-sizing: content;
-  border: 0;
+  border: 0 !important;
   border-radius: 0;
-  background: transparent;
-  padding: 3px 0 3px 8px;
+  background: transparent !important;
+  padding: 2px 4px 2px 8px;
+  line-height: 1.45;
   outline: none;
   box-shadow: none !important;
 }
-.rename-suffix { padding-right: 4px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 35%; }
+.rename-suffix {
+  flex: 0 0 auto;
+  padding-right: 4px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: min(12ch, 45%);
+  user-select: none;
+}
 .rename-cancel {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
   border: 0;
   background: transparent;
-  padding: 2px 7px;
+  margin-right: 2px;
+  padding: 4px 5px;
   color: var(--muted);
   font-size: 15px;
   line-height: 1;
-  border-radius: 6px;
+  border-radius: 5px;
 }
 .rename-cancel:hover { color: var(--danger-text); background: var(--danger-background); }
-.rename-wrap:has(.rename-error:not([hidden])) .rename-editor {
+.rename-wrap:has(.rename-error:not([hidden])) .rename-editor,
+.rename-editor:has(input[aria-invalid="true"]) {
   border-color: var(--danger-solid);
+  background: color-mix(in srgb, var(--danger-background) 38%, var(--surface));
   box-shadow: var(--danger-ring);
 }
 .rename-error {
   display: inline-flex;
   align-items: flex-start;
+  justify-self: start;
   gap: 6px;
-  margin-top: 5px;
+  max-width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
   padding: 5px 9px;
   border: 1px solid var(--danger-border);
   border-radius: 7px;
@@ -1790,6 +1866,7 @@ textarea.note-popover-body:focus {
 @container (max-width: 739px) {
   :is(#entries, #public-shares, #inbox-entries):not(.entries-grid) .entry-name-zone { display: none; }
 }
+.entry-name { min-width: 0; }
 .entry-title-wrap { min-width: 0; max-width: 100%; }
 .entry-badges-box, .entry-badges { display: contents; }
 :is(#entries, #public-shares, #inbox-entries):not(.entries-grid) .entry-meta { display: flex; flex-direction: column; align-items: stretch; gap: 3px; width: 100%; margin-top: 4px; }
@@ -3996,6 +4073,7 @@ dialog.image-api-dialog { width: min(92vw, 540px); }
   .rename-input,
   #admin-image-subpath,
   #admin-image-tags { font-size: 16px !important; }
+  #entries.entries-grid .rename-editor input.rename-input { line-height: 1.25; }
   #token { font-size: 16px; }
 }
 

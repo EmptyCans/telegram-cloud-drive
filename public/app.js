@@ -1174,6 +1174,7 @@ function renameInline(item, title) {
   editor.className = "rename-editor";
   const input = document.createElement("input");
   input.type = "text";
+  input.className = "rename-input";
   input.value = suffix ? item.name.slice(0, -suffix.length) : item.name;
   input.maxLength = 180 - suffix.length;
   localizeValue(input, () => translate("新名称"), "@aria-label");
@@ -1205,6 +1206,12 @@ function renameInline(item, title) {
     row.draggable = true;
     if (restoreFocus) title.focus();
   }
+
+  editor.addEventListener("mousedown", (event) => {
+    if (event.target === input || event.target.closest(".rename-cancel")) return;
+    event.preventDefault();
+    input.focus();
+  });
 
   cancelBtn.addEventListener("mousedown", (event) => {
     event.preventDefault();
@@ -1245,6 +1252,7 @@ function renameInline(item, title) {
       void save();
     } else if (event.key === "Escape") {
       event.preventDefault();
+      event.stopPropagation();
       close(true);
     }
   });
