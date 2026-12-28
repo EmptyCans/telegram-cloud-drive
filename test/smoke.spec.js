@@ -100,6 +100,63 @@ describe("Worker Vitest Harness & Migration Smoke Suite", () => {
     expect(bootstrappedObjects).toEqual(migratedObjects);
   });
 
+  it("self-heals an existing D1 database missing newly added columns (e.g. Git auto-deploy without d1 migrations apply)", async () => {
+    await reset();
+    // Simulate an existing pre-0002 production D1 database that has `entries` WITHOUT `allow_upload`
+    await env.DB.prepare(`CREATE TABLE entries (
+      id TEXT PRIMARY KEY,
+      parent_id TEXT REFERENCES entries(id),
+      kind TEXT NOT NULL CHECK (kind IN ('folder', 'file')),
+      name TEXT NOT NULL,
+      mime TEXT,
+      size INTEGER,
+      telegram_file_id TEXT,
+      telegram_message_id TEXT,
+      telegram_chat_id TEXT,
+      tags TEXT NOT NULL DEFAULT '[]',
+      share_code TEXT,
+      share_expires_at TEXT,
+      image_host INTEGER NOT NULL DEFAULT 0,
+      image_code TEXT,
+      referer_allowlist TEXT,
+      image_blocked INTEGER NOT NULL DEFAULT 0,
+      image_views INTEGER NOT NULL DEFAULT 0,
+      image_last_viewed_at TEXT,
+      storage_mode TEXT NOT NULL DEFAULT 'direct',
+      storage_meta TEXT,
+      sync_seq INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      deleted_at TEXT
+    )`).run();
+    const legacyFolderId = crypto.randomUUID();
+    await env.DB.prepare(
+      "INSERT INTO entries (id, parent_id, kind, name, sync_seq) VALUES (?1, NULL, 'folder', 'LegacyDocs', 5)"
+    ).bind(legacyFolderId).run();
+
+    // First admin load hits /api/entries and /api/folders -> must auto-add allow_upload and return 200 instead of 500
+    const [entriesRes, foldersRes] = await Promise.all([
+      SELF.fetch(testUrl("/api/entries"), { headers: adminHeaders() }),
+      SELF.fetch(testUrl("/api/folders"), { headers: adminHeaders() })
+    ]);
+    expect(entriesRes.status).toBe(200);
+    expect(foldersRes.status).toBe(200);
+
+    const { entries } = await entriesRes.json();
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({
+      id: legacyFolderId,
+      name: "LegacyDocs",
+      allow_upload: false
+    });
+
+    const syncRes = await SELF.fetch(testUrl("/api/sync?since_seq=0"), {
+      headers: adminHeaders()
+    });
+    expect(syncRes.status).toBe(200);
+    const syncBody = await syncRes.json();
+    expect(syncBody.head_seq).toBeGreaterThanOrEqual(5);
+  });
+
   it("strictly blocks any unmocked outbound network calls from escaping the sandbox", async () => {
     const seeded = await seedFile(env.DB, { name: "escape-check.txt", content: "secret" });
     telegramMock.setEnabled(false);

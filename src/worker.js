@@ -389,6 +389,28 @@ const RAW_STMT = Symbol("rawStmt");
 const wrappedDatabases = new WeakMap();
 const bootstrapPromises = new WeakMap();
 
+const API_TOKENS_TABLE_SQL = `CREATE TABLE IF NOT EXISTS api_tokens (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    token_prefix TEXT NOT NULL,
+    scope TEXT NOT NULL CHECK (scope IN ('none', 'image', 'all')) DEFAULT 'image',
+    webdav_access TEXT NOT NULL CHECK (webdav_access IN ('none', 'read', 'readwrite')) DEFAULT 'none',
+    default_folder_id TEXT REFERENCES entries(id),
+    status TEXT NOT NULL CHECK (status IN ('active', 'revoked')) DEFAULT 'active',
+    upload_count INTEGER NOT NULL DEFAULT 0,
+    total_bytes INTEGER NOT NULL DEFAULT 0,
+    daily_date TEXT,
+    daily_upload_count INTEGER NOT NULL DEFAULT 0,
+    daily_bytes INTEGER NOT NULL DEFAULT 0,
+    daily_max_count INTEGER,
+    daily_max_bytes INTEGER,
+    last_used_at TEXT,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    revoked_at TEXT
+  )`;
+const API_TOKENS_INDEX_SQL = "CREATE INDEX IF NOT EXISTS api_tokens_status ON api_tokens(status, created_at DESC)";
+
 const BASELINE_SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS entries (
     id TEXT PRIMARY KEY,
@@ -428,27 +450,8 @@ const BASELINE_SCHEMA_STATEMENTS = [
     code TEXT NOT NULL UNIQUE DEFAULT (lower(hex(randomblob(9)))),
     PRIMARY KEY (folder_code, file_id)
   )`,
-  `CREATE TABLE IF NOT EXISTS api_tokens (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    token_hash TEXT NOT NULL UNIQUE,
-    token_prefix TEXT NOT NULL,
-    scope TEXT NOT NULL CHECK (scope IN ('none', 'image', 'all')) DEFAULT 'image',
-    webdav_access TEXT NOT NULL CHECK (webdav_access IN ('none', 'read', 'readwrite')) DEFAULT 'none',
-    default_folder_id TEXT REFERENCES entries(id),
-    status TEXT NOT NULL CHECK (status IN ('active', 'revoked')) DEFAULT 'active',
-    upload_count INTEGER NOT NULL DEFAULT 0,
-    total_bytes INTEGER NOT NULL DEFAULT 0,
-    daily_date TEXT,
-    daily_upload_count INTEGER NOT NULL DEFAULT 0,
-    daily_bytes INTEGER NOT NULL DEFAULT 0,
-    daily_max_count INTEGER,
-    daily_max_bytes INTEGER,
-    last_used_at TEXT,
-    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-    revoked_at TEXT
-  )`,
-  "CREATE INDEX IF NOT EXISTS api_tokens_status ON api_tokens(status, created_at DESC)",
+  API_TOKENS_TABLE_SQL,
+  API_TOKENS_INDEX_SQL,
   `CREATE TABLE IF NOT EXISTS sync_meta (
     key TEXT PRIMARY KEY,
     value INTEGER NOT NULL
@@ -457,14 +460,70 @@ const BASELINE_SCHEMA_STATEMENTS = [
   "UPDATE sync_meta SET value = MAX(value, COALESCE((SELECT MAX(sync_seq) FROM entries), 1)) WHERE key = 'entries_seq'"
 ];
 
-function isMissingTableError(error) {
-  return /no such table:\s*(?:entries|folder_file_links|api_tokens|sync_meta)\b/i.test(error?.message ?? "");
+const ENTRY_INCREMENTAL_COLUMNS = [
+  ["telegram_chat_id", "TEXT"],
+  ["share_expires_at", "TEXT"],
+  ["share_code", "TEXT"],
+  ["allow_upload", "INTEGER NOT NULL DEFAULT 0"],
+  ["image_host", "INTEGER NOT NULL DEFAULT 0"],
+  ["image_code", "TEXT"],
+  ["referer_allowlist", "TEXT"],
+  ["image_blocked", "INTEGER NOT NULL DEFAULT 0"],
+  ["image_views", "INTEGER NOT NULL DEFAULT 0"],
+  ["image_last_viewed_at", "TEXT"],
+  ["storage_mode", "TEXT NOT NULL DEFAULT 'direct'"],
+  ["storage_meta", "TEXT"],
+  ["sync_seq", "INTEGER NOT NULL DEFAULT 1"]
+];
+
+function isMissingSchemaError(error) {
+  const msg = error?.message ?? "";
+  return (
+    /no such table:\s*(?:entries|folder_file_links|api_tokens|sync_meta)\b/i.test(msg) ||
+    /no such column:\s*(?:\w+\.)?(?:telegram_chat_id|share_expires_at|share_code|allow_upload|image_host|image_code|referer_allowlist|image_blocked|image_views|image_last_viewed_at|storage_mode|storage_meta|sync_seq|webdav_access)\b/i.test(msg) ||
+    /table\s+(?:entries|api_tokens)\s+has no column named\s+\w+/i.test(msg)
+  );
 }
 
-function bootstrapEmptyDatabase(rawDb) {
+async function migrateLegacyApiTokens(rawDb) {
+  const cols = "id, name, token_hash, token_prefix, scope, default_folder_id, status, upload_count, total_bytes, daily_date, daily_upload_count, daily_bytes, daily_max_count, daily_max_bytes, last_used_at, created_at, revoked_at";
+  await rawDb.batch([
+    rawDb.prepare("PRAGMA defer_foreign_keys = ON"),
+    rawDb.prepare(API_TOKENS_TABLE_SQL.replace("CREATE TABLE IF NOT EXISTS api_tokens", "CREATE TABLE IF NOT EXISTS api_tokens_v2")),
+    rawDb.prepare(`INSERT INTO api_tokens_v2 (${cols}, webdav_access) SELECT ${cols}, 'none' FROM api_tokens`),
+    rawDb.prepare("DROP TABLE api_tokens"),
+    rawDb.prepare("ALTER TABLE api_tokens_v2 RENAME TO api_tokens"),
+    rawDb.prepare(API_TOKENS_INDEX_SQL)
+  ]);
+}
+
+async function upgradeExistingDatabase(rawDb) {
+  const { results: entryCols } = await rawDb.prepare("PRAGMA table_info(entries)").all();
+  if (!entryCols.length) {
+    await rawDb.batch(BASELINE_SCHEMA_STATEMENTS.map((sql) => rawDb.prepare(sql)));
+    return;
+  }
+  const existingCols = new Set(entryCols.map((col) => col.name));
+  for (const [column, definition] of ENTRY_INCREMENTAL_COLUMNS) {
+    if (existingCols.has(column)) continue;
+    try {
+      await rawDb.prepare(`ALTER TABLE entries ADD COLUMN ${column} ${definition}`).run();
+    } catch (err) {
+      if (!/duplicate column name/i.test(err?.message ?? "")) throw err;
+    }
+  }
+  await rawDb.batch(BASELINE_SCHEMA_STATEMENTS.slice(1).map((sql) => rawDb.prepare(sql)));
+  const tokenMeta = await rawDb.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'api_tokens'").first();
+  const tokenSql = tokenMeta?.sql ?? "";
+  if (tokenSql && (!tokenSql.includes("webdav_access") || !tokenSql.includes("'none'"))) {
+    await migrateLegacyApiTokens(rawDb);
+  }
+}
+
+function ensureDatabaseSchema(rawDb) {
   let pending = bootstrapPromises.get(rawDb);
   if (!pending) {
-    pending = rawDb.batch(BASELINE_SCHEMA_STATEMENTS.map((sql) => rawDb.prepare(sql)))
+    pending = upgradeExistingDatabase(rawDb)
       .finally(() => bootstrapPromises.delete(rawDb));
     bootstrapPromises.set(rawDb, pending);
   }
@@ -475,8 +534,8 @@ async function runWithSchemaFallback(rawDb, execute) {
   try {
     return await execute();
   } catch (error) {
-    if (!isMissingTableError(error)) throw error;
-    await bootstrapEmptyDatabase(rawDb);
+    if (!isMissingSchemaError(error)) throw error;
+    await ensureDatabaseSchema(rawDb);
     return execute();
   }
 }

@@ -477,6 +477,9 @@ export function createAdminContext() {
       revealManager();
     } catch (error) {
       $("session-loading").hidden = true;
+      if (!state.isLocalClient && $("manager").hidden) {
+        $("login").hidden = false;
+      }
       throw error;
     }
   }
