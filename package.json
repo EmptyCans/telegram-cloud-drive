@@ -5,16 +5,22 @@
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
+    "db:migrate:local": "wrangler d1 migrations apply DB --local",
+    "db:migrate:remote": "wrangler d1 migrations apply DB --remote",
     "build:preview": "node -e \"import('node:fs').then(fs=>fs.rmSync('public/renderers',{recursive:true,force:true}))\" && esbuild src/document-renderers.js --bundle --splitting --format=esm --platform=browser --minify --legal-comments=eof --outdir=public --entry-names=[name] --chunk-names=renderers/[name]-[hash]",
-    "check": "node --check src/worker.js && node --check src/webdav.js && node --check public/app.js && node --check public/inbox.js && node --check public/home.js && node --check public/html-preview.js && node --check public/image-bed.js && node --check public/entry-format.js"
+    "check": "node scripts/check.mjs",
+    "test": "vitest run",
+    "test:watch": "vitest"
   },
   "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.13.2",
     "docx-preview": "^0.4.1",
     "dompurify": "^3.4.17",
     "esbuild": "^0.28.2",
     "jszip": "^3.10.2",
     "marked": "^18.2.0",
     "read-excel-file": "^9.3.15",
+    "vitest": "^4.1.0",
     "wrangler": "^4.45.0"
   }
 }

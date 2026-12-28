@@ -35,11 +35,12 @@ flowchart LR
 
 | 路径 | 职责 |
 | --- | --- |
-| `src/worker.js` | 云端鉴权、D1 初始化与迁移、文件/目录/分享/图床/凭证路由、`/api/sync` 与 `/api/entries/register` 同步协议、Bot A 代理 |
+| `migrations/` | 云端 D1 标准 SQL 迁移目录（幂等基线 `0001_baseline_schema.sql` 及后续增量迁移） |
+| `src/worker.js` | 云端鉴权、空库自愈兜底、文件/目录/分享/图床/凭证路由、`/api/sync` 与 `/api/entries/register` 同步协议、Bot A 代理 |
 | `src/webdav.js` | 云端 `/dav` WebDAV 协议实现（Basic / Bearer 鉴权、`PROPFIND` / `GET` / `PUT` / `MKCOL` / `MOVE` / `COPY` / `DELETE` / `LOCK` / `UNLOCK`） |
 | `src/document-renderers.js`、`src/workbook-*.js` | 离线文档与工作簿预览渲染器（Marked、DOMPurify、docx-preview、read-excel-file、JSZip），由 `npm run build:preview` 打包 |
 | `public/index.html`、`public/home.js` | 公开分享首页 |
-| `public/admin.html`、`public/app.js` | 统一管理控制台（兼容云端管理端与本地客户端模式；本地模式下提供全窗口四分类设置页） |
+| `public/admin.html`、`public/app.js`、`public/modules/*.js` | 统一管理控制台（兼容云端管理端与本地客户端模式；按 `admin-context` / `entries` / `transfer-queue` / `links` / `tokens` / `local-settings` / `deep-link` 领域模块化组织） |
 | `public/inbox.html`、`public/inbox.js` | 公开目录浏览、目录树与访客上传收件箱 |
 | `public/html-preview.html`、`public/html-preview.js`、`public/media-types.js` | 独立与嵌入式多格式在线预览及本地流媒体直连播放 |
 | `public/media-covers.js`、`public/drive-i18n.js`、`public/ui-feedback.js` | 缩略图懒加载、中/英/韩/日四语本地化、通用弹窗/吐司/自定义右键菜单 |

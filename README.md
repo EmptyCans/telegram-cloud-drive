@@ -73,7 +73,9 @@
 ```sh
 # 云端 Worker 语法检查、本地开发与干跑构建
 npm ci
+npm run db:migrate:local
 npm run check
+npm test
 npm run dev
 npm run deploy -- --dry-run
 

@@ -1,0 +1,294 @@
+import { SELF, env } from "cloudflare:test";
+import { describe, expect, it } from "vitest";
+import {
+  TINY_PNG_BYTES,
+  adminHeaders,
+  readResponseText,
+  seedFile,
+  seedFolder,
+  testUrl
+} from "./helpers/seed.js";
+import { telegramMock } from "./helpers/telegram-mock.js";
+
+describe("Public Shares, Image Host Referer Guard & Streaming Edge Cases", () => {
+  it("enforces share expiration, cross-origin embed protection, and image-host inbox read-only boundary", async () => {
+    const expiredAt = new Date(Date.now() - 60_000).toISOString();
+    const activeAt = new Date(Date.now() + 3600_000).toISOString();
+
+    await seedFile(env.DB, {
+      name: "expired.txt",
+      shareCode: "ExpShare1234",
+      shareExpiresAt: expiredAt
+    });
+    const activeFile = await seedFile(env.DB, {
+      name: "active.txt",
+      content: "shared-file-body",
+      shareCode: "ActShare1234",
+      shareExpiresAt: activeAt
+    });
+
+    // Public list only exposes active shares
+    const pubListRes = await SELF.fetch(testUrl("/api/public-shares"));
+    expect(pubListRes.status).toBe(200);
+    const { entries } = await pubListRes.json();
+    expect(entries.map((s) => s.share_code)).toEqual(["ActShare1234"]);
+
+    // Expired share returns 404
+    expect((await SELF.fetch(testUrl("/s/ExpShare1234"))).status).toBe(404);
+    expect(
+      (
+        await SELF.fetch(testUrl("/api/share/ExpShare1234/download"), {
+          headers: { "Sec-Fetch-Site": "same-origin" }
+        })
+      ).status
+    ).toBe(404);
+
+    // Cross-site embed attempt blocked with 403, same-origin download succeeds
+    const crossEmbed = await SELF.fetch(testUrl("/api/share/ActShare1234/download"), {
+      headers: {
+        "Sec-Fetch-Site": "cross-site",
+        "Sec-Fetch-Mode": "no-cors",
+        "Sec-Fetch-Dest": "image"
+      }
+    });
+    expect(crossEmbed.status).toBe(403);
+
+    const sameOriginDl = await SELF.fetch(testUrl("/api/share/ActShare1234/download"), {
+      headers: { "Sec-Fetch-Site": "same-origin" }
+    });
+    expect(sameOriginDl.status).toBe(200);
+    expect(await readResponseText(sameOriginDl)).toBe("shared-file-body");
+    expect(activeFile.id).toBeTruthy();
+
+    // Shared image-host folder allows guest browsing (GET) but blocks guest upload/mkdir (POST -> 403)
+    await seedFolder(env.DB, {
+      name: "PublicGallery",
+      imageHost: true,
+      shareCode: "ImgInbox1234"
+    });
+    expect((await SELF.fetch(testUrl("/api/inbox/ImgInbox1234"))).status).toBe(200);
+    const guestUploadImgDir = await SELF.fetch(testUrl("/api/inbox/ImgInbox1234?name=spam.png"), {
+      method: "POST",
+      body: TINY_PNG_BYTES
+    });
+    expect(guestUploadImgDir.status).toBe(403);
+  });
+
+  it("enforces hierarchical Referer allowlist narrowing, single-image 403 block, and short-code reset", async () => {
+    const parent = await seedFolder(env.DB, {
+      name: "CDN",
+      imageHost: true,
+      refererAllowlist: ["*.example.com"]
+    });
+    const child = await seedFolder(env.DB, {
+      parentId: parent.id,
+      name: "Blog",
+      imageHost: true
+    });
+
+    // Widening child allowlist outside *.example.com must fail with 400
+    const widenRes = await SELF.fetch(testUrl(`/api/entries/${child.id}`), {
+      method: "PATCH",
+      headers: adminHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ referer_allowlist: ["evil.org"] })
+    });
+    expect(widenRes.status).toBe(400);
+
+    // Narrowing child allowlist to blog.example.com succeeds
+    const narrowRes = await SELF.fetch(testUrl(`/api/entries/${child.id}`), {
+      method: "PATCH",
+      headers: adminHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ referer_allowlist: ["blog.example.com"] })
+    });
+    expect(narrowRes.status).toBe(200);
+
+    // Upload image into child folder
+    const uploadRes = await SELF.fetch(
+      testUrl(`/api/upload?parent=${child.id}&name=banner.png`),
+      {
+        method: "POST",
+        headers: adminHeaders({ "Content-Type": "image/png" }),
+        body: TINY_PNG_BYTES
+      }
+    );
+    expect(uploadRes.status).toBe(201);
+    const uploaded = await uploadRes.json();
+    const oldCode = uploaded.image_code;
+    expect(oldCode).toMatch(/^[A-Za-z0-9_-]{12}$/);
+
+    // Empty Referer -> 403; parent sibling domain -> 403; allowed narrowed domain -> 200
+    expect((await SELF.fetch(testUrl(`/i/${oldCode}.png`))).status).toBe(403);
+    expect(
+      (
+        await SELF.fetch(testUrl(`/i/${oldCode}.png`), {
+          headers: { Referer: "https://shop.example.com/item" }
+        })
+      ).status
+    ).toBe(403);
+
+    const okImg = await SELF.fetch(testUrl(`/i/${oldCode}.png`), {
+      headers: { Referer: "https://blog.example.com/article-1" }
+    });
+    expect(okImg.status).toBe(200);
+
+    // Block single image -> 403
+    await SELF.fetch(testUrl(`/api/entries/${uploaded.id}`), {
+      method: "PATCH",
+      headers: adminHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ image_blocked: true })
+    });
+    expect(
+      (
+        await SELF.fetch(testUrl(`/i/${oldCode}.png`), {
+          headers: { Referer: "https://blog.example.com/article-1" }
+        })
+      ).status
+    ).toBe(403);
+
+    // Reset image code -> unblocks, resets views, invalidates oldCode (404), activates newCode (200)
+    const resetRes = await SELF.fetch(testUrl(`/api/entries/${uploaded.id}`), {
+      method: "PATCH",
+      headers: adminHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ reset_image_code: true })
+    });
+    expect(resetRes.status).toBe(200);
+    const { image_code: newCode } = await resetRes.json();
+    expect(newCode).not.toBe(oldCode);
+
+    expect(
+      (
+        await SELF.fetch(testUrl(`/i/${oldCode}.png`), {
+          headers: { Referer: "https://blog.example.com/article-1" }
+        })
+      ).status
+    ).toBe(404);
+    expect(
+      (
+        await SELF.fetch(testUrl(`/i/${newCode}.png`), {
+          headers: { Referer: "https://blog.example.com/article-1" }
+        })
+      ).status
+    ).toBe(200);
+  });
+
+  it("supports ETag 304 short-circuit and automatically refreshes stale cached Telegram file_path", async () => {
+    const file = await seedFile(env.DB, {
+      name: "cache-test.bin",
+      content: "0123456789abcdef"
+    });
+
+    const first = await SELF.fetch(testUrl(`/api/entries/${file.id}/download`), {
+      headers: adminHeaders()
+    });
+    expect(first.status).toBe(200);
+    const etag = first.headers.get("ETag");
+    expect(etag).toBeTruthy();
+
+    const requestsBefore304 = telegramMock.requests.length;
+    const notModified = await SELF.fetch(testUrl(`/api/entries/${file.id}/download`), {
+      headers: adminHeaders({ "If-None-Match": etag })
+    });
+    expect(notModified.status).toBe(304);
+    expect(telegramMock.requests.length).toBe(requestsBefore304);
+
+    // Rotate underlying Telegram file_path so Worker's in-memory filePathCache becomes stale (404 once)
+    telegramMock.rotateFilePath(file.fileId);
+    const afterRotate = await SELF.fetch(testUrl(`/api/entries/${file.id}/download`), {
+      headers: adminHeaders()
+    });
+    expect(afterRotate.status).toBe(200);
+    expect(await readResponseText(afterRotate)).toBe("0123456789abcdef");
+  });
+
+  // Known Audit Defect [02-audit §1.4]: Out-of-bounds Range or `bytes=-` receives upstream 416,
+  // which streamTelegramItem treats as an upstream failure and turns into 502 instead of 416.
+  it.fails("returns 416 Range Not Satisfiable instead of 502 when Range exceeds file size", async () => {
+    const file = await seedFile(env.DB, {
+      name: "short.txt",
+      content: "0123456789"
+    });
+
+    const res = await SELF.fetch(testUrl(`/api/entries/${file.id}/download`), {
+      headers: adminHeaders({ Range: "bytes=50-60" })
+    });
+    expect(res.status).toBe(416);
+  });
+
+  // Known Audit Defect [02-audit §1.4]: /api/entries/:id/download and /api/share/:code/download only allow GET and reject HEAD with 404.
+  it.fails("supports HEAD probes on /api/entries/:id/download and /api/share/:code/download", async () => {
+    const file = await seedFile(env.DB, {
+      name: "probe.bin",
+      content: "0123456789",
+      shareCode: "HeadShr12345"
+    });
+
+    const adminHead = await SELF.fetch(testUrl(`/api/entries/${file.id}/download`), {
+      method: "HEAD",
+      headers: adminHeaders()
+    });
+    expect(adminHead.status).toBe(200);
+    expect(adminHead.headers.get("Content-Length")).toBe("10");
+  });
+
+  // Known Audit Defect [02-audit §1.4]: HEAD request with Range returns early before copying Content-Range header.
+  it.fails("preserves Content-Range header on HEAD requests with a valid Range", async () => {
+    const folder = await seedFolder(env.DB, { name: "ImgHead", imageHost: true });
+    await seedFile(env.DB, {
+      parentId: folder.id,
+      name: "pic.png",
+      mime: "image/png",
+      content: TINY_PNG_BYTES,
+      imageCode: "HeadPng12345"
+    });
+
+    const rangedHead = await SELF.fetch(testUrl("/i/HeadPng12345.png"), {
+      method: "HEAD",
+      headers: { Range: "bytes=0-3" }
+    });
+    expect(rangedHead.status).toBe(206);
+    expect(rangedHead.headers.get("Content-Range")).toBe(`bytes 0-3/${TINY_PNG_BYTES.byteLength}`);
+  });
+
+  // Known Audit Defect [02-audit §1.4]: 0-byte direct file (telegram_file_id = NULL) returns 404 on /api/entries/:id/download
+  // even though WebDAV GET /dav/... returns 200 empty body.
+  it.fails("serves 0-byte direct files with 200 empty body on /api/entries/:id/download", async () => {
+    const regRes = await SELF.fetch(testUrl("/api/entries/register"), {
+      method: "POST",
+      headers: adminHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        name: "zero.txt",
+        size: 0,
+        mime: "text/plain",
+        storage_mode: "direct"
+      })
+    });
+    expect(regRes.status).toBe(201);
+    const created = await regRes.json();
+
+    const dlRes = await SELF.fetch(testUrl(`/api/entries/${created.id}/download`), {
+      headers: adminHeaders()
+    });
+    expect(dlRes.status).toBe(200);
+    expect(await readResponseText(dlRes)).toBe("");
+  });
+
+  // Known Audit Defect [02-audit §1.4]: /api/image creates missing subfolders in D1 before validating image magic bytes.
+  it.fails("does not persist empty auto-created subfolders when image upload fails magic-byte validation", async () => {
+    const rootImg = await seedFolder(env.DB, { name: "BedRoot", imageHost: true });
+
+    const badImgRes = await SELF.fetch(
+      testUrl(`/api/image/${rootImg.id}?path=2026/12/bad-batch&name=fake.png`),
+      {
+        method: "POST",
+        headers: adminHeaders({ "Content-Type": "image/png" }),
+        body: "this is plain text, not PNG magic bytes"
+      }
+    );
+    expect(badImgRes.status).toBe(400);
+
+    const { results: folders } = await env.DB.prepare(
+      "SELECT name FROM entries WHERE kind = 'folder' AND deleted_at IS NULL"
+    ).all();
+    expect(folders.map((f) => f.name)).toEqual(["BedRoot"]);
+  });
+});
