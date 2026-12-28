@@ -274,6 +274,7 @@ async function sharePage(env, url, page) {
   headers.set("Referrer-Policy", "same-origin");
   headers.set("X-Frame-Options", "SAMEORIGIN");
   headers.set("Content-Security-Policy", "frame-ancestors 'self'");
+  headers.set("X-Content-Type-Options", "nosniff");
   return new Response(asset.body, { status: asset.status, headers });
 }
 
@@ -827,10 +828,11 @@ async function telegram(env, method, body) {
   return data.result;
 }
 
-async function saveTelegramFile(db, env, { chunks, size, contentType, name, parent, inboxCode = null, inImageHost = false, requireImage = false, tags = [], tokenRow = null, createdFolders = 0, origin = null }) {
+async function saveTelegramFile(db, env, { blob = null, chunks = null, size, contentType, name, parent, inboxCode = null, inImageHost = false, requireImage = false, tags = [], tokenRow = null, createdFolders = 0, origin = null }) {
   if (!size) throw new HttpError(400, "请选择非空文件");
   precheckTokenDailyQuota(tokenRow, size);
-  const detectedMime = detectImageMime(chunks);
+  const headerChunks = chunks ?? [new Uint8Array(await blob.slice(0, 16).arrayBuffer())];
+  const detectedMime = detectImageMime(headerChunks);
   if (requireImage && !detectedMime) {
     throw new HttpError(400, "图床仅支持上传 JPG、PNG、GIF、WebP 或 AVIF 图片");
   }
@@ -843,7 +845,10 @@ async function saveTelegramFile(db, env, { chunks, size, contentType, name, pare
   const form = new FormData();
   form.set("chat_id", env.TELEGRAM_STORAGE_CHAT_ID);
   form.set("disable_content_type_detection", "true");
-  form.set("document", new Blob(chunks, { type: mime }), savedName);
+  const documentBlob = blob
+    ? (blob.type === mime ? blob : blob.slice(0, blob.size, mime))
+    : new Blob(chunks, { type: mime });
+  form.set("document", documentBlob, savedName);
   const message = await telegram(env, "sendDocument", form);
   if (!message.document?.file_id) throw new HttpError(502, "文件保存失败，请稍后重试");
   const messageId = String(message.message_id);
@@ -2051,25 +2056,62 @@ async function externalUpload(request, env, url) {
   });
 }
 
+async function parseBoundedFormData(request, contentType, maxBytes, maxUploadMiB) {
+  const tooLarge = () => new HttpError(413, `文件不能超过 ${maxUploadMiB} MiB`);
+  if (Number(request.headers.get("Content-Length")) > maxBytes) {
+    throw tooLarge();
+  }
+  const reader = request.body?.getReader();
+  if (!reader) throw new HttpError(400, "请选择非空图片文件");
+  let received = 0;
+  let overflowed = false;
+  const limitedStream = new ReadableStream({
+    async pull(controller) {
+      const { done, value } = await reader.read();
+      if (done) {
+        controller.close();
+        return;
+      }
+      received += value.byteLength;
+      if (received > maxBytes) {
+        overflowed = true;
+        await reader.cancel().catch(() => {});
+        controller.error(tooLarge());
+        return;
+      }
+      controller.enqueue(value);
+    },
+    cancel(reason) {
+      return reader.cancel(reason);
+    }
+  });
+  try {
+    return await new Response(limitedStream, {
+      headers: { "Content-Type": contentType }
+    }).formData();
+  } catch (error) {
+    if (overflowed || (error instanceof HttpError && error.status === 413)) {
+      throw tooLarge();
+    }
+    throw new HttpError(400, "无法解析表单文件数据");
+  }
+}
+
 async function uploadImageBody(request, db, env, url, { rootFolderId = null, maxUploadMiB, tokenRow = null, cors = false }) {
   maxUploadMiB ??= (await getConfig(env)).maxUploadMiB;
   const contentType = request.headers.get("Content-Type") ?? "";
   let response;
   if (contentType.toLowerCase().startsWith("multipart/form-data")) {
     const limit = maxUploadMiB * MiB;
-    if (Number(request.headers.get("Content-Length")) > limit + 65536) {
+    const maxMultipartBytes = limit + 65536;
+    if (Number(request.headers.get("Content-Length")) > maxMultipartBytes) {
       throw new HttpError(413, `文件不能超过 ${maxUploadMiB} MiB`);
     }
     precheckTokenDailyQuota(tokenRow, 0);
     if (!/^-?\d+$/.test(env.TELEGRAM_STORAGE_CHAT_ID ?? "")) {
       throw new HttpError(503, "文件服务暂不可用，请联系管理员");
     }
-    let formData;
-    try {
-      formData = await request.formData();
-    } catch {
-      throw new HttpError(400, "无法解析表单文件数据");
-    }
+    let formData = await parseBoundedFormData(request, contentType, maxMultipartBytes, maxUploadMiB);
     const part = formData.get("file") ?? formData.get("image") ?? [...formData.values()].find((item) => item instanceof Blob);
     if (!(part instanceof Blob) || !part.size) throw new HttpError(400, "请选择非空图片文件");
     if (part.size > limit) throw new HttpError(413, `文件不能超过 ${maxUploadMiB} MiB`);
@@ -2078,14 +2120,14 @@ async function uploadImageBody(request, db, env, url, { rootFolderId = null, max
       (typeof formData.get("path") === "string" ? formData.get("path") : null) ??
       (typeof formData.get("dir") === "string" ? formData.get("dir") : "");
     const rawTags = url.searchParams.get("tags") ?? (typeof formData.get("tags") === "string" ? formData.get("tags") : "");
+    formData = null;
     const tags = normalizeTags(rawTags);
     const { folderId, createdFolders } = await resolveImageUploadFolder(db, { rootFolderId, rawPath, allowCreate: true });
     const explicitName = url.searchParams.get("name") || (typeof part.name === "string" && part.name !== "blob" ? part.name : "");
     if (explicitName) assertAllowedEntryName(explicitName);
-    const bytes = new Uint8Array(await part.arrayBuffer());
     response = await saveTelegramFile(db, env, {
-      chunks: [bytes],
-      size: bytes.byteLength,
+      blob: part,
+      size: part.size,
       contentType: part.type,
       name: explicitName,
       parent: folderId,

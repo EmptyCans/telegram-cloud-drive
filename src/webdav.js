@@ -96,6 +96,45 @@ function davContentType(entry, imageTypes, inlineMediaPrefix) {
   return entry.mime || "application/octet-stream";
 }
 
+async function readBoundedText(request, maxBytes, HttpError, overflowMsg = "请求体过大") {
+  if (Number(request.headers.get("Content-Length")) > maxBytes) {
+    throw new HttpError(413, overflowMsg);
+  }
+  const reader = request.body?.getReader();
+  if (!reader) return "";
+  const decoder = new TextDecoder();
+  let text = "";
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw new HttpError(413, overflowMsg);
+    }
+    text += decoder.decode(value, { stream: true });
+  }
+  text += decoder.decode();
+  return text;
+}
+
+async function assertEmptyRequestBody(request, HttpError, nonEmptyMsg) {
+  if (Number(request.headers.get("Content-Length")) > 0) {
+    throw new HttpError(415, nonEmptyMsg);
+  }
+  const reader = request.body?.getReader();
+  if (!reader) return;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) return;
+    if (value && value.byteLength > 0) {
+      await reader.cancel().catch(() => {});
+      throw new HttpError(415, nonEmptyMsg);
+    }
+  }
+}
+
 function parsePropfindBody(xmlText) {
   const text = (xmlText ?? "").trim();
   if (!text || /<\s*(?:[A-Za-z0-9_-]+:)?allprop\b/i.test(text)) {
@@ -320,7 +359,7 @@ export async function handleWebDav(request, workerEnv, ctx, url, deps) {
     }
     if (depth !== "0" && depth !== "1") throw new deps.HttpError(400, "无效的 Depth 请求头");
     if (!target.exists) throw new deps.HttpError(404, "资源不存在");
-    const propSpec = parsePropfindBody(await request.text());
+    const propSpec = parsePropfindBody(await readBoundedText(request, 65536, deps.HttpError, "PROPFIND 请求体不能超过 64 KiB"));
     const isCollection = target.isRoot || target.entry?.kind === "folder";
     const responses = [
       `<D:response><D:href>${escapeXml(encodeDavHref(segments, isCollection))}</D:href>${buildPropXml(target.entry, isCollection, propSpec, deps)}</D:response>`
@@ -383,8 +422,7 @@ export async function handleWebDav(request, workerEnv, ctx, url, deps) {
   }
 
   if (method === "MKCOL") {
-    const bodyText = await request.text();
-    if (bodyText.length > 0) throw new deps.HttpError(415, "MKCOL 不支持请求体");
+    await assertEmptyRequestBody(request, deps.HttpError, "MKCOL 不支持请求体");
     if (!segments.length) return new Response(null, { status: 405, headers: { "Allow": DAV_ALLOW_COLLECTION } });
     deps.assertAllowedEntryName(target.name);
     if (!target.parentExists || target.blockedByFile) throw new deps.HttpError(409, "上级目录不存在或路径包含文件");

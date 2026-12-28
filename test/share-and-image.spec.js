@@ -152,6 +152,82 @@ describe("Public Shares, Image Host Referer Guard & Streaming Edge Cases", () =>
     expect(afterImgUpload.status).toBe(403);
   });
 
+  it("aborts oversized headerless multipart/form-data streams with 413 and serves static security headers", async () => {
+    // 1. Static asset security headers from public/_headers via Workers Static Assets binding
+    for (const pagePath of ["/", "/admin", "/inbox", "/html-preview"]) {
+      const pageRes = await env.ASSETS.fetch(testUrl(pagePath));
+      expect(pageRes.status).toBe(200);
+      expect(pageRes.headers.get("X-Frame-Options")).toBe("SAMEORIGIN");
+      expect(pageRes.headers.get("Content-Security-Policy")).toContain("frame-ancestors 'self'");
+      expect(pageRes.headers.get("X-Content-Type-Options")).toBe("nosniff");
+      expect(pageRes.headers.get("Referrer-Policy")).toBe("same-origin");
+    }
+    const jsRes = await env.ASSETS.fetch(testUrl("/app.js"));
+    expect(jsRes.status).toBe(200);
+    expect(jsRes.headers.get("X-Content-Type-Options")).toBe("nosniff");
+
+    // 2. Configure 1 MiB maxUploadMiB and stream a chunked multipart upload without Content-Length
+    const cfgRes = await SELF.fetch(testUrl("/api/config"), {
+      method: "PUT",
+      headers: adminHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ title: "云盘", description: "", maxUploadMiB: 1 })
+    });
+    expect(cfgRes.status).toBe(200);
+
+    const imgDir = await seedFolder(env.DB, { name: "BoundedBed", imageHost: true });
+
+    // Valid small multipart upload succeeds via zero-copy Blob path
+    const okForm = new FormData();
+    okForm.set("file", new Blob([TINY_PNG_BYTES], { type: "image/png" }), "ok.png");
+    const okRes = await SELF.fetch(testUrl(`/api/image/${imgDir.id}`), {
+      method: "POST",
+      headers: adminHeaders(),
+      body: okForm
+    });
+    expect(okRes.status).toBe(201);
+
+    // Oversized chunked multipart stream (omitting Content-Length) aborts early with 413 before pulling all chunks
+    const boundary = "----tcdBoundaryOverflowCheck";
+    const preamble = new TextEncoder().encode(
+      `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="huge.png"\r\nContent-Type: image/png\r\n\r\n`
+    );
+    const chunkPayload = new Uint8Array(256 * 1024); // 256 KiB per pull
+    chunkPayload.set(TINY_PNG_BYTES, 0);
+    const totalDataChunks = 16; // 4 MiB total if unguarded; 1 MiB + 64 KiB cap must stop around chunk 5
+    let pulledDataChunks = 0;
+
+    const oversizedStream = new ReadableStream({
+      pull(controller) {
+        if (pulledDataChunks === 0) {
+          pulledDataChunks += 1;
+          const first = new Uint8Array(preamble.byteLength + chunkPayload.byteLength);
+          first.set(preamble, 0);
+          first.set(chunkPayload, preamble.byteLength);
+          controller.enqueue(first);
+          return;
+        }
+        if (pulledDataChunks < totalDataChunks) {
+          pulledDataChunks += 1;
+          controller.enqueue(chunkPayload);
+          return;
+        }
+        controller.enqueue(new TextEncoder().encode(`\r\n--${boundary}--\r\n`));
+        controller.close();
+      }
+    });
+
+    const overRes = await SELF.fetch(testUrl(`/api/image/${imgDir.id}`), {
+      method: "POST",
+      headers: adminHeaders({
+        "Content-Type": `multipart/form-data; boundary=${boundary}`
+      }),
+      body: oversizedStream,
+      duplex: "half"
+    });
+    expect(overRes.status).toBe(413);
+    expect(pulledDataChunks).toBeLessThan(totalDataChunks);
+  });
+
   it("enforces hierarchical Referer allowlist narrowing, single-image 403 block, and short-code reset", async () => {
     const parent = await seedFolder(env.DB, {
       name: "CDN",
