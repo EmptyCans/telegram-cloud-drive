@@ -35,7 +35,6 @@ const imageApiCorsHeaders = {
   "Access-Control-Max-Age": "86400"
 };
 
-let schemaReady = false;
 let cachedConfig = null;
 let cachedConfigUntil = 0;
 const configCacheMs = 20_000;
@@ -385,8 +384,49 @@ function assertAllowedEntryName(value) {
   return name;
 }
 
-function apiTokensTable(table = "api_tokens") {
-  return `CREATE TABLE IF NOT EXISTS ${table} (
+const RAW_STMT = Symbol("rawStmt");
+const wrappedDatabases = new WeakMap();
+const bootstrapPromises = new WeakMap();
+
+const BASELINE_SCHEMA_STATEMENTS = [
+  `CREATE TABLE IF NOT EXISTS entries (
+    id TEXT PRIMARY KEY,
+    parent_id TEXT REFERENCES entries(id),
+    kind TEXT NOT NULL CHECK (kind IN ('folder', 'file')),
+    name TEXT NOT NULL,
+    mime TEXT,
+    size INTEGER,
+    telegram_file_id TEXT,
+    telegram_message_id TEXT,
+    telegram_chat_id TEXT,
+    tags TEXT NOT NULL DEFAULT '[]',
+    share_code TEXT,
+    share_expires_at TEXT,
+    image_host INTEGER NOT NULL DEFAULT 0,
+    image_code TEXT,
+    referer_allowlist TEXT,
+    image_blocked INTEGER NOT NULL DEFAULT 0,
+    image_views INTEGER NOT NULL DEFAULT 0,
+    image_last_viewed_at TEXT,
+    storage_mode TEXT NOT NULL DEFAULT 'direct',
+    storage_meta TEXT,
+    sync_seq INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    deleted_at TEXT
+  )`,
+  "CREATE INDEX IF NOT EXISTS entries_parent_active ON entries(parent_id, kind, created_at DESC, id) WHERE deleted_at IS NULL",
+  "CREATE INDEX IF NOT EXISTS entries_parent_name_active ON entries(parent_id, name, created_at DESC, id) WHERE deleted_at IS NULL",
+  "CREATE INDEX IF NOT EXISTS entries_folders_active ON entries(name COLLATE NOCASE, id) WHERE kind = 'folder' AND deleted_at IS NULL",
+  "CREATE UNIQUE INDEX IF NOT EXISTS entries_share_code ON entries(share_code) WHERE share_code IS NOT NULL",
+  "CREATE UNIQUE INDEX IF NOT EXISTS entries_image_code ON entries(image_code) WHERE image_code IS NOT NULL",
+  "CREATE INDEX IF NOT EXISTS entries_sync_seq ON entries(sync_seq, id)",
+  `CREATE TABLE IF NOT EXISTS folder_file_links (
+    folder_code TEXT NOT NULL,
+    file_id TEXT NOT NULL,
+    code TEXT NOT NULL UNIQUE DEFAULT (lower(hex(randomblob(9)))),
+    PRIMARY KEY (folder_code, file_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS api_tokens (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     token_hash TEXT NOT NULL UNIQUE,
@@ -405,150 +445,81 @@ function apiTokensTable(table = "api_tokens") {
     last_used_at TEXT,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     revoked_at TEXT
-  )`;
-}
-
-async function migrateApiTokens(db) {
-  const cols = "id, name, token_hash, token_prefix, scope, default_folder_id, status, upload_count, total_bytes, daily_date, daily_upload_count, daily_bytes, daily_max_count, daily_max_bytes, last_used_at, created_at, revoked_at";
-  await db.batch([
-    db.prepare("PRAGMA defer_foreign_keys = ON"),
-    db.prepare(apiTokensTable("api_tokens_v2")),
-    db.prepare(`INSERT INTO api_tokens_v2 (${cols}, webdav_access) SELECT ${cols}, 'none' FROM api_tokens`),
-    db.prepare("DROP TABLE api_tokens"),
-    db.prepare("ALTER TABLE api_tokens_v2 RENAME TO api_tokens"),
-    db.prepare("CREATE INDEX IF NOT EXISTS api_tokens_status ON api_tokens(status, created_at DESC)")
-  ]);
-}
-
-async function database(env) {
-  const db = env.DB;
-  if (schemaReady) return db;
-  // Keep the existing table and file short codes when adding links for subfolders.
-  const folderLinksTable = `CREATE TABLE IF NOT EXISTS folder_file_links (
-    folder_code TEXT NOT NULL,
-    file_id TEXT NOT NULL,
-    code TEXT NOT NULL UNIQUE DEFAULT (lower(hex(randomblob(9)))),
-    PRIMARY KEY (folder_code, file_id)
-  )`;
-  const syncMetaTable = `CREATE TABLE IF NOT EXISTS sync_meta (
+  )`,
+  "CREATE INDEX IF NOT EXISTS api_tokens_status ON api_tokens(status, created_at DESC)",
+  `CREATE TABLE IF NOT EXISTS sync_meta (
     key TEXT PRIMARY KEY,
     value INTEGER NOT NULL
-  )`;
-  const [{ results: fields }, , , , tokenTableMeta] = await db.batch([
-    db.prepare("PRAGMA table_info(entries)"),
-    db.prepare(folderLinksTable),
-    db.prepare(apiTokensTable()),
-    db.prepare("CREATE INDEX IF NOT EXISTS api_tokens_status ON api_tokens(status, created_at DESC)"),
-    db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'api_tokens'"),
-    db.prepare(syncMetaTable),
-    db.prepare("INSERT OR IGNORE INTO sync_meta (key, value) VALUES ('entries_seq', 1)")
-  ]);
-  const tokenSql = tokenTableMeta?.results?.[0]?.sql ?? "";
-  if (tokenSql && (!tokenSql.includes("webdav_access") || !tokenSql.includes("'none'"))) {
-    await migrateApiTokens(db);
+  )`,
+  "INSERT OR IGNORE INTO sync_meta (key, value) VALUES ('entries_seq', 1)",
+  "UPDATE sync_meta SET value = MAX(value, COALESCE((SELECT MAX(sync_seq) FROM entries), 1)) WHERE key = 'entries_seq'"
+];
+
+function isMissingTableError(error) {
+  return /no such table:\s*(?:entries|folder_file_links|api_tokens|sync_meta)\b/i.test(error?.message ?? "");
+}
+
+function bootstrapEmptyDatabase(rawDb) {
+  let pending = bootstrapPromises.get(rawDb);
+  if (!pending) {
+    pending = rawDb.batch(BASELINE_SCHEMA_STATEMENTS.map((sql) => rawDb.prepare(sql)))
+      .finally(() => bootstrapPromises.delete(rawDb));
+    bootstrapPromises.set(rawDb, pending);
   }
-  if (!fields.length) {
-    await db.batch([
-      db.prepare(entriesTable("entries")),
-      ...entryIndexes(db)
-    ]);
-  } else {
-    for (const [column, definition] of [
-      ["telegram_chat_id", "TEXT"],
-      ["share_expires_at", "TEXT"],
-      ["share_code", "TEXT"],
-      ["image_host", "INTEGER NOT NULL DEFAULT 0"],
-      ["image_code", "TEXT"],
-      ["referer_allowlist", "TEXT"],
-      ["image_blocked", "INTEGER NOT NULL DEFAULT 0"],
-      ["image_views", "INTEGER NOT NULL DEFAULT 0"],
-      ["image_last_viewed_at", "TEXT"],
-      ["storage_mode", "TEXT NOT NULL DEFAULT 'direct'"],
-      ["storage_meta", "TEXT"],
-      ["sync_seq", "INTEGER NOT NULL DEFAULT 1"]
-    ]) {
-      if (fields.some(({ name }) => name === column)) continue;
-      try {
-        await db.prepare(`ALTER TABLE entries ADD COLUMN ${column} ${definition}`).run();
-      } catch (error) {
-        if (!error.message.includes("duplicate column name: " + column)) throw error;
-      }
-    }
-    if (fields.some(({ name }) => name === "share_token")) {
-      await migrateShareCodes(db);
-    } else {
-      await db.batch(entryIndexes(db));
-    }
-  }
-  await db.prepare(
-    "UPDATE sync_meta SET value = MAX(value, COALESCE((SELECT MAX(sync_seq) FROM entries), 1)) WHERE key = 'entries_seq'"
-  ).run();
-  schemaReady = true;
-  return db;
+  return pending;
 }
 
-function entriesTable(table) {
-  return `CREATE TABLE IF NOT EXISTS ${table} (
-        id TEXT PRIMARY KEY,
-        parent_id TEXT REFERENCES ${table}(id),
-        kind TEXT NOT NULL CHECK (kind IN ('folder', 'file')),
-        name TEXT NOT NULL,
-        mime TEXT,
-        size INTEGER,
-        telegram_file_id TEXT,
-        telegram_message_id TEXT,
-        telegram_chat_id TEXT,
-        tags TEXT NOT NULL DEFAULT '[]',
-        share_code TEXT,
-        share_expires_at TEXT,
-        image_host INTEGER NOT NULL DEFAULT 0,
-        image_code TEXT,
-        referer_allowlist TEXT,
-        image_blocked INTEGER NOT NULL DEFAULT 0,
-        image_views INTEGER NOT NULL DEFAULT 0,
-        image_last_viewed_at TEXT,
-        storage_mode TEXT NOT NULL DEFAULT 'direct',
-        storage_meta TEXT,
-        sync_seq INTEGER NOT NULL DEFAULT 1,
-        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-        deleted_at TEXT
-      )`;
-}
-
-function entryIndexes(db) {
-  return [
-    db.prepare("CREATE INDEX IF NOT EXISTS entries_parent_active ON entries(parent_id, kind, created_at DESC, id) WHERE deleted_at IS NULL"),
-    db.prepare("CREATE INDEX IF NOT EXISTS entries_parent_name_active ON entries(parent_id, name, created_at DESC, id) WHERE deleted_at IS NULL"),
-    db.prepare("CREATE INDEX IF NOT EXISTS entries_folders_active ON entries(name COLLATE NOCASE, id) WHERE kind = 'folder' AND deleted_at IS NULL"),
-    db.prepare("CREATE UNIQUE INDEX IF NOT EXISTS entries_share_code ON entries(share_code) WHERE share_code IS NOT NULL"),
-    db.prepare("CREATE UNIQUE INDEX IF NOT EXISTS entries_image_code ON entries(image_code) WHERE image_code IS NOT NULL"),
-    db.prepare("CREATE INDEX IF NOT EXISTS entries_sync_seq ON entries(sync_seq, id)")
-  ];
-}
-
-async function migrateShareCodes(db) {
-  // SQLite requires rebuilding the table to remove a column with an inline UNIQUE constraint.
-  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-  const randomCode = Array(12).fill(`substr('${alphabet}', (random() & 63) + 1, 1)`).join(" || ");
-  const savedColumns = columns + ", telegram_file_id, telegram_message_id, telegram_chat_id, deleted_at";
-  const migratedColumns = savedColumns.replace("share_code,", `CASE
-    WHEN share_code IS NOT NULL THEN share_code
-    WHEN share_token IS NOT NULL AND deleted_at IS NULL AND ${activeShare} THEN ${randomCode}
-    ELSE NULL END,`);
+async function runWithSchemaFallback(rawDb, execute) {
   try {
-    await db.batch([
-      db.prepare("PRAGMA defer_foreign_keys = ON"),
-      db.prepare(entriesTable("entries_short_links")),
-      db.prepare(`INSERT INTO entries_short_links (${savedColumns}) SELECT ${migratedColumns} FROM entries`),
-      db.prepare("DROP TABLE entries"),
-      db.prepare("ALTER TABLE entries_short_links RENAME TO entries"),
-      ...entryIndexes(db)
-    ]);
+    return await execute();
   } catch (error) {
-    const { results } = await db.prepare("PRAGMA table_info(entries)").all();
-    if (!results.some(({ name }) => name === "share_code") ||
-        results.some(({ name }) => name === "share_token")) throw error;
+    if (!isMissingTableError(error)) throw error;
+    await bootstrapEmptyDatabase(rawDb);
+    return execute();
   }
+}
+
+function wrapStatement(rawDb, buildRawStmt) {
+  return {
+    get [RAW_STMT]() {
+      return buildRawStmt();
+    },
+    bind(...values) {
+      return wrapStatement(rawDb, () => buildRawStmt().bind(...values));
+    },
+    first(...args) {
+      return runWithSchemaFallback(rawDb, () => buildRawStmt().first(...args));
+    },
+    all(...args) {
+      return runWithSchemaFallback(rawDb, () => buildRawStmt().all(...args));
+    },
+    run(...args) {
+      return runWithSchemaFallback(rawDb, () => buildRawStmt().run(...args));
+    },
+    raw(...args) {
+      return runWithSchemaFallback(rawDb, () => buildRawStmt().raw(...args));
+    }
+  };
+}
+
+function database(env) {
+  const rawDb = env.DB;
+  if (!rawDb) return rawDb;
+  let wrapped = wrappedDatabases.get(rawDb);
+  if (!wrapped) {
+    wrapped = {
+      prepare(sql) {
+        return wrapStatement(rawDb, () => rawDb.prepare(sql));
+      },
+      batch(statements) {
+        return runWithSchemaFallback(rawDb, () =>
+          rawDb.batch(statements.map((stmt) => stmt?.[RAW_STMT] ?? stmt))
+        );
+      }
+    };
+    wrappedDatabases.set(rawDb, wrapped);
+  }
+  return wrapped;
 }
 
 const entrySort = new Map([
@@ -2424,18 +2395,15 @@ async function handle(request, env, ctx) {
 }
 
 export default {
+  __resetTestCaches() {
+    cachedConfig = null;
+    cachedConfigUntil = 0;
+    filePathCache.clear();
+  },
   async fetch(request, env, ctx) {
     try {
       return await handle(request, env, ctx);
     } catch (error) {
-      if (!(error instanceof HttpError) && schemaReady && !request.bodyUsed && /no such table/i.test(error?.message ?? "")) {
-        schemaReady = false;
-        try {
-          return await handle(request, env, ctx);
-        } catch (retryError) {
-          error = retryError;
-        }
-      }
       const pathname = new URL(request.url).pathname;
       const corsHeaders = pathname === "/api/image" || pathname.startsWith("/api/image/") ? imageApiCorsHeaders : undefined;
       if (error instanceof HttpError) return json({ error: error.message }, error.status, corsHeaders);
