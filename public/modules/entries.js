@@ -775,7 +775,7 @@ export function initEntriesModule(ctx) {
     }
     if (state.isLocalClient) {
       const anchor = document.createElement("a");
-      anchor.href = localStreamAddress(item) + "?download=1";
+      anchor.href = `${location.origin}/stream/${encodeURIComponent(item.id)}/${encodeURIComponent(item.name)}?download=1`;
       anchor.download = item.name;
       anchor.click();
       return;

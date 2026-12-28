@@ -159,7 +159,16 @@ export function initTransferQueue(ctx) {
             failures.push(translate("上传已取消。"));
             break;
           }
-          if (error.status === 401) loggedOut();
+          if (error.status === 401) {
+            if (state.isLocalClient) {
+              error = Object.assign(
+                new Error(translate("云端管理员密钥无效或已失效，请在「客户端设置」中更新密钥。")),
+                { status: 401 }
+              );
+            } else {
+              loggedOut();
+            }
+          }
           failures.push([...path, ...(file ? [file.name] : [])].join("/") + " · " + error.message);
           if (!state.token) throw error;
         }

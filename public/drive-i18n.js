@@ -716,6 +716,7 @@ const messages = new Map([
   ["有未保存的更改",["Unsaved changes","저장하지 않은 변경 사항","未保存の変更があります"]],
   ["完成基础配置后保存并应用",["Save and apply to finish setup","기본 설정을 완료한 뒤 저장 및 적용하세요","基本設定を入力して保存・適用してください"]],
   ["检测到运行异常，可修改后保存重试",["Runtime issue detected — update and save to retry","실행 오류가 감지되었습니다. 수정 후 저장하여 다시 시도하세요","稼働エラーを検出しました。修正後に保存して再試行してください"]],
+  ["云端管理员密钥无效或已失效，请在「客户端设置」中更新密钥。",["Cloud Admin Key is invalid or expired. Please update it in Client Settings.","클라우드 관리자 키가 유효하지 않거나 만료되었습니다. 클라이언트 설정에서 키를 업데이트하세요.","クラウド管理者キーが無効または期限切れです。「クライアント設定」で更新してください。"]],
   ["还原",["Revert","되돌리기","元に戻す"]],
   ["放弃未保存的更改？",["Discard unsaved changes?","저장하지 않은 변경 사항을 버릴까요?","未保存の変更を破棄しますか？"]],
   ["你有尚未保存的客户端设置更改，离开后这些修改将丢失。",["You have unsaved client settings changes that will be lost if you leave.","저장하지 않은 클라이언트 설정 변경 사항이 있습니다. 나가면 변경 내용이 사라집니다.","未保存のクライアント設定があります。このまま戻ると変更は失われます。"]],

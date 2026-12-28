@@ -334,7 +334,15 @@ export function createAdminContext() {
     }
     if (!response.ok) {
       const { error, code } = await response.json().catch(() => ({}));
-      if (response.status === 401) loggedOut();
+      if (response.status === 401) {
+        if (state.isLocalClient) {
+          throw Object.assign(
+            new Error(translate("云端管理员密钥无效或已失效，请在「客户端设置」中更新密钥。")),
+            { code, status: 401 }
+          );
+        }
+        loggedOut();
+      }
       const fallback = response.status === 429
         ? "请求过于频繁，请稍后重试。"
         : (response.status === 413 ? "文件超过上传限制。" : "请求失败，请稍后重试。");
@@ -369,6 +377,7 @@ export function createAdminContext() {
   }
 
   function loggedOut() {
+    if (state.isLocalClient) return;
     state.listing += 1;
     state.token = "";
     state.filesLoaded = false;

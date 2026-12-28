@@ -2124,9 +2124,7 @@ func (s *Server) serveEntryMedia(w http.ResponseWriter, r *http.Request, id stri
 
 	if snap.media == nil && entry.FileSize() > 0 {
 		if entry.StorageMode == "direct" && snap.cloud != nil {
-			if _, err := snap.cloud.ProxyRequest(w, r, nil, 0); err != nil {
-				writeErr(w, http.StatusBadGateway, "读取云端文件失败: "+err.Error())
-			}
+			s.proxyEntryMediaFromCloud(w, r, snap, entry.ID, inline)
 			return
 		}
 		writeErr(w, http.StatusServiceUnavailable, "未启用 Telegram MTProto 引擎")
@@ -2141,9 +2139,7 @@ func (s *Server) serveEntryMedia(w http.ResponseWriter, r *http.Request, id stri
 	} else {
 		if msgID <= 0 {
 			if entry.StorageMode == "direct" && snap.cloud != nil {
-				if _, err := snap.cloud.ProxyRequest(w, r, nil, 0); err != nil {
-					writeErr(w, http.StatusBadGateway, "读取云端文件失败: "+err.Error())
-				}
+				s.proxyEntryMediaFromCloud(w, r, snap, entry.ID, inline)
 				return
 			}
 			writeErr(w, http.StatusUnprocessableEntity, "文件缺少 telegram_message_id")
@@ -2179,6 +2175,27 @@ func (s *Server) serveEntryMedia(w http.ResponseWriter, r *http.Request, id stri
 
 	setMediaHeaders()
 	http.ServeContent(w, r, entry.Name, entry.CreatedTime(), reader)
+}
+
+func (s *Server) proxyEntryMediaFromCloud(w http.ResponseWriter, r *http.Request, snap runtimeSnapshot, entryID string, inline bool) {
+	clone := r.Clone(r.Context())
+	u := *clone.URL
+	suffix := "/download"
+	if inline {
+		suffix = "/preview"
+	}
+	u.Path = "/api/entries/" + url.PathEscape(entryID) + suffix
+	u.RawPath = ""
+	outQ := url.Values{}
+	if inline && r.URL.Query().Get("thumb") == "1" {
+		outQ.Set("thumb", "1")
+	}
+	u.RawQuery = outQ.Encode()
+	clone.URL = &u
+	clone.RequestURI = ""
+	if _, err := snap.cloud.ProxyRequest(w, clone, nil, 0); err != nil {
+		writeErr(w, http.StatusBadGateway, "读取云端文件失败: "+err.Error())
+	}
 }
 
 type nopReadSeekCloser struct {

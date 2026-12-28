@@ -706,3 +706,110 @@ func TestWebUIOverwriteAndFolderDeleteReclaimTelegramMessages(t *testing.T) {
 		t.Fatalf("expected shared ref msg 1004 to be preserved for active root copy")
 	}
 }
+
+func TestStreamRouteCloudFallbackRewritesPathAndSupportsInternalDownload(t *testing.T) {
+	const entryID = "22222222-2222-2222-2222-222222222222"
+	cloudBytes := []byte("CLOUD-DIRECT-BINARY-PAYLOAD")
+	var lastCloudPath string
+	var lastRangeHeader string
+
+	cloudSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastCloudPath = r.URL.RequestURI()
+		lastRangeHeader = r.Header.Get("Range")
+		switch r.URL.Path {
+		case "/api/entries/" + entryID + "/preview":
+			w.Header().Set("Content-Type", "application/pdf")
+			if lastRangeHeader == "bytes=0-4" {
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(cloudBytes[:5])
+				return
+			}
+			_, _ = w.Write(cloudBytes)
+		case "/api/entries/" + entryID + "/download":
+			w.Header().Set("Content-Type", "application/pdf")
+			w.Header().Set("Content-Disposition", `attachment; filename="guide.pdf"`)
+			_, _ = w.Write(cloudBytes)
+		default:
+			// Cloud Worker returns 404 on /stream/...
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer cloudSrv.Close()
+
+	dir := t.TempDir()
+	cfg := &config.Config{
+		DataDir: dir,
+		Cloud:   config.CloudConfig{BaseURL: cloudSrv.URL, AdminToken: "token-12345678"},
+		Server: config.ServerConfig{
+			Listen:       "127.0.0.1:8788",
+			EnableWebUI:  config.BoolPtr(false),
+			EnableWebDAV: config.BoolPtr(false),
+		},
+	}
+	cfg.Normalize()
+
+	st, err := store.Open(filepath.Join(dir, "mirror.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	size := int64(len(cloudBytes))
+	mimeType := "application/pdf"
+	if err := st.ApplySyncBatch(context.Background(), []store.Entry{
+		{
+			ID:          entryID,
+			Kind:        "file",
+			Name:        "guide.pdf",
+			Mime:        &mimeType,
+			Size:        &size,
+			Tags:        []string{},
+			StorageMode: "direct",
+			SyncSeq:     2,
+			CreatedAt:   "2026-12-28T00:00:00Z",
+		},
+	}, 2, "", 2, "2026-12-28T00:00:00Z"); err != nil {
+		t.Fatal(err)
+	}
+
+	// media is nil (MTProto unconfigured / offline), and external ports are both OFF.
+	srv := NewServer(cfg, st, cloud.New(cloudSrv.URL, "token-12345678"), nil, nil, Options{
+		DesktopApp:    true,
+		InternalToken: "desktop-secret-token",
+	})
+	intHandler := srv.HandlerWithMode(ModeInternal)
+	extHandler := srv.HandlerWithMode(ModeExternal)
+
+	// External /stream/ returns 403 when external WebUI and WebDAV are both off.
+	extReq := httptest.NewRequest(http.MethodGet, "/stream/"+entryID+"/guide.pdf?download=1", nil)
+	extW := httptest.NewRecorder()
+	extHandler.ServeHTTP(extW, extReq)
+	if extW.Code != http.StatusForbidden {
+		t.Fatalf("expected external /stream/ 403 when external services disabled, got %d", extW.Code)
+	}
+
+	// Desktop internal /stream/<id>/<name>?download=1 succeeds and rewrites cloud fallback to /api/entries/<id>/download!
+	dlReq := httptest.NewRequest(http.MethodGet, "/stream/"+entryID+"/guide.pdf?download=1", nil)
+	dlReq.AddCookie(&http.Cookie{Name: desktopTokenCookie, Value: "desktop-secret-token"})
+	dlW := httptest.NewRecorder()
+	intHandler.ServeHTTP(dlW, dlReq)
+	if dlW.Code != http.StatusOK || !bytes.Equal(dlW.Body.Bytes(), cloudBytes) {
+		t.Fatalf("expected internal /stream/ download fallback 200, got status=%d body=%q", dlW.Code, dlW.Body.String())
+	}
+	if lastCloudPath != "/api/entries/"+entryID+"/download" {
+		t.Fatalf("expected rewritten cloud path /api/entries/%s/download, got %q", entryID, lastCloudPath)
+	}
+
+	// Inline /stream/<id>/<name> with Range header rewrites to /api/entries/<id>/preview and forwards Range!
+	rangeReq := httptest.NewRequest(http.MethodGet, "/stream/"+entryID+"/guide.pdf", nil)
+	rangeReq.Header.Set("Range", "bytes=0-4")
+	rangeReq.AddCookie(&http.Cookie{Name: desktopTokenCookie, Value: "desktop-secret-token"})
+	rangeW := httptest.NewRecorder()
+	intHandler.ServeHTTP(rangeW, rangeReq)
+	if rangeW.Code != http.StatusPartialContent || !bytes.Equal(rangeW.Body.Bytes(), cloudBytes[:5]) {
+		t.Fatalf("expected 206 partial content on inline /stream/ fallback, got status=%d body=%q", rangeW.Code, rangeW.Body.String())
+	}
+	if lastCloudPath != "/api/entries/"+entryID+"/preview" {
+		t.Fatalf("expected rewritten cloud path /api/entries/%s/preview, got %q", entryID, lastCloudPath)
+	}
+}
