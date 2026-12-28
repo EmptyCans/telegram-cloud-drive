@@ -54,6 +54,7 @@ export async function seedFolder(
     tags = [],
     shareCode = null,
     shareExpiresAt = null,
+    allowUpload = false,
     imageHost = false,
     refererAllowlist = null,
     syncSeq = null,
@@ -66,8 +67,8 @@ export async function seedFolder(
     .prepare(
       `INSERT INTO entries (
         id, parent_id, kind, name, tags, share_code, share_expires_at,
-        image_host, referer_allowlist, sync_seq, created_at, deleted_at
-      ) VALUES (?1, ?2, 'folder', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`
+        allow_upload, image_host, referer_allowlist, sync_seq, created_at, deleted_at
+      ) VALUES (?1, ?2, 'folder', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)`
     )
     .bind(
       id,
@@ -76,6 +77,7 @@ export async function seedFolder(
       JSON.stringify(tags),
       shareCode,
       shareExpiresAt,
+      allowUpload ? 1 : 0,
       imageHost ? 1 : 0,
       refererAllowlist ? JSON.stringify(refererAllowlist) : null,
       seq,
@@ -92,6 +94,7 @@ export async function seedFolder(
     tags,
     shareCode,
     shareExpiresAt,
+    allowUpload,
     imageHost,
     refererAllowlist,
     syncSeq: seq,

@@ -58,6 +58,7 @@ let visibleEntries = [];
 let hasMore = false;
 let maxUploadMiB;
 let isImageHost = false;
+let allowUpload = false;
 let listing = 0;
 let query = "";
 let fileType = "";
@@ -606,6 +607,9 @@ async function loadFolder(target = folderCode, offsetPage = 0, historyMode, filt
     localizeValue(uploadLimit, () => translate("单文件上限 {limit} MiB", { limit: maxUploadMiB }));
   }
   if (data.imageHost !== undefined) isImageHost = Boolean(data.imageHost);
+  if (data.allowUpload !== undefined) allowUpload = Boolean(data.allowUpload) && !isImageHost;
+  else if (isImageHost) allowUpload = false;
+  const readOnly = isImageHost || !allowUpload;
   if (data.siteTitle) {
     const brandHeading = document.querySelector(".brand-title, .brand h1");
     if (brandHeading) localizeValue(brandHeading, () => data.siteTitle === "云盘" ? translate("云盘") : data.siteTitle);
@@ -613,8 +617,12 @@ async function loadFolder(target = folderCode, offsetPage = 0, historyMode, filt
   document.title = data.name;
   $("inbox-title").textContent = data.name;
   $("inbox-title").title = data.name;
-  modeBadge.hidden = !isImageHost;
-  mkdir.hidden = isImageHost;
+  modeBadge.hidden = !readOnly;
+  modeBadge.classList.toggle("is-image-host", isImageHost);
+  if (readOnly) {
+    localizeValue(modeBadge, () => translate(isImageHost ? "公开图床" : "只读"));
+  }
+  mkdir.hidden = readOnly;
   $("inbox-entries").classList.toggle("is-image-host", isImageHost);
   if (data.folders) {
     renderBreadcrumbs(data);
@@ -649,7 +657,7 @@ async function loadFolder(target = folderCode, offsetPage = 0, historyMode, filt
         applyFilters();
       });
       emptyActions.append(resetBtn);
-    } else if (!isImageHost) {
+    } else if (!readOnly) {
       const uploadBtn = document.createElement("button");
       uploadBtn.type = "button";
       uploadBtn.className = "primary";
@@ -669,7 +677,7 @@ async function loadFolder(target = folderCode, offsetPage = 0, historyMode, filt
   hasMore = data.hasMore;
   showMore(hasMore);
   addDock.close({ reset: true });
-  addWrap.hidden = isImageHost;
+  addWrap.hidden = readOnly;
   $("inbox-search").hidden = false;
   setSidebarOpen(false);
 }
@@ -754,7 +762,7 @@ function setUploadBusy(busy) {
 }
 
 function canAcceptUploads() {
-  return !isImageHost && !addWrap.hidden && !addTrigger.disabled && !navigating;
+  return allowUpload && !isImageHost && !addWrap.hidden && !addTrigger.disabled && !navigating;
 }
 
 async function uploadItems(items, targetCode = folderCode) {

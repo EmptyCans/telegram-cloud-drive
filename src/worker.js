@@ -17,7 +17,7 @@ const imageExtensions = new Map([
   ["image/avif", "avif"]
 ]);
 const inlineMediaPrefix = /^(?:video|audio)\//;
-const columns = "id, parent_id, kind, name, mime, size, tags, share_code, share_expires_at, image_host, image_code, referer_allowlist, image_blocked, image_views, image_last_viewed_at, storage_mode, storage_meta, sync_seq, created_at";
+const columns = "id, parent_id, kind, name, mime, size, tags, share_code, share_expires_at, allow_upload, image_host, image_code, referer_allowlist, image_blocked, image_views, image_last_viewed_at, storage_mode, storage_meta, sync_seq, created_at";
 const activeShare = "(share_expires_at IS NULL OR share_expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))";
 const shareDurations = new Set([3600, 86400, 604800, 2592000]);
 const shortSharePath = /^\/s\/([a-zA-Z0-9_-]{12}|[a-f0-9]{18})$/;
@@ -402,6 +402,7 @@ const BASELINE_SCHEMA_STATEMENTS = [
     tags TEXT NOT NULL DEFAULT '[]',
     share_code TEXT,
     share_expires_at TEXT,
+    allow_upload INTEGER NOT NULL DEFAULT 0,
     image_host INTEGER NOT NULL DEFAULT 0,
     image_code TEXT,
     referer_allowlist TEXT,
@@ -699,6 +700,7 @@ async function list(db, url) {
   return json({
     entries: entries.map((entry) => ({
       ...entry,
+      allow_upload: Boolean(entry.allow_upload),
       image_host: Boolean(entry.image_host),
       image_blocked: Boolean(entry.image_blocked),
       image_views: Number(entry.image_views || 0),
@@ -1183,6 +1185,9 @@ async function updateEntry(db, id, body, url) {
     if (body.image_host !== undefined && typeof body.image_host !== "boolean") {
       throw new HttpError(400, "无效的图床设置");
     }
+    if (body.allow_upload !== undefined && typeof body.allow_upload !== "boolean") {
+      throw new HttpError(400, "无效的访客上传设置");
+    }
     const duration = body.duration;
     if (duration != null && !shareDurations.has(duration)) throw new HttpError(400, "无效的链接有效期");
     const expires = duration ? new Date(Date.now() + duration * 1000).toISOString() : null;
@@ -1192,8 +1197,14 @@ async function updateEntry(db, id, body, url) {
         SET share_code = CASE WHEN ?1 THEN coalesce(share_code, ?2) ELSE NULL END,
             share_expires_at = CASE WHEN NOT ?1 THEN NULL WHEN ?3 THEN ?4 ELSE share_expires_at END,
             image_host = CASE WHEN ?6 AND kind = 'folder' THEN ?7 ELSE image_host END,
+            allow_upload = CASE
+              WHEN kind != 'folder' OR NOT ?1 THEN 0
+              WHEN (CASE WHEN ?6 THEN ?7 ELSE image_host END) = 1 THEN 0
+              WHEN ?8 THEN ?9
+              ELSE allow_upload
+            END,
             sync_seq = ${currentSyncSeqExpr}
-        WHERE id = ?5 AND deleted_at IS NULL RETURNING share_code, share_expires_at, image_host`)
+        WHERE id = ?5 AND deleted_at IS NULL RETURNING share_code, share_expires_at, allow_upload, image_host`)
         .bind(
           Number(body.share),
           newShareCode(),
@@ -1201,23 +1212,52 @@ async function updateEntry(db, id, body, url) {
           expires,
           id,
           Number(body.image_host !== undefined),
-          Number(Boolean(body.image_host))
+          Number(Boolean(body.image_host)),
+          Number(body.allow_upload !== undefined),
+          Number(Boolean(body.allow_upload))
         )
     ]);
     if (!item) throw new HttpError(404, "项目不存在");
-    return json({ ...item, image_host: Boolean(item.image_host) });
+    return json({
+      ...item,
+      allow_upload: Boolean(item.allow_upload),
+      image_host: Boolean(item.image_host)
+    });
   }
   if (body?.image_host !== undefined) {
     if (typeof body.image_host !== "boolean") throw new HttpError(400, "无效的图床设置");
     const [, { results: [folder] }] = await db.batch([
       bumpSyncSeqStmt(db),
       db.prepare(
-        `UPDATE entries SET image_host = ?1, sync_seq = ${currentSyncSeqExpr}
-         WHERE id = ?2 AND kind = 'folder' AND deleted_at IS NULL RETURNING image_host`
+        `UPDATE entries
+         SET image_host = ?1,
+             allow_upload = CASE WHEN ?1 THEN 0 ELSE allow_upload END,
+             sync_seq = ${currentSyncSeqExpr}
+         WHERE id = ?2 AND kind = 'folder' AND deleted_at IS NULL RETURNING image_host, allow_upload`
       ).bind(Number(body.image_host), id)
     ]);
     if (!folder) throw new HttpError(404, "目录不存在");
-    return json({ image_host: Boolean(folder.image_host) });
+    return json({
+      image_host: Boolean(folder.image_host),
+      allow_upload: Boolean(folder.allow_upload)
+    });
+  }
+  if (body?.allow_upload !== undefined) {
+    if (typeof body.allow_upload !== "boolean") throw new HttpError(400, "无效的访客上传设置");
+    const [, { results: [folder] }] = await db.batch([
+      bumpSyncSeqStmt(db),
+      db.prepare(
+        `UPDATE entries
+         SET allow_upload = CASE WHEN image_host = 1 THEN 0 ELSE ?1 END,
+             sync_seq = ${currentSyncSeqExpr}
+         WHERE id = ?2 AND kind = 'folder' AND deleted_at IS NULL RETURNING allow_upload, image_host`
+      ).bind(Number(body.allow_upload), id)
+    ]);
+    if (!folder) throw new HttpError(404, "目录不存在");
+    return json({
+      allow_upload: Boolean(folder.allow_upload),
+      image_host: Boolean(folder.image_host)
+    });
   }
   if (body?.referer_allowlist !== undefined) {
     const folder = await db.prepare(
@@ -1461,8 +1501,10 @@ async function resolveSubpath(db, baseParent, rawPath, { allowCreate = false } =
 async function publicFolder(request, db, env, url, code, folder) {
   const { id, root_id: rootId = id } = folder;
   const imageHost = Boolean(folder.image_host || folder.in_image_host);
+  const allowUpload = !imageHost && Boolean(folder.root_allow_upload ?? folder.allow_upload);
   if (request.method === "POST") {
     if (imageHost) throw new HttpError(403, "图床目录仅限管理员上传，不开放访客上传");
+    if (!allowUpload) throw new HttpError(403, "该公开目录为只读分享，未开放访客上传");
     if (url.searchParams.get("action") === "mkdir") {
       const body = await bodyJson(request);
       return createEntry(db, { parent: id, kind: "folder", name: assertAllowedEntryName(body?.name), inboxCode: code });
@@ -1505,7 +1547,7 @@ async function publicFolder(request, db, env, url, code, folder) {
     const { results } = await entriesQuery.all();
     const entries = await addFolderEntryCodes(db, results.slice(0, 50), code);
     return json({ id, name: folder.name, parent: folder.parent_id ?? null, root: id === rootId,
-      imageHost, entries: entries.map((entry) => ({ ...entry, image_host: Boolean(entry.image_host) })),
+      imageHost, allowUpload, entries: entries.map((entry) => ({ ...entry, image_host: Boolean(entry.image_host) })),
       hasMore: results.length > 50 });
   }
   const tree = `WITH RECURSIVE tree(id, parent_id, name, image_host) AS (
@@ -1535,6 +1577,7 @@ async function publicFolder(request, db, env, url, code, folder) {
     parent: folder.parent_id ?? null,
     root: id === rootId,
     imageHost,
+    allowUpload,
     entries: entries.map((entry) => ({ ...entry, image_host: Boolean(entry.image_host) })),
     folders: folders.map((item) => ({ ...item, image_host: Boolean(item.image_host) })),
     rootId,
@@ -1557,7 +1600,7 @@ async function publicShares(db, url) {
 }
 
 async function activeShortShare(db, code) {
-  const item = await db.prepare(`SELECT item.id, item.kind, item.name, item.mime, item.image_host, item.storage_mode,
+  const item = await db.prepare(`SELECT item.id, item.kind, item.name, item.mime, item.allow_upload, item.image_host, item.storage_mode,
       CASE WHEN item.kind = 'folder' THEN ${hasImageHostAncestor("item.id")} ELSE 0 END AS in_image_host
     FROM entries AS item
     WHERE item.share_code = ? AND item.deleted_at IS NULL AND ${activeShare}`).bind(code).first();
@@ -1566,8 +1609,8 @@ async function activeShortShare(db, code) {
 }
 
 async function activeFolderEntry(db, code) {
-  const item = await db.prepare(`SELECT link.folder_code, root.id AS root_id,
-      item.id, item.parent_id, item.kind, item.name, item.mime, item.image_host, item.storage_mode,
+  const item = await db.prepare(`SELECT link.folder_code, root.id AS root_id, root.allow_upload AS root_allow_upload,
+      item.id, item.parent_id, item.kind, item.name, item.mime, item.allow_upload, item.image_host, item.storage_mode,
       CASE WHEN item.kind = 'folder' THEN ${hasImageHostAncestor("item.id")} ELSE 0 END AS in_image_host
     FROM folder_file_links link JOIN entries item ON item.id = link.file_id
     JOIN entries root ON root.share_code = link.folder_code
@@ -1594,7 +1637,7 @@ async function syncEntries(db, url) {
   const querySql = sinceId
     ? `SELECT id, parent_id, kind, name, mime, size,
             telegram_file_id, telegram_message_id, telegram_chat_id,
-            tags, share_code, share_expires_at,
+            tags, share_code, share_expires_at, allow_upload,
             image_host, image_code, referer_allowlist, image_blocked,
             storage_mode, storage_meta, sync_seq, created_at, deleted_at
      FROM entries
@@ -1603,7 +1646,7 @@ async function syncEntries(db, url) {
      LIMIT ?3`
     : `SELECT id, parent_id, kind, name, mime, size,
             telegram_file_id, telegram_message_id, telegram_chat_id,
-            tags, share_code, share_expires_at,
+            tags, share_code, share_expires_at, allow_upload,
             image_host, image_code, referer_allowlist, image_blocked,
             storage_mode, storage_meta, sync_seq, created_at, deleted_at
      FROM entries
@@ -1643,6 +1686,7 @@ async function syncEntries(db, url) {
     tags: parseJsonColumn(row.tags) ?? [],
     share_code: row.share_code ?? null,
     share_expires_at: row.share_expires_at ?? null,
+    allow_upload: Boolean(row.allow_upload),
     image_host: Boolean(row.image_host),
     image_code: row.image_code ?? null,
     referer_allowlist: parseAllowlistColumn(row.referer_allowlist),
@@ -2379,11 +2423,15 @@ async function handle(request, env, ctx) {
   if (tokenApiPath.test(pathname)) return handleTokensApi(request, db, pathname);
   if (pathname === "/api/links" && method === "GET") {
     const offset = Math.max(0, Number.parseInt(url.searchParams.get("offset"), 10) || 0);
-    const { results } = await db.prepare(`SELECT id, parent_id, name, kind, mime, share_code, share_expires_at, image_host
+    const { results } = await db.prepare(`SELECT id, parent_id, name, kind, mime, share_code, share_expires_at, allow_upload, image_host
       FROM entries WHERE share_code IS NOT NULL AND deleted_at IS NULL
       ORDER BY name COLLATE NOCASE, id LIMIT 51 OFFSET ?`).bind(offset).all();
     return json({
-      links: results.slice(0, 50).map((item) => ({ ...item, image_host: Boolean(item.image_host) })),
+      links: results.slice(0, 50).map((item) => ({
+        ...item,
+        allow_upload: Boolean(item.allow_upload),
+        image_host: Boolean(item.image_host)
+      })),
       hasMore: results.length > 50
     });
   }
@@ -2394,12 +2442,13 @@ async function handle(request, env, ctx) {
   if (pathname === "/api/entries" && method === "GET") return list(db, url);
   if (pathname === "/api/folders" && method === "GET") {
     const { results } = await db.prepare(`SELECT id, parent_id, kind, name, tags,
-      share_code, share_expires_at, image_host, referer_allowlist FROM entries
+      share_code, share_expires_at, allow_upload, image_host, referer_allowlist FROM entries
       WHERE kind = 'folder' AND deleted_at IS NULL ORDER BY name COLLATE NOCASE, id`).all();
     const withCodes = await addFolderEntryCodes(db, results);
     return json({
       folders: withCodes.map(({ kind: _kind, ...item }) => ({
         ...item,
+        allow_upload: Boolean(item.allow_upload),
         image_host: Boolean(item.image_host),
         referer_allowlist: parseAllowlistColumn(item.referer_allowlist),
         tags: JSON.parse(item.tags || "[]")

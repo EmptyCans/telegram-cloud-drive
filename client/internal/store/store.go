@@ -29,6 +29,7 @@ type Entry struct {
 	Tags              []string        `json:"tags"`
 	ShareCode         *string         `json:"share_code"`
 	ShareExpiresAt    *string         `json:"share_expires_at"`
+	AllowUpload       bool            `json:"allow_upload"`
 	ImageHost         bool            `json:"image_host"`
 	ImageCode         *string         `json:"image_code"`
 	RefererAllowlist  []string        `json:"referer_allowlist"`
@@ -163,6 +164,7 @@ func (s *Store) initSchema(ctx context.Context) error {
 			tags TEXT NOT NULL DEFAULT '[]',
 			share_code TEXT,
 			share_expires_at TEXT,
+			allow_upload INTEGER NOT NULL DEFAULT 0,
 			image_host INTEGER NOT NULL DEFAULT 0,
 			image_code TEXT,
 			referer_allowlist TEXT,
@@ -199,6 +201,12 @@ func (s *Store) initSchema(ctx context.Context) error {
 	for _, stmt := range stmts {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("init schema: %w", err)
+		}
+	}
+	// Idempotent column migration for existing local mirror.db files.
+	if _, err := s.db.ExecContext(ctx, `ALTER TABLE entries ADD COLUMN allow_upload INTEGER NOT NULL DEFAULT 0`); err != nil {
+		if !strings.Contains(strings.ToLower(err.Error()), "duplicate column name") {
+			return fmt.Errorf("migrate allow_upload column: %w", err)
 		}
 	}
 	return nil
@@ -262,13 +270,13 @@ func (s *Store) ApplySyncBatch(ctx context.Context, entries []Entry, nextSeq int
 	stmt, err := tx.PrepareContext(ctx, `INSERT INTO entries (
 		id, parent_id, kind, name, mime, size,
 		telegram_file_id, telegram_message_id, telegram_chat_id,
-		tags, share_code, share_expires_at,
+		tags, share_code, share_expires_at, allow_upload,
 		image_host, image_code, referer_allowlist, image_blocked,
 		storage_mode, storage_meta, sync_seq, created_at, deleted_at
 	) VALUES (
 		?, ?, ?, ?, ?, ?,
 		?, ?, ?,
-		?, ?, ?,
+		?, ?, ?, ?,
 		?, ?, ?, ?,
 		?, ?, ?, ?, ?
 	) ON CONFLICT(id) DO UPDATE SET
@@ -283,6 +291,7 @@ func (s *Store) ApplySyncBatch(ctx context.Context, entries []Entry, nextSeq int
 		tags = excluded.tags,
 		share_code = excluded.share_code,
 		share_expires_at = excluded.share_expires_at,
+		allow_upload = excluded.allow_upload,
 		image_host = excluded.image_host,
 		image_code = excluded.image_code,
 		referer_allowlist = excluded.referer_allowlist,
@@ -321,7 +330,7 @@ func (s *Store) ApplySyncBatch(ctx context.Context, entries []Entry, nextSeq int
 		if _, err := stmt.ExecContext(ctx,
 			entry.ID, entry.ParentID, entry.Kind, entry.Name, entry.Mime, entry.Size,
 			entry.TelegramFileID, entry.TelegramMessageID, entry.TelegramChatID,
-			tagsJSON, entry.ShareCode, entry.ShareExpiresAt,
+			tagsJSON, entry.ShareCode, entry.ShareExpiresAt, boolToInt(entry.AllowUpload),
 			boolToInt(entry.ImageHost), entry.ImageCode, allowlist, boolToInt(entry.ImageBlocked),
 			mode, meta, entry.SyncSeq, entry.CreatedAt, entry.DeletedAt,
 		); err != nil {
@@ -340,7 +349,7 @@ func (s *Store) ApplySyncBatch(ctx context.Context, entries []Entry, nextSeq int
 
 const entrySelectCols = `id, parent_id, kind, name, mime, size,
 	telegram_file_id, telegram_message_id, telegram_chat_id,
-	tags, share_code, share_expires_at,
+	tags, share_code, share_expires_at, allow_upload,
 	image_host, image_code, referer_allowlist, image_blocked,
 	storage_mode, storage_meta, sync_seq, created_at, deleted_at`
 
@@ -349,11 +358,11 @@ func scanEntry(scanner interface{ Scan(dest ...any) error }) (*Entry, error) {
 	var parentID, mime, tgFileID, tgMsgID, tgChatID, shareCode, shareExpires, imageCode, allowlist, storageMeta, deletedAt sql.NullString
 	var size sql.NullInt64
 	var tagsRaw string
-	var imageHost, imageBlocked int
+	var allowUpload, imageHost, imageBlocked int
 	if err := scanner.Scan(
 		&e.ID, &parentID, &e.Kind, &e.Name, &mime, &size,
 		&tgFileID, &tgMsgID, &tgChatID,
-		&tagsRaw, &shareCode, &shareExpires,
+		&tagsRaw, &shareCode, &shareExpires, &allowUpload,
 		&imageHost, &imageCode, &allowlist, &imageBlocked,
 		&e.StorageMode, &storageMeta, &e.SyncSeq, &e.CreatedAt, &deletedAt,
 	); err != nil {
@@ -370,6 +379,7 @@ func scanEntry(scanner interface{ Scan(dest ...any) error }) (*Entry, error) {
 	e.TelegramChatID = nullStrPtr(tgChatID)
 	e.ShareCode = nullStrPtr(shareCode)
 	e.ShareExpiresAt = nullStrPtr(shareExpires)
+	e.AllowUpload = allowUpload != 0
 	e.ImageHost = imageHost != 0
 	e.ImageCode = nullStrPtr(imageCode)
 	e.ImageBlocked = imageBlocked != 0

@@ -335,7 +335,7 @@ export function initEntriesModule(ctx) {
     }
     imageGroup.push(localizedButton(folder.image_host ? "关闭图床" : "开启图床", async () => {
       const next = !folder.image_host;
-      if (!next && folder.share_code && !commands.shareExpired(folder)) {
+      if (!next && folder.allow_upload && folder.share_code && !commands.shareExpired(folder)) {
         const ok = await confirmAction({
           title: "确认降级为普通公开目录？",
           message: translate("警告：关闭图床权限后，当前公开链接将允许所有访客向该目录上传文件与新建子目录。"),
@@ -663,7 +663,7 @@ export function initEntriesModule(ctx) {
   async function update(item, data) {
     const result = await api(itemPath(item), { method: "PATCH", json: data });
     const isFolder = item.kind === "folder" || state.folderIndex.has(item.id);
-    if (isFolder && (data.name !== undefined || data.tags !== undefined || data.share !== undefined || data.duration !== undefined || data.image_host !== undefined || data.referer_allowlist !== undefined || data.parent !== undefined)) {
+    if (isFolder && (data.name !== undefined || data.tags !== undefined || data.share !== undefined || data.duration !== undefined || data.allow_upload !== undefined || data.image_host !== undefined || data.referer_allowlist !== undefined || data.parent !== undefined)) {
       await loadFolderTree();
     }
     await refresh();
@@ -1204,7 +1204,7 @@ export function initEntriesModule(ctx) {
       }
       menu.append(localizedButton(item.image_host ? "关闭图床" : "开启图床", async () => {
         const next = !item.image_host;
-        if (!next && item.share_code && !commands.shareExpired(item)) {
+        if (!next && item.allow_upload && item.share_code && !commands.shareExpired(item)) {
           const ok = await confirmAction({
             title: "确认降级为普通公开目录？",
             message: translate("警告：关闭图床权限后，当前公开链接将允许所有访客向该目录上传文件与新建子目录。"),
@@ -1488,7 +1488,7 @@ export function initEntriesModule(ctx) {
     const folder = state.folderIndex.get(currentFolder());
     if (!folder) return;
     const next = !folder.image_host;
-    if (!next && folder.share_code && !commands.shareExpired(folder)) {
+    if (!next && folder.allow_upload && folder.share_code && !commands.shareExpired(folder)) {
       const ok = await confirmAction({
         title: "确认降级为普通公开目录？",
         message: translate("警告：关闭图床权限后，当前公开链接将允许所有访客向该目录上传文件与新建子目录。"),

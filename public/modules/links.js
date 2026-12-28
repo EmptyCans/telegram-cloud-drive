@@ -79,22 +79,37 @@ export function initLinksModule(ctx) {
     await copyLinkText(link, (msg) => notice(msg), "已复制公开链接");
   }
 
+  function syncShareDialogDescription(item = shareItem) {
+    if (!item) return;
+    const inbox = item.kind === "folder";
+    localizeValue($("share-description"), () => {
+      const access = !inbox
+        ? translate("持有链接的人可以读取此文件。")
+        : $("share-image-host").checked
+          ? translate("持有链接的人可以在网页浏览和下载图床图片，不可上传或提取外链。")
+          : $("share-allow-upload")?.checked
+            ? translate("持有链接的人可以浏览、下载及上传此文件夹及其子文件夹内的文件。")
+            : translate("持有链接的人仅可浏览和下载此文件夹内的文件（只读分享）。");
+      return item.share_code ? access + " " + shareStatus(item) : access;
+    });
+  }
+
   function editShare(item) {
     shareItem = item;
     clearFormValidation($("share-form"), $("share-form-error"));
     const inbox = item.kind === "folder";
     localizeValue($("share-title"), () => translate(inbox ? "公开文件夹" : "分享") + " · " + item.name);
-    const access = () => !inbox
-      ? translate("持有链接的人可以读取此文件。")
-      : (item.image_host || $("share-image-host").checked)
-        ? translate("持有链接的人可以在网页浏览和下载图床图片，不可上传或提取外链。")
-        : translate("持有链接的人可以浏览、下载及上传此文件夹及其子文件夹内的文件。");
-    localizeValue($("share-description"), () => item.share_code ? access() + " " + shareStatus(item) : access());
     const duration = $("share-duration");
     duration.options[0].hidden = !item.share_code || shareExpired(item);
     duration.value = duration.options[0].hidden ? (inbox ? "604800" : "permanent") : "keep";
     $("share-image-host-row").hidden = !inbox;
     $("share-image-host").checked = Boolean(item.image_host);
+    if ($("share-allow-upload-row")) $("share-allow-upload-row").hidden = !inbox;
+    if ($("share-allow-upload")) {
+      $("share-allow-upload").checked = Boolean(inbox && !item.image_host && item.allow_upload);
+      $("share-allow-upload").disabled = Boolean(item.image_host);
+    }
+    syncShareDialogDescription(item);
     $("share-dialog").showModal();
   }
 
@@ -210,7 +225,9 @@ export function initLinksModule(ctx) {
       localizeValue(name, () => translate("定位到 {path}", { path: fullPath }), "title");
       const status = document.createElement("small");
       localizeValue(status, () => translate(
-        item.kind === "folder" ? (item.image_host ? "公开图床" : "公开文件夹") : "文件分享"
+        item.kind === "folder"
+          ? (item.image_host ? "公开图床" : (item.allow_upload ? "公开文件夹（可上传）" : "公开文件夹"))
+          : "文件分享"
       ) + " · " + shareStatus(item));
       text.append(name, status);
       const actions = document.createElement("div");
@@ -306,14 +323,18 @@ export function initLinksModule(ctx) {
     contextMenu.open(event, buildLinksBlankContextItems());
   });
   $("share-image-host").addEventListener("change", () => {
-    if (shareItem?.kind === "folder") {
-      localizeValue($("share-description"), () => {
-        const access = $("share-image-host").checked
-          ? translate("持有链接的人可以在网页浏览和下载图床图片，不可上传或提取外链。")
-          : translate("持有链接的人可以浏览、下载及上传此文件夹及其子文件夹内的文件。");
-        return shareItem.share_code ? access + " " + shareStatus(shareItem) : access;
-      });
+    if ($("share-allow-upload")) {
+      if ($("share-image-host").checked) {
+        $("share-allow-upload").checked = false;
+        $("share-allow-upload").disabled = true;
+      } else {
+        $("share-allow-upload").disabled = false;
+      }
     }
+    if (shareItem?.kind === "folder") syncShareDialogDescription();
+  });
+  $("share-allow-upload")?.addEventListener("change", () => {
+    if (shareItem?.kind === "folder") syncShareDialogDescription();
   });
   $("links-previous").addEventListener("click", action(async () => {
     linksPage -= 1;
@@ -329,11 +350,12 @@ export function initLinksModule(ctx) {
     const errorEl = $("share-form-error");
     clearFormValidation(event.target, errorEl);
     const nextImageHost = item.kind === "folder" ? $("share-image-host").checked : undefined;
-    if (item.kind === "folder" && item.image_host && !nextImageHost && item.share_code && !shareExpired(item)) {
+    const nextAllowUpload = item.kind === "folder" ? (!nextImageHost && Boolean($("share-allow-upload")?.checked)) : undefined;
+    if (item.kind === "folder" && item.image_host && !nextImageHost && nextAllowUpload && item.share_code && !shareExpired(item)) {
       const ok = await confirmAction({
-        title: "确认降级为普通公开目录？",
-        message: translate("警告：关闭图床权限后，当前公开链接将允许所有访客向该目录上传文件与新建子目录。"),
-        confirmLabel: translate("确认关闭图床"),
+        title: "确认开启访客上传？",
+        message: translate("警告：关闭图床权限并开启访客上传后，持有公开链接的访客将可向该目录上传文件与新建子目录。"),
+        confirmLabel: translate("确认保存"),
         danger: true
       }, translate);
       if (!ok) return;
@@ -341,7 +363,10 @@ export function initLinksModule(ctx) {
     const value = $("share-duration").value;
     const changes = { share: true };
     if (value !== "keep") changes.duration = value === "permanent" ? null : Number(value);
-    if (item.kind === "folder") changes.image_host = nextImageHost;
+    if (item.kind === "folder") {
+      changes.image_host = nextImageHost;
+      changes.allow_upload = nextAllowUpload;
+    }
     $("save-share").disabled = true;
     try {
       const link = await commands.updateEntry(item, changes);

@@ -1316,6 +1316,7 @@ func (s *Server) handleFolders(w http.ResponseWriter, r *http.Request) {
 				"name":              f.Name,
 				"share_code":        f.ShareCode,
 				"share_expires_at":  f.ShareExpiresAt,
+				"allow_upload":      f.AllowUpload,
 				"image_host":        f.ImageHost,
 				"referer_allowlist": f.RefererAllowlist,
 				"tags":              f.Tags,

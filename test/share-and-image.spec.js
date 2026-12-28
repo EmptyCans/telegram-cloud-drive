@@ -74,6 +74,84 @@ describe("Public Shares, Image Host Referer Guard & Streaming Edge Cases", () =>
     expect(guestUploadImgDir.status).toBe(403);
   });
 
+  it("defaults shared folders to read-only and requires explicit allow_upload opt-in for guest uploads and mkdir", async () => {
+    const folder = await seedFolder(env.DB, { name: "SharedDocs" });
+
+    // 1. Share folder without specifying allow_upload -> defaults to read-only (allow_upload: false)
+    const shareRes = await SELF.fetch(testUrl(`/api/entries/${folder.id}`), {
+      method: "PATCH",
+      headers: adminHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ share: true })
+    });
+    expect(shareRes.status).toBe(200);
+    const shared = await shareRes.json();
+    expect(shared.allow_upload).toBe(false);
+    const code = shared.share_code;
+
+    const getReadOnly = await (await SELF.fetch(testUrl(`/api/inbox/${code}`))).json();
+    expect(getReadOnly.allowUpload).toBe(false);
+
+    // Anonymous guest file upload and mkdir MUST be blocked with 403 by default
+    const blockedUpload = await SELF.fetch(testUrl(`/api/inbox/${code}?name=guest.txt`), {
+      method: "POST",
+      body: "unwanted-anonymous-upload"
+    });
+    expect(blockedUpload.status).toBe(403);
+
+    const blockedMkdir = await SELF.fetch(testUrl(`/api/inbox/${code}?action=mkdir`), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "AnonDir" })
+    });
+    expect(blockedMkdir.status).toBe(403);
+
+    // 2. Explicitly opt in to allow_upload: true -> guest mkdir and upload into subfolder succeed
+    const enableRes = await SELF.fetch(testUrl(`/api/entries/${folder.id}`), {
+      method: "PATCH",
+      headers: adminHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ share: true, allow_upload: true })
+    });
+    expect(enableRes.status).toBe(200);
+    expect((await enableRes.json()).allow_upload).toBe(true);
+
+    const getWritable = await (await SELF.fetch(testUrl(`/api/inbox/${code}`))).json();
+    expect(getWritable.allowUpload).toBe(true);
+
+    const mkdirRes = await SELF.fetch(testUrl(`/api/inbox/${code}?action=mkdir`), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "Submissions" })
+    });
+    expect(mkdirRes.status).toBe(201);
+    const { folder_code: subCode } = await mkdirRes.json();
+    expect(subCode).toHaveLength(18);
+
+    // Subfolder inherits root allow_upload: true
+    const subGet = await (await SELF.fetch(testUrl(`/api/inbox/${subCode}`))).json();
+    expect(subGet.allowUpload).toBe(true);
+
+    const guestUp = await SELF.fetch(testUrl(`/api/inbox/${subCode}?name=homework.txt`), {
+      method: "POST",
+      body: "guest-content"
+    });
+    expect(guestUp.status).toBe(201);
+
+    // 3. Turning on image_host automatically clears allow_upload back to false
+    const imgRes = await SELF.fetch(testUrl(`/api/entries/${folder.id}`), {
+      method: "PATCH",
+      headers: adminHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ image_host: true })
+    });
+    expect(imgRes.status).toBe(200);
+    expect(await imgRes.json()).toEqual({ image_host: true, allow_upload: false });
+
+    const afterImgUpload = await SELF.fetch(testUrl(`/api/inbox/${subCode}?name=after.txt`), {
+      method: "POST",
+      body: "blocked-again"
+    });
+    expect(afterImgUpload.status).toBe(403);
+  });
+
   it("enforces hierarchical Referer allowlist narrowing, single-image 403 block, and short-code reset", async () => {
     const parent = await seedFolder(env.DB, {
       name: "CDN",
