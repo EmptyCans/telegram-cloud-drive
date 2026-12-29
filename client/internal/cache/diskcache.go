@@ -111,7 +111,9 @@ func (c *DiskCache) ensureLoadedLocked() {
 		}
 		name := de.Name()
 		if strings.HasSuffix(name, ".tmp") {
-			_ = os.Remove(filepath.Join(c.dir, name))
+			if info, err := de.Info(); err == nil && time.Since(info.ModTime()) > time.Minute {
+				_ = os.Remove(filepath.Join(c.dir, name))
+			}
 			continue
 		}
 		info, err := de.Info()
@@ -235,6 +237,9 @@ func (c *DiskCache) Put(key string, data []byte) {
 	}
 	c.mu.Lock()
 	maxB := c.maxBytes
+	if maxB > 0 && int64(len(data)) <= maxB {
+		c.ensureLoadedLocked()
+	}
 	c.mu.Unlock()
 	if maxB <= 0 || int64(len(data)) > maxB {
 		return

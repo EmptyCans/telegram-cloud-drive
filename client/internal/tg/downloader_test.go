@@ -184,10 +184,15 @@ func TestStreamReaderSeekCancelsStalePrefetchAndSharesChunkCache(t *testing.T) {
 	prefetchStarted := make(chan int64, 16)
 	prefetchCanceled := make(chan int64, 16)
 	blockChunk1 := make(chan struct{})
-	var totalFetches atomic.Int32
+	var headFetches atomic.Int32
+	var tailFetches atomic.Int32
 
 	fetch := func(ctx context.Context, offset int64, limit int) ([]byte, error) {
-		totalFetches.Add(1)
+		if offset == 0 {
+			headFetches.Add(1)
+		} else if offset == totalSize-chunkSize {
+			tailFetches.Add(1)
+		}
 		if offset == chunkSize { // chunk 1 (prefetched after reading chunk 0)
 			prefetchStarted <- offset
 			select {
@@ -237,7 +242,8 @@ func TestStreamReaderSeekCancelsStalePrefetchAndSharesChunkCache(t *testing.T) {
 	_ = sr1.Close()
 
 	// A brand-new StreamReader (simulating a second HTTP Range request) must hit shared ChunkCache for chunk 0 & chunk 15 with 0 new fetches
-	fetchesBefore := totalFetches.Load()
+	headBefore := headFetches.Load()
+	tailBefore := tailFetches.Load()
 	sr2 := NewStreamReaderWithSharedCache(context.Background(), totalSize, chunkSize, 4, fetch, shared, -100999, 42)
 	defer sr2.Close()
 
@@ -248,11 +254,11 @@ func TestStreamReaderSeekCancelsStalePrefetchAndSharesChunkCache(t *testing.T) {
 	if !bytes.Equal(head2, payload[:64]) {
 		t.Fatalf("sr2 head mismatch")
 	}
-	if totalFetches.Load() != fetchesBefore && totalFetches.Load() > fetchesBefore+2 {
-		// Note: ReadFull on chunk 0 hits shared cache (0 fetch for chunk 0) and may prefetch chunk 1..2
+	if headFetches.Load() != headBefore {
+		t.Fatalf("expected 0 fetches for shared-cached head chunk, got %d -> %d", headBefore, headFetches.Load())
 	}
-	// Verify chunk 15 at EOF (no forward chunks to prefetch) incurs strictly 0 fetches
-	fetchesBeforeTail := totalFetches.Load()
+
+	// Verify chunk 15 at EOF incurs strictly 0 fetches for the tail chunk
 	if _, err := sr2.Seek(totalSize-64, io.SeekStart); err != nil {
 		t.Fatalf("sr2 seek tail: %v", err)
 	}
@@ -263,8 +269,8 @@ func TestStreamReaderSeekCancelsStalePrefetchAndSharesChunkCache(t *testing.T) {
 	if !bytes.Equal(tail2, payload[totalSize-64:]) {
 		t.Fatalf("sr2 tail mismatch")
 	}
-	if totalFetches.Load() != fetchesBeforeTail {
-		t.Fatalf("expected 0 fetches for shared-cached tail chunk, got %d -> %d", fetchesBeforeTail, totalFetches.Load())
+	if tailFetches.Load() != tailBefore {
+		t.Fatalf("expected 0 fetches for shared-cached tail chunk, got %d -> %d", tailBefore, tailFetches.Load())
 	}
 }
 
@@ -366,14 +372,6 @@ func TestStreamReaderPersistentDiskChunkCacheSurvivesRestartAndPurgesOnDelete(t 
 	}
 	_ = sr1.Close()
 
-	// Wait briefly for post-delivery disk flush to complete
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		if cnt, _ := diskStore.Stats(); cnt >= 1 {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
 	if cnt, _ := diskStore.Stats(); cnt < 1 {
 		t.Fatalf("expected watched chunk to be persisted to DiskCache")
 	}

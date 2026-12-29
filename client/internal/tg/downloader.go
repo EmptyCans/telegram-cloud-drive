@@ -499,14 +499,16 @@ func (r *StreamReader) startFetchLocked(idx int64, initialWaiters int) *inflight
 			err      error
 			fromDisk bool
 		)
-		if r.shared != nil && r.sharedMsgID > 0 && expected > 0 {
+		if err = fctx.Err(); err == nil && r.shared != nil && r.sharedMsgID > 0 && expected > 0 {
 			if cached, ok := r.shared.GetDisk(r.sharedChatID, r.sharedMsgID, offset); ok && len(cached) == expected {
 				data = cached
 				fromDisk = true
 			}
 		}
-		if !fromDisk {
-			data, err = r.fetch(fctx, offset, limit)
+		if err == nil && !fromDisk {
+			if err = fctx.Err(); err == nil {
+				data, err = r.fetch(fctx, offset, limit)
+			}
 			if err == nil {
 				if len(data) < expected {
 					err = io.ErrUnexpectedEOF
@@ -517,6 +519,9 @@ func (r *StreamReader) startFetchLocked(idx int64, initialWaiters int) *inflight
 		}
 		if err == nil && r.shared != nil && r.sharedMsgID > 0 {
 			r.shared.PutMemory(r.sharedChatID, r.sharedMsgID, offset, data)
+			if !fromDisk {
+				r.shared.PutDisk(r.sharedChatID, r.sharedMsgID, offset, data)
+			}
 		}
 		r.mu.Lock()
 		if r.prefetch[idx] == inf {
@@ -528,9 +533,6 @@ func (r *StreamReader) startFetchLocked(idx int64, initialWaiters int) *inflight
 		r.mu.Unlock()
 		inf.ch <- prefetchResult{data: data, err: err}
 		close(inf.ch)
-		if err == nil && !fromDisk && r.shared != nil && r.sharedMsgID > 0 {
-			r.shared.PutDisk(r.sharedChatID, r.sharedMsgID, offset, data)
-		}
 	}()
 
 	return inf
