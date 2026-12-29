@@ -54,6 +54,61 @@ const deviceLastTouchedCache = new Map();
 const filePathCache = new Map();
 const filePathTtlMs = 45 * 60 * 1000;
 const filePathMaxEntries = 512;
+const diagCookieName = "tcd_diag";
+
+function roundDiagMs(ms) {
+  return Number.isFinite(ms) && ms > 0 ? Math.round(ms * 10) / 10 : 0;
+}
+
+function wantsDiagTiming(request) {
+  if (request.headers.get("X-TCD-Debug") === "1") return true;
+  return readCookie(request, diagCookieName) === "1";
+}
+
+function createDiagContext() {
+  const startedAt = performance.now();
+  const spans = [];
+  return {
+    startedAt,
+    authorized: false,
+    d1Ms: 0,
+    d1Calls: 0,
+    spans,
+    addSpan(name, durMs, desc = "") {
+      spans.push({ name, durMs: roundDiagMs(durMs), desc });
+    },
+    formatServerTiming() {
+      const items = [];
+      for (const s of spans) {
+        if (!s.name) continue;
+        let part = `${s.name};dur=${s.durMs.toFixed(1)}`;
+        if (s.desc) {
+          part += `;desc="${String(s.desc).replace(/"/g, "")}"`;
+        }
+        items.push(part);
+      }
+      if (this.d1Calls > 0) {
+        items.push(`d1;dur=${roundDiagMs(this.d1Ms).toFixed(1)};desc="q=${this.d1Calls}"`);
+      }
+      items.push(`worker_total;dur=${roundDiagMs(performance.now() - startedAt).toFixed(1)}`);
+      return items.join(", ");
+    }
+  };
+}
+
+function attachDiagServerTiming(response, diag) {
+  if (!response || !diag?.authorized) return response;
+  const headerVal = diag.formatServerTiming();
+  if (!headerVal) return response;
+  const headers = new Headers(response.headers);
+  const prev = headers.get("Server-Timing");
+  headers.set("Server-Timing", prev ? `${prev}, ${headerVal}` : headerVal);
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers
+  });
+}
 
 function hasSharedAncestor(folder, code) {
   return `EXISTS (
@@ -716,12 +771,18 @@ function assertRootAdmin(adminAuth) {
 }
 
 async function requireAdmin(request, env, db, url, ctx = null) {
+  const diag = env?.__diag ?? null;
+  const t0 = diag ? performance.now() : 0;
   if (!env.ADMIN_TOKEN || env.ADMIN_TOKEN.length < 8) {
     throw new HttpError(503, "登录暂不可用，请联系管理员");
   }
   const provided = bearerToken(request);
   if (provided) {
     if (await sameSecret(provided, env.ADMIN_TOKEN)) {
+      if (diag) {
+        diag.authorized = true;
+        diag.addSpan("auth", performance.now() - t0, "bearer");
+      }
       return { authMode: "bearer", principal: "admin", tokenRow: null };
     }
     if (provided.startsWith("tcd_")) {
@@ -732,6 +793,10 @@ async function requireAdmin(request, env, db, url, ctx = null) {
         .first();
       if (tokenRow && tokenRow.status === "active" && Boolean(tokenRow.client_access)) {
         touchDeviceTokenLastUsed(db, tokenRow, ctx);
+        if (diag) {
+          diag.authorized = true;
+          diag.addSpan("auth", performance.now() - t0, "device_token");
+        }
         return {
           authMode: "bearer",
           principal: "device",
@@ -747,6 +812,10 @@ async function requireAdmin(request, env, db, url, ctx = null) {
   if (!verified) throw new HttpError(401, "登录已过期，请重新登录");
   const isSafeMethod = request.method === "GET" || request.method === "HEAD" || request.method === "OPTIONS";
   assertCookieSameOrigin(request, url, { requireExplicitOrigin: !isSafeMethod });
+  if (diag) {
+    diag.authorized = true;
+    diag.addSpan("auth", performance.now() - t0, "cookie");
+  }
   return { authMode: "cookie", principal: "admin", sessionVersion: verified.version, tokenRow: null };
 }
 
@@ -1031,6 +1100,38 @@ function wrapStatement(rawDb, buildRawStmt) {
   };
 }
 
+function wrapStmtWithDiag(stmt, diag) {
+  const timed = async (fn) => {
+    const t0 = performance.now();
+    try {
+      return await fn();
+    } finally {
+      diag.d1Ms += performance.now() - t0;
+      diag.d1Calls += 1;
+    }
+  };
+  return {
+    get [RAW_STMT]() {
+      return stmt[RAW_STMT] ?? stmt;
+    },
+    bind(...values) {
+      return wrapStmtWithDiag(stmt.bind(...values), diag);
+    },
+    first(...args) {
+      return timed(() => stmt.first(...args));
+    },
+    all(...args) {
+      return timed(() => stmt.all(...args));
+    },
+    run(...args) {
+      return timed(() => stmt.run(...args));
+    },
+    raw(...args) {
+      return timed(() => stmt.raw(...args));
+    }
+  };
+}
+
 function database(env) {
   const rawDb = env.DB;
   if (!rawDb) return rawDb;
@@ -1048,7 +1149,22 @@ function database(env) {
     };
     wrappedDatabases.set(rawDb, wrapped);
   }
-  return wrapped;
+  const diag = env?.__diag ?? null;
+  if (!diag) return wrapped;
+  return {
+    prepare(sql) {
+      return wrapStmtWithDiag(wrapped.prepare(sql), diag);
+    },
+    async batch(statements) {
+      const t0 = performance.now();
+      try {
+        return await wrapped.batch(statements);
+      } finally {
+        diag.d1Ms += performance.now() - t0;
+        diag.d1Calls += 1;
+      }
+    }
+  };
 }
 
 const entrySort = new Map([
@@ -1338,6 +1454,8 @@ function telegramToken(env) {
 
 async function telegram(env, method, body) {
   const token = telegramToken(env);
+  const diag = env?.__diag ?? null;
+  const t0 = diag ? performance.now() : 0;
   let response;
   let data;
   try {
@@ -1349,6 +1467,7 @@ async function telegram(env, method, body) {
     });
     data = await response.json();
   } catch (err) {
+    if (diag) diag.addSpan(`tg_${method}`, performance.now() - t0, "ERR");
     console.error(JSON.stringify({
       message: "telegram_fetch_failed",
       method,
@@ -1359,6 +1478,7 @@ async function telegram(env, method, body) {
   if (response.status === 429) {
     const seconds = data?.parameters?.retry_after;
     const validSeconds = Number.isSafeInteger(seconds) && seconds > 0;
+    if (diag) diag.addSpan(`tg_${method}`, performance.now() - t0, validSeconds ? `429_${seconds}s` : "429");
     console.error(JSON.stringify({ message: "telegram_rate_limited", method, retry_after: validSeconds ? seconds : null }));
     throw new HttpError(
       429,
@@ -1368,6 +1488,7 @@ async function telegram(env, method, body) {
     );
   }
   if (!response.ok || !data?.ok) {
+    if (diag) diag.addSpan(`tg_${method}`, performance.now() - t0, `HTTP_${response.status}`);
     console.error(JSON.stringify({
       message: "telegram_api_error",
       method,
@@ -1375,6 +1496,9 @@ async function telegram(env, method, body) {
       description: data?.description ?? null
     }));
     throw new HttpError(502, "文件操作失败，请稍后重试");
+  }
+  if (diag && method !== "getFile") {
+    diag.addSpan(`tg_${method}`, performance.now() - t0);
   }
   return data.result;
 }
@@ -1548,6 +1672,8 @@ function validTelegramFilePath(filePath) {
 }
 
 async function resolveTelegramFilePath(env, fileId, forceRefresh = false) {
+  const diag = env?.__diag ?? null;
+  const t0 = diag ? performance.now() : 0;
   const now = Date.now();
   if (!forceRefresh) {
     const cached = filePathCache.get(fileId);
@@ -1555,6 +1681,7 @@ async function resolveTelegramFilePath(env, fileId, forceRefresh = false) {
       if (cached.expiresAt > now) {
         filePathCache.delete(fileId);
         filePathCache.set(fileId, cached);
+        if (diag) diag.addSpan("tg_path", performance.now() - t0, "HIT");
         return cached.path;
       }
       filePathCache.delete(fileId);
@@ -1568,6 +1695,7 @@ async function resolveTelegramFilePath(env, fileId, forceRefresh = false) {
     filePathCache.delete(filePathCache.keys().next().value);
   }
   filePathCache.set(fileId, { path: file.file_path, expiresAt: now + filePathTtlMs });
+  if (diag) diag.addSpan("tg_path", performance.now() - t0, forceRefresh ? "REFRESH" : "MISS");
   return file.file_path;
 }
 
@@ -1654,13 +1782,16 @@ async function streamTelegramItem(request, env, item, { inlineType = null, publi
       }
     });
   }
+  const diag = env?.__diag ?? null;
   const edgeCache = publicCache && !upstreamHeaders && cacheOrigin && typeof caches !== "undefined" ? caches.default : null;
   const cacheKey = edgeCache
     ? new Request(new URL(`/_internal_tg_cache/${encodeURIComponent(item.telegram_file_id)}`, cacheOrigin).href)
     : null;
   if (edgeCache && cacheKey) {
+    const tCache = diag ? performance.now() : 0;
     const cached = await edgeCache.match(cacheKey).catch(() => null);
     if (cached) {
+      if (diag) diag.addSpan("edge_cache", performance.now() - tCache, "HIT");
       const headers = new Headers(baseHeaders);
       headers.set("Accept-Ranges", "bytes");
       const contentLength = cached.headers.get("Content-Length");
@@ -1672,14 +1803,17 @@ async function streamTelegramItem(request, env, item, { inlineType = null, publi
       }
       return new Response(cached.body, { status: 200, headers });
     }
+    if (diag) diag.addSpan("edge_cache", performance.now() - tCache, "MISS");
   }
   const token = telegramToken(env);
   const hadCachedPath = filePathCache.has(item.telegram_file_id);
   let filePath = await resolveTelegramFilePath(env, item.telegram_file_id);
+  const tUpstream = diag ? performance.now() : 0;
   let upstream = await fetch(`https://api.telegram.org/file/bot${token}/${filePath}`, {
     headers: upstreamHeaders,
     redirect: "manual"
   }).catch(() => null);
+  if (diag) diag.addSpan("tg_ttfb", performance.now() - tUpstream, upstream ? String(upstream.status) : "ERR");
   if (upstream?.status === 416) {
     const upstreamCR = upstream.headers.get("Content-Range");
     await upstream.body?.cancel().catch(() => {});
@@ -1698,10 +1832,12 @@ async function streamTelegramItem(request, env, item, { inlineType = null, publi
     await upstream?.body?.cancel().catch(() => {});
     filePathCache.delete(item.telegram_file_id);
     filePath = await resolveTelegramFilePath(env, item.telegram_file_id, true);
+    const tRetry = diag ? performance.now() : 0;
     upstream = await fetch(`https://api.telegram.org/file/bot${token}/${filePath}`, {
       headers: upstreamHeaders,
       redirect: "manual"
     }).catch(() => null);
+    if (diag) diag.addSpan("tg_retry", performance.now() - tRetry, upstream ? String(upstream.status) : "ERR");
     if (upstream?.status === 416) {
       const upstreamCR = upstream.headers.get("Content-Range");
       await upstream.body?.cancel().catch(() => {});
@@ -2740,9 +2876,15 @@ async function refundTokenUpload(db, tokenRow, bytes) {
 }
 
 async function authenticateUpload(request, db, env, { requiredScope = "image" } = {}) {
+  const diag = env?.__diag ?? null;
+  const t0 = diag ? performance.now() : 0;
   const provided = bearerToken(request);
   if (!provided) throw new HttpError(401, "接口需要携带 Bearer 上传凭证");
   if (env.ADMIN_TOKEN && env.ADMIN_TOKEN.length >= 8 && await sameSecret(provided, env.ADMIN_TOKEN)) {
+    if (diag) {
+      diag.authorized = true;
+      diag.addSpan("auth", performance.now() - t0, "bearer");
+    }
     return { isAdmin: true, tokenRow: null };
   }
   const hash = await sha256Hex(provided);
@@ -2761,6 +2903,10 @@ async function authenticateUpload(request, db, env, { requiredScope = "image" } 
   }
   if (tokenRow.default_folder_id && (tokenRow.default_folder_deleted_at !== null || !tokenRow.default_folder_name)) {
     throw new HttpError(404, "该凭证绑定的默认目录已不存在");
+  }
+  if (diag) {
+    diag.authorized = true;
+    diag.addSpan("auth", performance.now() - t0, "api_token");
   }
   return { isAdmin: false, tokenRow };
 }
@@ -3272,10 +3418,15 @@ async function handle(request, env, ctx) {
     if (!env.ADMIN_TOKEN || env.ADMIN_TOKEN.length < 8) {
       throw new HttpError(503, "登录暂不可用，请联系管理员");
     }
+    const tAuth = env?.__diag ? performance.now() : 0;
     const streamDb = await database(env);
     const entryId = signedStreamMatch[1];
     if (!await verifyFileStreamSignature(url, entryId, env.ADMIN_TOKEN, streamDb)) {
       throw new HttpError(401, "临时流媒体链接无效或已过期");
+    }
+    if (env?.__diag) {
+      env.__diag.authorized = true;
+      env.__diag.addSpan("auth", performance.now() - tAuth, "signed_url");
     }
     return content(request, streamDb, env, "id", entryId, false, null, true);
   }
@@ -3457,8 +3608,19 @@ export default {
     filePathCache.clear();
   },
   async fetch(request, env, ctx) {
+    const diag = wantsDiagTiming(request) ? createDiagContext() : null;
+    const scopedEnv = diag ? Object.assign(Object.create(env), { __diag: diag }) : env;
+    const maybePromoteAdminCookieForDiag = async () => {
+      if (!diag || diag.authorized || !env?.ADMIN_TOKEN || env.ADMIN_TOKEN.length < 8 || !env?.DB) return;
+      const rawCookie = readCookie(request, sessionCookieName);
+      if (!rawCookie) return;
+      const verified = await verifySessionToken(rawCookie, env.ADMIN_TOKEN, database(env)).catch(() => null);
+      if (verified) diag.authorized = true;
+    };
     try {
-      return await handle(request, env, ctx);
+      const res = await handle(request, scopedEnv, ctx);
+      if (diag && !diag.authorized) await maybePromoteAdminCookieForDiag();
+      return diag ? attachDiagServerTiming(res, diag) : res;
     } catch (error) {
       const pathname = new URL(request.url).pathname;
       const corsHeaders = pathname === "/api/image" || pathname.startsWith("/api/image/") ? imageApiCorsHeaders : undefined;
@@ -3476,10 +3638,11 @@ export default {
           error: error instanceof Error ? error.message : String(error)
         }));
       }
-      if (request.method === "HEAD") {
-        return new Response(null, { status: errRes.status, headers: errRes.headers });
-      }
-      return errRes;
+      if (diag && !diag.authorized) await maybePromoteAdminCookieForDiag();
+      const finalErrRes = request.method === "HEAD"
+        ? new Response(null, { status: errRes.status, headers: errRes.headers })
+        : errRes;
+      return diag ? attachDiagServerTiming(finalErrRes, diag) : finalErrRes;
     }
   },
   async scheduled(_controller, env, _ctx) {
