@@ -1,9 +1,66 @@
+const docStrings = {
+  zh: {
+    htmlLang: "zh-CN",
+    outlineAria: "文档目录",
+    outlineTitle: "目录",
+    relativeLinkNote: "部分链接指向原项目中的其他文件或目录，请从原项目打开。"
+  },
+  en: {
+    htmlLang: "en",
+    outlineAria: "Document outline",
+    outlineTitle: "Contents",
+    relativeLinkNote: "Some relative links point to other files or folders in the original project."
+  },
+  ko: {
+    htmlLang: "ko",
+    outlineAria: "문서 목차",
+    outlineTitle: "목차",
+    relativeLinkNote: "일부 상대 링크는 원본 프로젝트의 다른 파일이나 폴더를 가리킵니다."
+  },
+  ja: {
+    htmlLang: "ja",
+    outlineAria: "文書の目次",
+    outlineTitle: "目次",
+    relativeLinkNote: "一部の相対リンクは元のプロジェクト内の別ファイルやフォルダーを参照しています。"
+  }
+};
+
+function currentDocStrings() {
+  let lang = "zh";
+  try {
+    const saved = localStorage.getItem("inbox-language");
+    if (saved && Object.hasOwn(docStrings, saved)) {
+      lang = saved;
+    } else if (typeof document !== "undefined") {
+      const docLang = (document.documentElement.lang || "").toLowerCase().split("-")[0];
+      if (Object.hasOwn(docStrings, docLang)) lang = docLang;
+    }
+  } catch {}
+  return docStrings[lang] ?? docStrings.zh;
+}
+
+function safeRandomUuid() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  const bytes = new Uint8Array(16);
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < 16; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
 export async function renderWorkbook(blob) {
   const { renderWorkbook: render } = await import("./workbook-preview.js");
   return render(blob);
 }
 
-function wordOutline(content, styles) {
+function wordOutline(content, styles, strings) {
   const levels = new Map();
   for (const style of styles) {
     const namedLevel = style.name?.match(/^(?:heading|标题)\s*([1-9])$/i);
@@ -12,9 +69,9 @@ function wordOutline(content, styles) {
   }
   const nav = document.createElement("nav");
   nav.className = "word-outline";
-  nav.setAttribute("aria-label", "文档目录");
+  nav.setAttribute("aria-label", strings.outlineAria);
   const title = document.createElement("h2");
-  title.textContent = "目录";
+  title.textContent = strings.outlineTitle;
   const list = document.createElement("ol");
   nav.append(title, list);
 
@@ -86,13 +143,14 @@ export async function renderDocument(blob, type) {
       hasRelativeLinks = true;
     }
   }
-  const outline = word ? wordOutline(content, headingStyles) : "";
-  const outlineNonce = outline ? crypto.randomUUID() : "";
+  const strings = currentDocStrings();
+  const outline = word ? wordOutline(content, headingStyles, strings) : "";
+  const outlineNonce = outline ? safeRandomUuid() : "";
   const template = document.createElement("template");
   template.content.append(content);
 
   return `<!doctype html>
-<html lang="zh-CN">
+<html lang="${strings.htmlLang}">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
@@ -133,7 +191,7 @@ export async function renderDocument(blob, type) {
 <body${outline ? ' class="word-reader"' : ""}>
 ${outline}
 <main>
-${hasRelativeLinks ? '<p class="relative-link-note">部分链接指向原项目中的其他文件或目录，请从原项目打开。</p>' : ""}
+${hasRelativeLinks ? `<p class="relative-link-note">${strings.relativeLinkNote}</p>` : ""}
 ${template.innerHTML}
 </main>
 ${outline ? `<script nonce="${outlineNonce}">

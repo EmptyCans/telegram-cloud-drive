@@ -385,9 +385,7 @@ describe("Public Shares, Image Host Referer Guard & Streaming Edge Cases", () =>
     expect(await readResponseText(afterRotate)).toBe("0123456789abcdef");
   });
 
-  // Known Audit Defect [02-audit §1.4]: Out-of-bounds Range or `bytes=-` receives upstream 416,
-  // which streamTelegramItem treats as an upstream failure and turns into 502 instead of 416.
-  it.fails("returns 416 Range Not Satisfiable instead of 502 when Range exceeds file size", async () => {
+  it("returns 416 Range Not Satisfiable instead of 502 when Range exceeds file size or uses bytes=-", async () => {
     const file = await seedFile(env.DB, {
       name: "short.txt",
       content: "0123456789"
@@ -397,6 +395,12 @@ describe("Public Shares, Image Host Referer Guard & Streaming Edge Cases", () =>
       headers: adminHeaders({ Range: "bytes=50-60" })
     });
     expect(res.status).toBe(416);
+    expect(res.headers.get("Content-Range")).toBe("bytes */10");
+
+    const emptyDash = await SELF.fetch(testUrl(`/api/entries/${file.id}/download`), {
+      headers: adminHeaders({ Range: "bytes=-" })
+    });
+    expect(emptyDash.status).toBe(416);
   });
 
   it("supports HEAD probes on /api/entries/:id/download and /api/share/:code/download", async () => {
@@ -546,9 +550,7 @@ describe("Public Shares, Image Host Referer Guard & Streaming Edge Cases", () =>
     expect(afterRevokeRes.status).toBe(401);
   });
 
-  // Known Audit Defect [02-audit §1.4]: 0-byte direct file (telegram_file_id = NULL) returns 404 on /api/entries/:id/download
-  // even though WebDAV GET /dav/... returns 200 empty body.
-  it.fails("serves 0-byte direct files with 200 empty body on /api/entries/:id/download", async () => {
+  it("serves 0-byte direct files with 200 empty body on /api/entries/:id/download", async () => {
     const regRes = await SELF.fetch(testUrl("/api/entries/register"), {
       method: "POST",
       headers: adminHeaders({ "Content-Type": "application/json" }),
@@ -569,8 +571,7 @@ describe("Public Shares, Image Host Referer Guard & Streaming Edge Cases", () =>
     expect(await readResponseText(dlRes)).toBe("");
   });
 
-  // Known Audit Defect [02-audit §1.4]: /api/image creates missing subfolders in D1 before validating image magic bytes.
-  it.fails("does not persist empty auto-created subfolders when image upload fails magic-byte validation", async () => {
+  it("does not persist empty auto-created subfolders when image upload fails magic-byte validation", async () => {
     const rootImg = await seedFolder(env.DB, { name: "BedRoot", imageHost: true });
 
     const badImgRes = await SELF.fetch(
@@ -583,9 +584,89 @@ describe("Public Shares, Image Host Referer Guard & Streaming Edge Cases", () =>
     );
     expect(badImgRes.status).toBe(400);
 
+    // Also verify iPhone HEIC ftypmif1+heic container is NOT misclassified as image/avif
+    const heicHeader = new Uint8Array([
+      0x00, 0x00, 0x00, 0x18,
+      0x66, 0x74, 0x79, 0x70, // "ftyp"
+      0x6d, 0x69, 0x66, 0x31, // major_brand: "mif1"
+      0x00, 0x00, 0x00, 0x00,
+      0x6d, 0x69, 0x66, 0x31, // compat: "mif1"
+      0x68, 0x65, 0x69, 0x63  // compat: "heic" (NOT avif)
+    ]);
+    const heicRes = await SELF.fetch(
+      testUrl(`/api/image/${rootImg.id}?path=2026/12/heic-batch&name=photo.heic`),
+      {
+        method: "POST",
+        headers: adminHeaders({ "Content-Type": "image/heic" }),
+        body: heicHeader
+      }
+    );
+    expect(heicRes.status).toBe(400);
+
     const { results: folders } = await env.DB.prepare(
       "SELECT name FROM entries WHERE kind = 'folder' AND deleted_at IS NULL"
     ).all();
     expect(folders.map((f) => f.name)).toEqual(["BedRoot"]);
+  });
+
+  it("supports server-side /api/links filtering & bulk expired purge, /api/public-shares total count, and tightening parent referer_allowlist validation", async () => {
+    const parent = await seedFolder(env.DB, { name: "AlbumRoot", imageHost: true });
+    await seedFolder(env.DB, {
+      parentId: parent.id,
+      name: "ChildWide",
+      imageHost: true,
+      refererAllowlist: ["other.example.net"]
+    });
+
+    // Tightening parent allowlist to exclude child's explicit allowlist must fail with 409
+    const tightenRes = await SELF.fetch(testUrl(`/api/entries/${parent.id}`), {
+      method: "PATCH",
+      headers: adminHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ referer_allowlist: ["blog.example.com"] })
+    });
+    expect(tightenRes.status).toBe(409);
+
+    // Seed active + expired shares and verify /api/public-shares total & /api/links filter + purge
+    await seedFile(env.DB, {
+      parentId: parent.id,
+      name: "active-doc.txt",
+      content: "hello",
+      shareCode: "ActLink12345"
+    });
+    const expiredItem = await seedFile(env.DB, {
+      parentId: parent.id,
+      name: "old-expired.txt",
+      content: "old",
+      shareCode: "ExpLink12345"
+    });
+    await env.DB.prepare("UPDATE entries SET share_expires_at = '2020-01-01T00:00:00.000Z' WHERE id = ?1")
+      .bind(expiredItem.id)
+      .run();
+
+    const pubRes = await SELF.fetch(testUrl("/api/public-shares?offset=0"));
+    expect(pubRes.status).toBe(200);
+    const pubJson = await pubRes.json();
+    expect(pubJson.total).toBe(1);
+    expect(pubJson.entries[0].id).toBeTruthy();
+
+    const searchRes = await SELF.fetch(testUrl("/api/links?q=albumroot/active&status=active"), {
+      headers: adminHeaders()
+    });
+    expect(searchRes.status).toBe(200);
+    const searchJson = await searchRes.json();
+    expect(searchJson.links.map((l) => l.name)).toEqual(["active-doc.txt"]);
+    expect(searchJson.expiredCount).toBe(1);
+
+    const purgeRes = await SELF.fetch(testUrl("/api/links?expired=1"), {
+      method: "DELETE",
+      headers: adminHeaders()
+    });
+    expect(purgeRes.status).toBe(200);
+    expect((await purgeRes.json()).cleared).toBe(1);
+
+    const afterPurge = await SELF.fetch(testUrl("/api/links?status=expired"), {
+      headers: adminHeaders()
+    });
+    expect((await afterPurge.json()).links).toEqual([]);
   });
 });

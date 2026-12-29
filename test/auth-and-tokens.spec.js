@@ -625,8 +625,7 @@ describe("Authentication Isolation & API Token Governance", () => {
     expect(rootStillOk.status).toBe(200);
   });
 
-  // Known Audit Defect [02-audit §1.3]: Non-PUT WebDAV requests never update api_tokens.last_used_at
-  it.fails("updates api_tokens.last_used_at when used for read/MKCOL WebDAV operations", async () => {
+  it("updates api_tokens.last_used_at when used for read/MKCOL WebDAV operations", async () => {
     const { token, record } = await createApiToken({
       name: "WebDAV Audit Token",
       scope: "none",

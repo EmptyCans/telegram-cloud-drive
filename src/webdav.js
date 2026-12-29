@@ -233,7 +233,8 @@ async function listUniqueChildren(db, folderId) {
     `SELECT id, parent_id, kind, name, mime, size, tags, image_host, image_code, created_at
      FROM entries
      WHERE parent_id IS ?1 AND deleted_at IS NULL
-     ORDER BY created_at DESC, id DESC`
+     ORDER BY created_at DESC, id DESC
+     LIMIT 5000`
   ).bind(folderId).all();
   const seen = new Set();
   const unique = [];
@@ -356,8 +357,6 @@ export async function handleWebDav(request, workerEnv, ctx, url, deps) {
     });
   }
 
-  const segments = parseDavSegments(url.pathname, deps.validName, deps.HttpError);
-
   const secret = parseAuthSecret(request);
   if (!secret) return unauthorizedDavResponse();
 
@@ -383,6 +382,11 @@ export async function handleWebDav(request, workerEnv, ctx, url, deps) {
   if (!DAV_READ_METHODS.has(method) && auth.access !== "readwrite") {
     throw new deps.HttpError(403, "该凭证仅限 WebDAV 只读访问");
   }
+  if (auth.tokenRow && method !== "PUT") {
+    await deps.touchTokenLastUsed?.(db, auth.tokenRow, ctx);
+  }
+
+  const segments = parseDavSegments(url.pathname, deps.validName, deps.HttpError);
 
   const target = await resolveDavTarget(db, auth.jailRootId, segments);
   const cleanupEnv = { removeEntry: deps.removeEntry, workerEnv };
@@ -643,44 +647,68 @@ export async function handleWebDav(request, workerEnv, ctx, url, deps) {
       if (target.entry.kind === "folder") {
         await checkMoveRefererCompatible(db, target.entry.id, destTarget.parentId, deps);
       }
-      if (destTarget.exists && destTarget.entry.kind === "folder") {
-        await removeAllDuplicatesAt(db, cleanupEnv, destTarget.parentId, destTarget.name);
-      }
-      const [, replacedFileRes, { results: movedRows }] = await db.batch([
+      const moveAncestorsCte = `WITH RECURSIVE ancestors(id, parent_id) AS (
+        SELECT id, parent_id FROM entries WHERE id = ?1 AND kind = 'folder' AND deleted_at IS NULL
+        UNION
+        SELECT entries.id, entries.parent_id FROM entries JOIN ancestors ON entries.id = ancestors.parent_id
+        WHERE entries.deleted_at IS NULL
+      ),
+      dest_roots(id) AS (
+        SELECT id FROM entries
+        WHERE parent_id IS ?1 AND name = ?2 AND id != ?3 AND deleted_at IS NULL
+          AND EXISTS (SELECT 1 FROM entries src WHERE src.id = ?3 AND src.deleted_at IS NULL)
+          AND (?1 IS NULL OR (
+            EXISTS (SELECT 1 FROM ancestors WHERE id = ?1)
+            AND NOT EXISTS (SELECT 1 FROM ancestors WHERE id = ?3)
+          ))
+      ),
+      dest_descendants(id) AS (
+        SELECT id FROM dest_roots
+        UNION ALL
+        SELECT e.id FROM entries e JOIN dest_descendants d ON e.parent_id = d.id
+        WHERE e.deleted_at IS NULL
+      )`;
+      const [, , replacedRes, { results: movedRows }] = await db.batch([
         deps.bumpSyncSeqStmt(db),
-        db.prepare(
-          `UPDATE entries
-           SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
-               share_code = NULL,
-               share_expires_at = NULL,
-               sync_seq = ${deps.currentSyncSeqExpr}
-           WHERE parent_id IS ?1
-             AND name = ?2
-             AND id != ?3
-             AND kind = 'file'
-             AND deleted_at IS NULL
-             AND EXISTS (SELECT 1 FROM entries src WHERE src.id = ?3 AND src.deleted_at IS NULL)
-             AND (?1 IS NULL OR EXISTS (SELECT 1 FROM entries WHERE id = ?1 AND kind = 'folder' AND deleted_at IS NULL))
-             AND NOT EXISTS (SELECT 1 FROM entries dup WHERE dup.parent_id IS ?1 AND dup.name = ?2 AND dup.kind = 'folder' AND dup.deleted_at IS NULL AND dup.id != ?3)
-           RETURNING id, telegram_chat_id, telegram_message_id, created_at`
-        ).bind(destTarget.parentId, destTarget.name, target.entry.id),
-        db.prepare(
-          `UPDATE entries SET parent_id = ?1, name = ?2, sync_seq = ${deps.currentSyncSeqExpr}
-           WHERE id = ?3 AND deleted_at IS NULL
-             AND (?1 IS NULL OR EXISTS (SELECT 1 FROM entries WHERE id = ?1 AND kind = 'folder' AND deleted_at IS NULL))
-             AND NOT EXISTS (SELECT 1 FROM entries dup WHERE dup.parent_id IS ?1 AND dup.name = ?2 AND dup.deleted_at IS NULL AND dup.id != ?3)
-           RETURNING id`
-        ).bind(destTarget.parentId, destTarget.name, target.entry.id)
+        db.prepare(`${moveAncestorsCte}
+          DELETE FROM folder_file_links
+          WHERE file_id IN (SELECT id FROM dest_descendants)
+             OR folder_code IN (SELECT share_code FROM entries WHERE id IN (SELECT id FROM dest_descendants) AND share_code IS NOT NULL)`)
+          .bind(destTarget.parentId, destTarget.name, target.entry.id),
+        db.prepare(`${moveAncestorsCte}
+          UPDATE entries
+          SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+              share_code = NULL,
+              share_expires_at = NULL,
+              sync_seq = ${deps.currentSyncSeqExpr}
+          WHERE id IN (SELECT id FROM dest_descendants)
+          RETURNING id, kind, telegram_chat_id, telegram_message_id, created_at`)
+          .bind(destTarget.parentId, destTarget.name, target.entry.id),
+        db.prepare(`WITH RECURSIVE ancestors(id, parent_id) AS (
+            SELECT id, parent_id FROM entries WHERE id = ?1 AND kind = 'folder' AND deleted_at IS NULL
+            UNION
+            SELECT entries.id, entries.parent_id FROM entries JOIN ancestors ON entries.id = ancestors.parent_id
+            WHERE entries.deleted_at IS NULL
+          )
+          UPDATE entries SET parent_id = ?1, name = ?2, sync_seq = ${deps.currentSyncSeqExpr}
+          WHERE id = ?3 AND deleted_at IS NULL
+            AND (?1 IS NULL OR (
+              EXISTS (SELECT 1 FROM ancestors WHERE id = ?1)
+              AND NOT EXISTS (SELECT 1 FROM ancestors WHERE id = ?3)
+            ))
+            AND NOT EXISTS (SELECT 1 FROM entries dup WHERE dup.parent_id IS ?1 AND dup.name = ?2 AND dup.deleted_at IS NULL AND dup.id != ?3)
+          RETURNING id`)
+          .bind(destTarget.parentId, destTarget.name, target.entry.id)
       ]);
       const moved = movedRows?.[0];
       if (!moved) throw new deps.HttpError(409, "目标位置已存在同名项目或目录已变化");
-      const replacedFiles = (replacedFileRes.results ?? []).filter((row) => row.telegram_message_id);
+      const replacedFiles = (replacedRes.results ?? []).filter((row) => row.kind === "file" && row.telegram_message_id);
       if (replacedFiles.length) {
-        const cleanup = deps.cleanupTelegramMessages(db, cleanupEnv, replacedFiles, "skip").catch(() => {});
+        const cleanup = deps.cleanupTelegramMessages(db, workerEnv, replacedFiles, "skip").catch(() => {});
         if (ctx?.waitUntil) ctx.waitUntil(cleanup);
         else await cleanup;
       }
-      return new Response(null, { status: destTarget.exists || (replacedFileRes.results?.length ?? 0) > 0 ? 204 : 201, headers: { "Cache-Control": "no-store" } });
+      return new Response(null, { status: destTarget.exists || (replacedRes.results?.length ?? 0) > 0 ? 204 : 201, headers: { "Cache-Control": "no-store" } });
     }
 
     const depthHeader = request.headers.get("Depth");
@@ -702,17 +730,21 @@ export async function handleWebDav(request, workerEnv, ctx, url, deps) {
       throw error;
     }
 
-    if (destTarget.exists) {
-      await removeAllDuplicatesAt(db, cleanupEnv, destTarget.parentId, destTarget.name);
-    }
+    const priorDestRows = destTarget.exists
+      ? (await db.prepare(
+          "SELECT id FROM entries WHERE parent_id IS ?1 AND name = ?2 AND deleted_at IS NULL"
+        ).bind(destTarget.parentId, destTarget.name).all()).results
+      : [];
 
     const destParentChain = destTarget.parentId ? await deps.getFolderChain(db, destTarget.parentId) : { inImageHost: false };
     const idMap = new Map();
     const imageHostMap = new Map();
     const stmts = [];
+    const insertedIds = [];
     for (let i = 0; i < copyNodes.length; i += 1) {
       const src = copyNodes[i];
       const newId = crypto.randomUUID();
+      insertedIds.push(newId);
       idMap.set(src.id, newId);
       const isTop = i === 0;
       const newParent = isTop ? destTarget.parentId : idMap.get(src._parentKey);
@@ -749,10 +781,25 @@ export async function handleWebDav(request, workerEnv, ctx, url, deps) {
         )
       );
     }
-    for (let start = 0; start < stmts.length; start += 49) {
-      await db.batch([deps.bumpSyncSeqStmt(db), ...stmts.slice(start, start + 49)]);
+    try {
+      for (let start = 0; start < stmts.length; start += 49) {
+        await db.batch([deps.bumpSyncSeqStmt(db), ...stmts.slice(start, start + 49)]);
+      }
+    } catch (copyErr) {
+      // Roll back newly inserted nodes while preserving priorDestRows intact.
+      for (let start = 0; start < insertedIds.length; start += 49) {
+        const slice = insertedIds.slice(start, start + 49);
+        const ph = slice.map(() => "?").join(", ");
+        await db.prepare(`DELETE FROM entries WHERE id IN (${ph})`).bind(...slice).run().catch(() => {});
+      }
+      throw copyErr;
     }
-    return new Response(null, { status: destTarget.exists ? 204 : 201, headers: { "Cache-Control": "no-store" } });
+
+    // Only remove pre-existing destination duplicates AFTER all copied nodes are safely committed.
+    for (const row of priorDestRows) {
+      await cleanupEnv.removeEntry(db, row.id, cleanupEnv.workerEnv, "skip").catch(() => {});
+    }
+    return new Response(null, { status: destTarget.exists || priorDestRows.length > 0 ? 204 : 201, headers: { "Cache-Control": "no-store" } });
   }
 
   if (method === "LOCK") {

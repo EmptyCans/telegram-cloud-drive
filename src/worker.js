@@ -81,13 +81,13 @@ function hasImageHostAncestor(folder) {
 }
 
 function detectImageMime(chunks) {
-  const header = new Uint8Array(16);
+  const header = new Uint8Array(64);
   let filled = 0;
   for (const chunk of chunks) {
-    const slice = chunk.subarray(0, 16 - filled);
+    const slice = chunk.subarray(0, 64 - filled);
     header.set(slice, filled);
     filled += slice.byteLength;
-    if (filled >= 16) break;
+    if (filled >= 64) break;
   }
   if (filled >= 3 && header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff) return "image/jpeg";
   if (filled >= 8 && header[0] === 0x89 && header[1] === 0x50 && header[2] === 0x4e && header[3] === 0x47 &&
@@ -97,8 +97,16 @@ function detectImageMime(chunks) {
   if (filled >= 12 && header[0] === 0x52 && header[1] === 0x49 && header[2] === 0x46 && header[3] === 0x46 &&
       header[8] === 0x57 && header[9] === 0x45 && header[10] === 0x42 && header[11] === 0x50) return "image/webp";
   if (filled >= 12 && header[4] === 0x66 && header[5] === 0x74 && header[6] === 0x79 && header[7] === 0x70) {
-    const brand = String.fromCharCode(header[8], header[9], header[10], header[11]);
-    if (brand === "avif" || brand === "avis" || brand === "mif1") return "image/avif";
+    const majorBrand = String.fromCharCode(header[8], header[9], header[10], header[11]);
+    if (majorBrand === "avif" || majorBrand === "avis") return "image/avif";
+    if (majorBrand === "mif1" || majorBrand === "msf1") {
+      const boxSize = ((header[0] << 24) >>> 0) | (header[1] << 16) | (header[2] << 8) | header[3];
+      const scanEnd = boxSize >= 16 ? Math.min(filled, boxSize) : filled;
+      for (let off = 16; off + 4 <= scanEnd; off += 4) {
+        const compat = String.fromCharCode(header[off], header[off + 1], header[off + 2], header[off + 3]);
+        if (compat === "avif" || compat === "avis") return "image/avif";
+      }
+    }
   }
   return null;
 }
@@ -122,10 +130,11 @@ function imageLinkPayload(origin, code, name, mime) {
 }
 
 class HttpError extends Error {
-  constructor(status, message, code = undefined) {
+  constructor(status, message, code = undefined, headers = undefined) {
     super(message);
     this.status = status;
     this.code = code;
+    this.headers = headers;
   }
 }
 
@@ -276,9 +285,7 @@ function assertEmbedProtected(request, url) {
     if (refOrigin === url.origin || isHtmlNav) return;
     throw new HttpError(403, "不允许外部网站或 Markdown 嵌入该链接，请直接打开网页访问");
   }
-  if (!isHtmlNav) {
-    throw new HttpError(403, "不允许外部网站或 Markdown 嵌入该链接，请直接打开网页访问");
-  }
+  // Allow direct non-browser CLI/player clients (curl, VLC, PotPlayer) that omit both Sec-Fetch-* and Referer.
 }
 
 async function sharePage(env, url, page) {
@@ -483,7 +490,9 @@ async function mintEntryStreamUrl(request, db, env, entryId, url) {
   if (isClientOnlyEntry(item)) {
     throw new HttpError(422, "该文件由本地客户端上传，请使用本地客户端下载或打开");
   }
-  if (!item.telegram_file_id) throw new HttpError(404, "文件不存在或内容暂不可用");
+  if (!item.telegram_file_id && Number(item.size) !== 0) {
+    throw new HttpError(404, "文件不存在或内容暂不可用");
+  }
   if (item.size > downloadLimit) throw new HttpError(413, "文件超过下载大小限制");
 
   let ttlSec = fileStreamDefaultTtlSec;
@@ -608,6 +617,7 @@ function touchDeviceTokenLastUsed(db, tokenRow, ctx = null) {
     .run()
     .catch(() => {});
   if (ctx?.waitUntil) ctx.waitUntil(updatePromise);
+  return updatePromise;
 }
 
 function assertRootAdmin(adminAuth) {
@@ -1023,7 +1033,7 @@ async function addFolderEntryCodes(db, entries, folderCode = null) {
 
 async function ensureImageCodes(db, entries, knownInImageHost = null) {
   const candidates = entries.filter((entry) =>
-    entry.kind === "file" && !entry.image_code && !isClientOnlyEntry(entry) &&
+    entry.kind === "file" && Number(entry.size) > 0 && !entry.image_code && !isClientOnlyEntry(entry) &&
     (imageTypes.has(entry.mime) || imageTypes.has(previewType(entry)))
   );
   if (!candidates.length || knownInImageHost === false) return entries;
@@ -1031,7 +1041,7 @@ async function ensureImageCodes(db, entries, knownInImageHost = null) {
   if (knownInImageHost === null) {
     const ids = JSON.stringify(candidates.map((entry) => entry.id));
     const { results } = await db.prepare(`SELECT item.id FROM entries item JOIN json_each(?1) ids ON item.id = ids.value
-      WHERE item.parent_id IS NOT NULL AND item.storage_mode = 'direct' AND ${hasImageHostAncestor("item.parent_id")}`).bind(ids).all();
+      WHERE item.parent_id IS NOT NULL AND item.storage_mode = 'direct' AND item.size > 0 AND item.image_code IS NULL AND ${hasImageHostAncestor("item.parent_id")}`).bind(ids).all();
     const allowed = new Set(results.map((row) => row.id));
     eligible = candidates.filter((entry) => allowed.has(entry.id));
   }
@@ -1039,8 +1049,8 @@ async function ensureImageCodes(db, entries, knownInImageHost = null) {
   const [, ...batchResults] = await db.batch([
     bumpSyncSeqStmt(db),
     ...eligible.map((entry) =>
-      db.prepare(`UPDATE entries SET image_code = coalesce(image_code, ?1), sync_seq = ${currentSyncSeqExpr}
-        WHERE id = ?2 AND storage_mode = 'direct' RETURNING id, image_code`)
+      db.prepare(`UPDATE entries SET image_code = ?1, sync_seq = ${currentSyncSeqExpr}
+        WHERE id = ?2 AND storage_mode = 'direct' AND size > 0 AND image_code IS NULL RETURNING id, image_code`)
         .bind(newShareCode(), entry.id)
     )
   ]);
@@ -1174,8 +1184,9 @@ function buildNumberedName(name, index) {
 
 async function resolveUniqueUploadName(db, parent, desiredName) {
   if (!await hasSiblingWithName(db, parent, desiredName)) return desiredName;
-  const { stem } = splitNameExtension(desiredName);
-  const prefix = stem.slice(0, 160).replace(/[\\%_]/g, "\\$&");
+  const { stem, ext } = splitNameExtension(desiredName);
+  const prefixBudget = Math.min(160, Math.max(1, 172 - ext.length));
+  const prefix = stem.slice(0, prefixBudget).replace(/[\\%_]/g, "\\$&");
   const { results } = await db.prepare(
     `SELECT name FROM entries WHERE parent_id IS ?1 AND deleted_at IS NULL
      AND (name = ?2 OR name LIKE ?3 ESCAPE '\\')`
@@ -1245,25 +1256,48 @@ async function telegram(env, method, body) {
   let response;
   let data;
   try {
-    response = await fetch(`https://api.telegram.org/bot${token}/${method}`, { method: "POST", body, redirect: "manual" });
+    response = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+      method: "POST",
+      body,
+      redirect: "manual",
+      signal: AbortSignal.timeout(25000)
+    });
     data = await response.json();
-  } catch {
+  } catch (err) {
+    console.error(JSON.stringify({
+      message: "telegram_fetch_failed",
+      method,
+      error: err instanceof Error ? err.message : String(err)
+    }));
     throw new HttpError(502, "文件服务连接失败，请稍后重试");
   }
   if (response.status === 429) {
-    const seconds = data.parameters?.retry_after;
-    throw new HttpError(429, Number.isSafeInteger(seconds) && seconds > 0
-      ? "文件操作过于频繁，请在 " + seconds + " 秒后重试"
-      : "文件操作过于频繁，请稍后重试");
+    const seconds = data?.parameters?.retry_after;
+    const validSeconds = Number.isSafeInteger(seconds) && seconds > 0;
+    console.error(JSON.stringify({ message: "telegram_rate_limited", method, retry_after: validSeconds ? seconds : null }));
+    throw new HttpError(
+      429,
+      validSeconds ? "文件操作过于频繁，请在 " + seconds + " 秒后重试" : "文件操作过于频繁，请稍后重试",
+      undefined,
+      validSeconds ? { "Retry-After": String(seconds) } : undefined
+    );
   }
-  if (!response.ok || !data.ok) throw new HttpError(502, "文件操作失败，请稍后重试");
+  if (!response.ok || !data?.ok) {
+    console.error(JSON.stringify({
+      message: "telegram_api_error",
+      method,
+      status: response.status,
+      description: data?.description ?? null
+    }));
+    throw new HttpError(502, "文件操作失败，请稍后重试");
+  }
   return data.result;
 }
 
 async function saveTelegramFile(db, env, { blob = null, chunks = null, size, contentType, name, parent, inboxCode = null, inImageHost = false, requireImage = false, tags = [], tokenRow = null, createdFolders = 0, origin = null }) {
   if (!size) throw new HttpError(400, "请选择非空文件");
   precheckTokenDailyQuota(tokenRow, size);
-  const headerChunks = chunks ?? [new Uint8Array(await blob.slice(0, 16).arrayBuffer())];
+  const headerChunks = chunks ?? [new Uint8Array(await blob.slice(0, 64).arrayBuffer())];
   const detectedMime = detectImageMime(headerChunks);
   if (requireImage && !detectedMime) {
     throw new HttpError(400, "图床仅支持上传 JPG、PNG、GIF、WebP 或 AVIF 图片");
@@ -1299,9 +1333,7 @@ async function saveTelegramFile(db, env, { blob = null, chunks = null, size, con
         savedName = await resolveUniqueUploadName(db, parent, baseName);
         continue;
       }
-      if (error instanceof HttpError && (error.status === 404 || error.status === 409)) {
-        await telegram(env, "deleteMessage", new URLSearchParams({ chat_id: chatId, message_id: messageId })).catch(() => {});
-      }
+      await telegram(env, "deleteMessage", new URLSearchParams({ chat_id: chatId, message_id: messageId })).catch(() => {});
       throw error;
     }
   }
@@ -1335,7 +1367,7 @@ async function inspectTargetFolder(db, parent) {
   return row ? { exists: true, inImageHost: Boolean(row.in_image_host) } : { exists: false, inImageHost: false };
 }
 
-async function upload(request, db, env, { name, parent, inboxCode, maxUploadMiB, requireImage = false, allowAutoName = false, tags = [], tokenRow = null, subpath = "", allowCreateSubfolders = false, createdFolders = 0, origin = null }) {
+async function upload(request, db, env, { name, parent, inboxCode, maxUploadMiB, requireImage = false, allowAutoName = false, tags = [], tokenRow = null, subpath = "", allowCreateSubfolders = false, deferredFolderResolver = null, createdFolders = 0, origin = null }) {
   if (!allowAutoName || name) name = assertAllowedEntryName(name);
   maxUploadMiB ??= (await getConfig(env)).maxUploadMiB;
   const limit = maxUploadMiB * MiB;
@@ -1346,15 +1378,13 @@ async function upload(request, db, env, { name, parent, inboxCode, maxUploadMiB,
   if (!/^-?\d+$/.test(env.TELEGRAM_STORAGE_CHAT_ID ?? "")) {
     throw new HttpError(503, "文件服务暂不可用，请联系管理员");
   }
-  let targetParent = parent;
+  const baseTarget = await inspectTargetFolder(db, parent);
+  if (!baseTarget.exists) throw new HttpError(404, "目录已不存在");
   if (subpath) {
-    const resolved = await resolveSubpath(db, parent, subpath, { allowCreate: allowCreateSubfolders });
-    targetParent = resolved.folderId;
-    createdFolders += resolved.createdFolders;
+    await resolveSubpath(db, parent, subpath, { allowCreate: allowCreateSubfolders, dryRun: true });
+  } else if (requireImage && !baseTarget.inImageHost) {
+    throw new HttpError(403, "目标目录未开启图床权限");
   }
-  const target = await inspectTargetFolder(db, targetParent);
-  if (!target.exists) throw new HttpError(404, "目录已不存在");
-  if (requireImage && !target.inImageHost) throw new HttpError(403, "目标目录未开启图床权限");
   const reader = request.body?.getReader();
   if (!reader) throw new HttpError(400, "请选择非空文件");
   const chunks = [];
@@ -1369,6 +1399,32 @@ async function upload(request, db, env, { name, parent, inboxCode, maxUploadMiB,
     }
     chunks.push(value);
   }
+  if (!size) throw new HttpError(400, "请选择非空文件");
+  const mustBeImage = requireImage || Boolean(inboxCode && baseTarget.inImageHost);
+  if (mustBeImage && !detectImageMime(chunks)) {
+    throw new HttpError(400, "图床仅支持上传 JPG、PNG、GIF、WebP 或 AVIF 图片");
+  }
+  let targetParent = parent;
+  let inImageHost = baseTarget.inImageHost;
+  if (deferredFolderResolver) {
+    const resolved = await deferredFolderResolver();
+    targetParent = resolved.folderId;
+    createdFolders += resolved.createdFolders;
+    const target = await inspectTargetFolder(db, targetParent);
+    if (!target.exists) throw new HttpError(404, "目录已不存在");
+    inImageHost = target.inImageHost;
+  } else if (subpath) {
+    const resolved = await resolveSubpath(db, parent, subpath, { allowCreate: allowCreateSubfolders });
+    targetParent = resolved.folderId;
+    createdFolders += resolved.createdFolders;
+    const target = await inspectTargetFolder(db, targetParent);
+    if (!target.exists) throw new HttpError(404, "目录已不存在");
+    inImageHost = target.inImageHost;
+  }
+  if (requireImage && !inImageHost) throw new HttpError(403, "目标目录未开启图床权限");
+  if ((inboxCode && inImageHost) && !mustBeImage && !detectImageMime(chunks)) {
+    throw new HttpError(400, "图床仅支持上传 JPG、PNG、GIF、WebP 或 AVIF 图片");
+  }
   return saveTelegramFile(db, env, {
     chunks,
     size,
@@ -1376,8 +1432,8 @@ async function upload(request, db, env, { name, parent, inboxCode, maxUploadMiB,
     name,
     parent: targetParent,
     inboxCode: inboxCode ?? null,
-    inImageHost: target.inImageHost,
-    requireImage: requireImage || Boolean(inboxCode && target.inImageHost),
+    inImageHost,
+    requireImage: requireImage || Boolean(inboxCode && inImageHost),
     tags,
     tokenRow,
     createdFolders,
@@ -1413,9 +1469,37 @@ async function resolveTelegramFilePath(env, fileId, forceRefresh = false) {
   return file.file_path;
 }
 
+function parseSingleByteRange(rawRange, knownSize) {
+  if (!rawRange) return { type: "none" };
+  const trimmed = rawRange.trim();
+  if (!/^bytes=/i.test(trimmed)) return { type: "none" };
+  if (trimmed.includes(",")) return { type: "ignore" };
+  const match = trimmed.match(/^bytes=(\d*)-(\d*)$/i);
+  if (!match) return { type: "unsatisfiable" };
+  const [, startStr, endStr] = match;
+  if (startStr === "" && endStr === "") return { type: "unsatisfiable" };
+  if (startStr === "") {
+    const suffixLen = Number(endStr);
+    if (!Number.isSafeInteger(suffixLen) || suffixLen <= 0) return { type: "unsatisfiable" };
+    if (knownSize === 0) return { type: "unsatisfiable" };
+    return { type: "valid", header: `bytes=-${suffixLen}` };
+  }
+  const start = Number(startStr);
+  if (!Number.isSafeInteger(start) || start < 0) return { type: "unsatisfiable" };
+  if (endStr !== "") {
+    const end = Number(endStr);
+    if (!Number.isSafeInteger(end) || end < start) return { type: "unsatisfiable" };
+  }
+  if (Number.isSafeInteger(knownSize) && knownSize >= 0 && start >= knownSize) {
+    return { type: "unsatisfiable" };
+  }
+  return { type: "valid", header: trimmed };
+}
+
 async function streamTelegramItem(request, env, item, { inlineType = null, publicCache = false, ctx = null, cacheOrigin = null } = {}) {
   if (isClientOnlyEntry(item)) throw new HttpError(422, "该文件由本地客户端上传，请使用本地客户端下载或打开");
-  if (!item.telegram_file_id) throw new HttpError(404, "文件不存在或内容暂不可用");
+  const isZeroByteDirect = Number(item.size) === 0 && !item.telegram_file_id;
+  if (!item.telegram_file_id && !isZeroByteDirect) throw new HttpError(404, "文件不存在或内容暂不可用");
   if (item.size > downloadLimit) throw new HttpError(413, "文件超过下载大小限制");
   const encodedName = encodeURIComponent(item.name.toWellFormed()).replace(/[!'()*]/g, (character) =>
     "%" + character.charCodeAt(0).toString(16).toUpperCase());
@@ -1437,11 +1521,33 @@ async function streamTelegramItem(request, env, item, { inlineType = null, publi
     "X-Content-Type-Options": "nosniff",
     "Content-Security-Policy": publicCache ? "default-src 'none'; sandbox" : "default-src 'none'; sandbox; frame-ancestors 'self'"
   };
-  const range = request.headers.get("Range");
-  const upstreamHeaders = range && /^bytes=\d*-\d*$/.test(range) ? { Range: range } : undefined;
+  const parsedRange = parseSingleByteRange(request.headers.get("Range"), Number.isSafeInteger(item.size) ? item.size : null);
+  if (parsedRange.type === "unsatisfiable") {
+    const crSize = Number.isSafeInteger(item.size) && item.size >= 0 ? String(item.size) : "*";
+    return new Response(null, {
+      status: 416,
+      headers: {
+        ...baseHeaders,
+        "Accept-Ranges": "bytes",
+        "Content-Range": `bytes */${crSize}`,
+        "Cache-Control": "no-store"
+      }
+    });
+  }
+  const upstreamHeaders = parsedRange.type === "valid" ? { Range: parsedRange.header } : undefined;
   const ifNoneMatch = request.headers.get("If-None-Match");
   if (!upstreamHeaders && ifNoneMatch && ifNoneMatch.split(",").map((part) => part.trim()).includes(etag)) {
     return new Response(null, { status: 304, headers: baseHeaders });
+  }
+  if (isZeroByteDirect) {
+    return new Response(request.method === "HEAD" ? null : new Uint8Array(0), {
+      status: 200,
+      headers: {
+        ...baseHeaders,
+        "Accept-Ranges": "bytes",
+        "Content-Length": "0"
+      }
+    });
   }
   const edgeCache = publicCache && !upstreamHeaders && cacheOrigin && typeof caches !== "undefined" ? caches.default : null;
   const cacheKey = edgeCache
@@ -1469,16 +1575,48 @@ async function streamTelegramItem(request, env, item, { inlineType = null, publi
     headers: upstreamHeaders,
     redirect: "manual"
   }).catch(() => null);
+  if (upstream?.status === 416) {
+    const upstreamCR = upstream.headers.get("Content-Range");
+    await upstream.body?.cancel().catch(() => {});
+    const crSize = Number.isSafeInteger(item.size) && item.size >= 0 ? String(item.size) : "*";
+    return new Response(null, {
+      status: 416,
+      headers: {
+        ...baseHeaders,
+        "Accept-Ranges": "bytes",
+        "Content-Range": upstreamCR || `bytes */${crSize}`,
+        "Cache-Control": "no-store"
+      }
+    });
+  }
   if (hadCachedPath && (!upstream || (!upstream.ok && upstream.status !== 206))) {
+    await upstream?.body?.cancel().catch(() => {});
     filePathCache.delete(item.telegram_file_id);
     filePath = await resolveTelegramFilePath(env, item.telegram_file_id, true);
     upstream = await fetch(`https://api.telegram.org/file/bot${token}/${filePath}`, {
       headers: upstreamHeaders,
       redirect: "manual"
     }).catch(() => null);
+    if (upstream?.status === 416) {
+      const upstreamCR = upstream.headers.get("Content-Range");
+      await upstream.body?.cancel().catch(() => {});
+      const crSize = Number.isSafeInteger(item.size) && item.size >= 0 ? String(item.size) : "*";
+      return new Response(null, {
+        status: 416,
+        headers: {
+          ...baseHeaders,
+          "Accept-Ranges": "bytes",
+          "Content-Range": upstreamCR || `bytes */${crSize}`,
+          "Cache-Control": "no-store"
+        }
+      });
+    }
   }
   const validStatus = upstream?.status === 200 || (Boolean(upstreamHeaders) && upstream?.status === 206);
-  if (!validStatus || !upstream.body) throw new HttpError(502, "下载失败，请稍后重试");
+  if (!validStatus || !upstream.body) {
+    await upstream?.body?.cancel().catch(() => {});
+    throw new HttpError(502, "下载失败，请稍后重试");
+  }
   const headers = new Headers(baseHeaders);
   headers.set("Accept-Ranges", "bytes");
   if (!upstream.headers.has("Content-Encoding")) {
@@ -1634,8 +1772,15 @@ async function updateEntry(db, id, body, url) {
     const duration = body.duration;
     if (duration != null && !shareDurations.has(duration)) throw new HttpError(400, "无效的链接有效期");
     const expires = duration ? new Date(Date.now() + duration * 1000).toISOString() : null;
-    const [, { results: [item] }] = await db.batch([
+    const shareStatements = [
       bumpSyncSeqStmt(db),
+      ...(body.share
+        ? []
+        : [
+            db.prepare(
+              "DELETE FROM folder_file_links WHERE folder_code IN (SELECT share_code FROM entries WHERE id = ?1 AND share_code IS NOT NULL)"
+            ).bind(id)
+          ]),
       db.prepare(`UPDATE entries
         SET share_code = CASE WHEN ?1 THEN coalesce(share_code, ?2) ELSE NULL END,
             share_expires_at = CASE WHEN NOT ?1 THEN NULL WHEN ?3 THEN ?4 ELSE share_expires_at END,
@@ -1659,7 +1804,9 @@ async function updateEntry(db, id, body, url) {
           Number(body.allow_upload !== undefined),
           Number(Boolean(body.allow_upload))
         )
-    ]);
+    ];
+    const shareBatchRes = await db.batch(shareStatements);
+    const item = shareBatchRes[shareBatchRes.length - 1]?.results?.[0];
     if (!item) throw new HttpError(404, "项目不存在");
     return json({
       ...item,
@@ -1708,10 +1855,27 @@ async function updateEntry(db, id, body, url) {
     ).bind(id).first();
     if (!folder) throw new HttpError(404, "目录不存在");
     const allowlist = normalizeRefererAllowlist(body.referer_allowlist);
-    if (allowlist !== null && folder.parent_id) {
+    let effectiveBound = allowlist;
+    if (folder.parent_id) {
       const parentChain = await getFolderChain(db, folder.parent_id);
-      if (!isAllowlistSubset(allowlist, parentChain.effectiveAllowlist)) {
+      if (allowlist !== null && !isAllowlistSubset(allowlist, parentChain.effectiveAllowlist)) {
         throw new HttpError(400, "子目录的白名单只能收缩，不能超出上级目录白名单范围");
+      }
+      effectiveBound = intersectAllowlists(parentChain.effectiveAllowlist, allowlist);
+    }
+    if (effectiveBound !== null) {
+      const { results: descRows } = await db.prepare(`WITH RECURSIVE sub(id, referer_allowlist) AS (
+          SELECT id, referer_allowlist FROM entries WHERE parent_id = ?1 AND kind = 'folder' AND deleted_at IS NULL
+          UNION ALL
+          SELECT e.id, e.referer_allowlist FROM entries e JOIN sub ON e.parent_id = sub.id
+          WHERE e.kind = 'folder' AND e.deleted_at IS NULL
+        )
+        SELECT referer_allowlist FROM sub WHERE referer_allowlist IS NOT NULL`).bind(id).all();
+      for (const row of descRows) {
+        const childList = parseAllowlistColumn(row.referer_allowlist);
+        if (childList !== null && !isAllowlistSubset(childList, effectiveBound)) {
+          throw new HttpError(409, "存在子目录的 Referer 白名单超出新设置范围，请先收缩或清空子目录白名单");
+        }
       }
     }
     await db.batch([
@@ -1871,14 +2035,22 @@ async function removeEntry(db, id, env, legacyMode) {
   )`;
   const legacy = `SELECT 1 FROM entries JOIN descendants USING (id)
     WHERE kind = 'file' AND telegram_chat_id IS NULL AND telegram_message_id IS NOT NULL`;
-  const [, { results }] = await db.batch([
+  const allowLegacy = Number(legacyMode === "current" || legacyMode === "skip");
+  const [, , { results }] = await db.batch([
     bumpSyncSeqStmt(db),
+    db.prepare(`${tree}
+      DELETE FROM folder_file_links
+      WHERE (?2 OR NOT EXISTS (${legacy}))
+        AND (
+          file_id IN (SELECT id FROM descendants)
+          OR folder_code IN (SELECT share_code FROM entries WHERE id IN (SELECT id FROM descendants) AND share_code IS NOT NULL)
+        )`).bind(id, allowLegacy),
     db.prepare(`${tree}
       UPDATE entries SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), share_code = NULL, share_expires_at = NULL, sync_seq = ${currentSyncSeqExpr}
       WHERE id IN (SELECT id FROM descendants)
-        AND (? OR NOT EXISTS (${legacy}))
+        AND (?2 OR NOT EXISTS (${legacy}))
       RETURNING kind, telegram_chat_id, telegram_message_id, created_at`)
-      .bind(id, Number(legacyMode === "current" || legacyMode === "skip"))
+      .bind(id, allowLegacy)
   ]);
   if (!results.length) {
     if (await db.prepare(`${tree} ${legacy} LIMIT 1`).bind(id).first()) {
@@ -1921,20 +2093,22 @@ function parsePathSegments(rawPath, maxDepth = 16) {
   return segments.map(assertAllowedEntryName);
 }
 
-async function resolveSubpath(db, baseParent, rawPath, { allowCreate = false } = {}) {
+async function resolveSubpath(db, baseParent, rawPath, { allowCreate = false, dryRun = false } = {}) {
   const names = parsePathSegments(rawPath, 16);
   let parent = baseParent;
   let createdFolders = 0;
   for (const name of names) {
     const { results } = await db.prepare(
-      "SELECT id FROM entries WHERE parent_id IS ?1 AND name = ?2 AND kind = 'folder' AND deleted_at IS NULL LIMIT 2"
+      "SELECT id, kind FROM entries WHERE parent_id IS ?1 AND name = ?2 AND deleted_at IS NULL LIMIT 2"
     ).bind(parent, name).all();
+    if (results.some((r) => r.kind !== "folder")) throw new HttpError(409, "同目录下已存在同名文件，无法创建目录");
     if (results.length > 1) throw new HttpError(409, "目标路径有同名目录，无法确定上传位置");
     if (results.length === 1) {
       parent = results[0].id;
       continue;
     }
     if (!allowCreate) throw new HttpError(404, "目标目录不存在");
+    if (dryRun) return { folderId: parent, createdFolders: 0 };
     parent = await ensureChildFolder(db, parent, name);
     createdFolders += 1;
   }
@@ -2032,13 +2206,19 @@ async function publicFolder(request, db, env, url, code, folder) {
 
 async function publicShares(db, url) {
   const offset = Math.max(0, Math.min(1000000, Number.parseInt(url.searchParams.get("offset"), 10) || 0));
-  const { results } = await db.prepare(`SELECT name, kind, mime, size, created_at, share_code, image_host, storage_mode FROM entries AS item
-    WHERE deleted_at IS NULL AND share_code IS NOT NULL AND ${activeShare}
-    AND NOT ${hasSharedAncestor("item.parent_id")}
-    ORDER BY kind DESC, name COLLATE NOCASE, id LIMIT 51 OFFSET ?`).bind(offset).all();
+  const whereClause = `WHERE deleted_at IS NULL AND share_code IS NOT NULL AND ${activeShare}
+    AND NOT ${hasSharedAncestor("item.parent_id")}`;
+  const [{ results }, countRes] = await db.batch([
+    db.prepare(`SELECT id, name, kind, mime, size, created_at, share_code, image_host, storage_mode FROM entries AS item
+      ${whereClause}
+      ORDER BY kind DESC, name COLLATE NOCASE, id LIMIT 51 OFFSET ?`).bind(offset),
+    db.prepare(`SELECT count(*) AS total FROM entries AS item ${whereClause}`)
+  ]);
+  const total = Number(countRes.results?.[0]?.total ?? 0);
   return json({
     entries: results.slice(0, 50).map((entry) => ({ ...entry, image_host: Boolean(entry.image_host), storage_mode: entry.storage_mode || "direct" })),
-    hasMore: results.length > 50
+    hasMore: results.length > 50,
+    total
   });
 }
 
@@ -2426,23 +2606,23 @@ async function authenticateUpload(request, db, env, { requiredScope = "image" } 
   return { isAdmin: false, tokenRow };
 }
 
-async function resolveUploadPath(db, path, { baseParent = null, allowCreate = false } = {}) {
+async function resolveUploadPath(db, path, { baseParent = null, allowCreate = false, dryRun = false } = {}) {
   if (!path || path === "/") return { folderId: baseParent, createdFolders: 0 };
   if (baseParent !== null) {
-    return resolveSubpath(db, baseParent, path, { allowCreate });
+    return resolveSubpath(db, baseParent, path, { allowCreate, dryRun });
   }
   if (!path.startsWith("/") || path.length > 4096) throw new HttpError(400, "请提供绝对目录路径");
-  return resolveSubpath(db, null, path, { allowCreate });
+  return resolveSubpath(db, null, path, { allowCreate, dryRun });
 }
 
-async function resolveImageUploadFolder(db, { rootFolderId = null, rawPath = "", allowCreate = true } = {}) {
+async function resolveImageUploadFolder(db, { rootFolderId = null, rawPath = "", allowCreate = true, dryRun = false } = {}) {
   const trimmed = (rawPath ?? "").trim();
   if (rootFolderId) {
     const chain = await getFolderChain(db, rootFolderId);
     if (!chain.exists) throw new HttpError(404, "目录已不存在");
     if (!chain.inImageHost) throw new HttpError(403, "目标目录未开启图床权限");
     if (!trimmed || trimmed === "/") return { folderId: rootFolderId, createdFolders: 0 };
-    return resolveSubpath(db, rootFolderId, trimmed, { allowCreate });
+    return resolveSubpath(db, rootFolderId, trimmed, { allowCreate, dryRun });
   }
   if (!trimmed) {
     const { results } = await db.prepare(
@@ -2458,7 +2638,7 @@ async function resolveImageUploadFolder(db, { rootFolderId = null, rawPath = "",
     ).all();
     if (!results.length) throw new HttpError(404, "未找到已开启图床权限的目录，请先在网盘开启图床或使用以 / 开头的绝对路径");
     if (results.length > 1) throw new HttpError(409, "存在多个图床目录，请使用以 / 开头的完整目录路径或绑定凭证默认目录");
-    return resolveSubpath(db, results[0].id, trimmed, { allowCreate });
+    return resolveSubpath(db, results[0].id, trimmed, { allowCreate, dryRun });
   }
   const names = parsePathSegments(trimmed, 32);
   if (!names.length) throw new HttpError(400, "请通过 path 指定已开启图床权限的目录");
@@ -2467,8 +2647,9 @@ async function resolveImageUploadFolder(db, { rootFolderId = null, rawPath = "",
   let createdFolders = 0;
   for (const name of names) {
     const { results } = await db.prepare(
-      "SELECT id, image_host FROM entries WHERE parent_id IS ?1 AND name = ?2 AND kind = 'folder' AND deleted_at IS NULL LIMIT 2"
+      "SELECT id, kind, image_host FROM entries WHERE parent_id IS ?1 AND name = ?2 AND deleted_at IS NULL LIMIT 2"
     ).bind(parent, name).all();
+    if (results.some((r) => r.kind !== "folder")) throw new HttpError(409, "同目录下已存在同名文件，无法创建目录");
     if (results.length > 1) throw new HttpError(409, "目标路径有同名目录，无法确定上传位置");
     if (results.length === 1) {
       parent = results[0].id;
@@ -2479,6 +2660,7 @@ async function resolveImageUploadFolder(db, { rootFolderId = null, rawPath = "",
       throw new HttpError(404, "目标图床根目录不存在，请先创建并开启图床权限");
     }
     if (!allowCreate) throw new HttpError(404, "目标目录不存在");
+    if (dryRun) return { folderId: parent, createdFolders: 0 };
     parent = await ensureChildFolder(db, parent, name);
     createdFolders += 1;
   }
@@ -2494,17 +2676,22 @@ async function externalUpload(request, env, url) {
   const name = assertAllowedEntryName(url.searchParams.get("name"));
   const tags = normalizeTags(url.searchParams.get("tags"));
   const allowCreate = url.searchParams.get("mkdir") === "1";
-  const { folderId, createdFolders } = await resolveUploadPath(db, url.searchParams.get("path"), {
-    baseParent: tokenRow?.default_folder_id ?? null,
-    allowCreate
+  const rawPath = url.searchParams.get("path");
+  const baseParent = tokenRow?.default_folder_id ?? null;
+  const prechecked = await resolveUploadPath(db, rawPath, {
+    baseParent,
+    allowCreate,
+    dryRun: true
   });
   return upload(request, db, env, {
     name,
-    parent: folderId,
+    parent: prechecked.folderId,
     maxUploadMiB: config.maxUploadMiB,
     tags,
     tokenRow,
-    createdFolders,
+    deferredFolderResolver: allowCreate && rawPath && rawPath !== "/"
+      ? () => resolveUploadPath(db, rawPath, { baseParent, allowCreate: true })
+      : null,
     origin: url.origin
   });
 }
@@ -2575,9 +2762,14 @@ async function uploadImageBody(request, db, env, url, { rootFolderId = null, max
     const rawTags = url.searchParams.get("tags") ?? (typeof formData.get("tags") === "string" ? formData.get("tags") : "");
     formData = null;
     const tags = normalizeTags(rawTags);
-    const { folderId, createdFolders } = await resolveImageUploadFolder(db, { rootFolderId, rawPath, allowCreate: true });
     const explicitName = url.searchParams.get("name") || (typeof part.name === "string" && part.name !== "blob" ? part.name : "");
     if (explicitName) assertAllowedEntryName(explicitName);
+    await resolveImageUploadFolder(db, { rootFolderId, rawPath, allowCreate: true, dryRun: true });
+    const headerBytes = new Uint8Array(await part.slice(0, 64).arrayBuffer());
+    if (!detectImageMime([headerBytes])) {
+      throw new HttpError(400, "图床仅支持上传 JPG、PNG、GIF、WebP 或 AVIF 图片");
+    }
+    const { folderId, createdFolders } = await resolveImageUploadFolder(db, { rootFolderId, rawPath, allowCreate: true });
     response = await saveTelegramFile(db, env, {
       blob: part,
       size: part.size,
@@ -2595,16 +2787,18 @@ async function uploadImageBody(request, db, env, url, { rootFolderId = null, max
     precheckTokenDailyQuota(tokenRow, 0);
     const rawPath = url.searchParams.get("path") ?? url.searchParams.get("dir") ?? "";
     const tags = normalizeTags(url.searchParams.get("tags"));
-    const { folderId, createdFolders } = await resolveImageUploadFolder(db, { rootFolderId, rawPath, allowCreate: true });
+    const prechecked = await resolveImageUploadFolder(db, { rootFolderId, rawPath, allowCreate: true, dryRun: true });
     response = await upload(request, db, env, {
       name: url.searchParams.get("name") || "",
-      parent: folderId,
+      parent: prechecked.folderId,
       maxUploadMiB,
       requireImage: true,
       allowAutoName: true,
       tags,
       tokenRow,
-      createdFolders,
+      deferredFolderResolver: rawPath && rawPath !== "/"
+        ? () => resolveImageUploadFolder(db, { rootFolderId, rawPath, allowCreate: true })
+        : null,
       origin: url.origin
     });
   }
@@ -2848,6 +3042,7 @@ async function handle(request, env, ctx) {
       precheckTokenDailyQuota,
       recordTokenUpload,
       refundTokenUpload,
+      touchTokenLastUsed: touchDeviceTokenLastUsed,
       bumpSyncSeqStmt,
       currentSyncSeqExpr
     });
@@ -2958,18 +3153,65 @@ async function handle(request, env, ctx) {
     return handleTokensApi(request, db, pathname);
   }
   if (pathname === "/api/links" && method === "GET") {
-    const offset = Math.max(0, Number.parseInt(url.searchParams.get("offset"), 10) || 0);
-    const { results } = await db.prepare(`SELECT id, parent_id, name, kind, mime, share_code, share_expires_at, allow_upload, image_host
-      FROM entries WHERE share_code IS NOT NULL AND deleted_at IS NULL
-      ORDER BY name COLLATE NOCASE, id LIMIT 51 OFFSET ?`).bind(offset).all();
+    const offset = Math.max(0, Math.min(1000000, Number.parseInt(url.searchParams.get("offset"), 10) || 0));
+    const q = (url.searchParams.get("q") ?? "").trim().slice(0, 180);
+    const status = (url.searchParams.get("status") ?? "all").trim();
+    const expiredExpr = "item.share_expires_at IS NOT NULL AND item.share_expires_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
+    let statusSql = "1";
+    if (status === "active") statusSql = activeShare;
+    else if (status === "expired") statusSql = `(${expiredExpr})`;
+    else if (status === "image") statusSql = "(item.kind = 'folder' AND item.image_host = 1)";
+
+    const listStmt = q
+      ? db.prepare(`WITH RECURSIVE folder_paths(id, path) AS (
+          SELECT id, '/' || name FROM entries WHERE parent_id IS NULL AND kind = 'folder' AND deleted_at IS NULL
+          UNION ALL
+          SELECT e.id, fp.path || '/' || e.name FROM entries e JOIN folder_paths fp ON e.parent_id = fp.id
+          WHERE e.kind = 'folder' AND e.deleted_at IS NULL
+        )
+        SELECT item.id, item.parent_id, item.name, item.kind, item.mime, item.share_code, item.share_expires_at, item.allow_upload, item.image_host
+        FROM entries AS item
+        LEFT JOIN folder_paths fp ON fp.id = item.parent_id
+        WHERE item.share_code IS NOT NULL AND item.deleted_at IS NULL
+          AND ${statusSql}
+          AND instr(lower(coalesce(fp.path, '') || '/' || item.name), lower(?1)) > 0
+        ORDER BY item.name COLLATE NOCASE, item.id LIMIT 51 OFFSET ?2`).bind(q, offset)
+      : db.prepare(`SELECT id, parent_id, name, kind, mime, share_code, share_expires_at, allow_upload, image_host
+        FROM entries AS item
+        WHERE item.share_code IS NOT NULL AND item.deleted_at IS NULL
+          AND ${statusSql}
+        ORDER BY item.name COLLATE NOCASE, item.id LIMIT 51 OFFSET ?1`).bind(offset);
+
+    const expiredCountStmt = db.prepare(
+      `SELECT count(*) AS count FROM entries AS item WHERE item.share_code IS NOT NULL AND item.deleted_at IS NULL AND (${expiredExpr})`
+    );
+    const [{ results }, expiredRes] = await db.batch([listStmt, expiredCountStmt]);
     return json({
       links: results.slice(0, 50).map((item) => ({
         ...item,
         allow_upload: Boolean(item.allow_upload),
         image_host: Boolean(item.image_host)
       })),
-      hasMore: results.length > 50
+      hasMore: results.length > 50,
+      expiredCount: Number(expiredRes.results?.[0]?.count ?? 0)
     });
+  }
+  if (pathname === "/api/links" && method === "DELETE" && url.searchParams.get("expired") === "1") {
+    const expiredExpr = "share_expires_at IS NOT NULL AND share_expires_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
+    const [, , updateRes] = await db.batch([
+      bumpSyncSeqStmt(db),
+      db.prepare(
+        `DELETE FROM folder_file_links WHERE folder_code IN (
+          SELECT share_code FROM entries WHERE share_code IS NOT NULL AND deleted_at IS NULL AND (${expiredExpr})
+        )`
+      ),
+      db.prepare(
+        `UPDATE entries
+         SET share_code = NULL, share_expires_at = NULL, allow_upload = 0, sync_seq = ${currentSyncSeqExpr}
+         WHERE share_code IS NOT NULL AND deleted_at IS NULL AND (${expiredExpr})`
+      )
+    ]);
+    return json({ cleared: Number(updateRes.meta?.changes ?? 0) });
   }
   if (pathname === "/api/sync" && method === "GET") return syncEntries(db, url);
   if (pathname === "/api/entries/register" && method === "POST") {
@@ -3061,8 +3303,11 @@ export default {
     } catch (error) {
       const pathname = new URL(request.url).pathname;
       const corsHeaders = pathname === "/api/image" || pathname.startsWith("/api/image/") ? imageApiCorsHeaders : undefined;
+      const errHeaders = error instanceof HttpError && error.headers
+        ? { ...(corsHeaders ?? {}), ...error.headers }
+        : corsHeaders;
       const errRes = error instanceof HttpError
-        ? json(error.code ? { error: error.message, code: error.code } : { error: error.message }, error.status, corsHeaders)
+        ? json(error.code ? { error: error.message, code: error.code } : { error: error.message }, error.status, errHeaders)
         : json({ error: "服务暂不可用，请稍后重试" }, 500, corsHeaders);
       if (!(error instanceof HttpError)) {
         console.error(JSON.stringify({
@@ -3076,6 +3321,33 @@ export default {
         return new Response(null, { status: errRes.status, headers: errRes.headers });
       }
       return errRes;
+    }
+  },
+  async scheduled(_controller, env, _ctx) {
+    try {
+      const db = await database(env);
+      await db.batch([
+        db.prepare(`DELETE FROM folder_file_links
+          WHERE NOT EXISTS (SELECT 1 FROM entries f WHERE f.id = folder_file_links.file_id AND f.deleted_at IS NULL)
+             OR NOT EXISTS (
+               SELECT 1 FROM entries r
+               WHERE r.share_code = folder_file_links.folder_code
+                 AND r.deleted_at IS NULL
+                 AND (r.share_expires_at IS NULL OR r.share_expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+             )`),
+        db.prepare(`DELETE FROM entries
+          WHERE id IN (
+            SELECT id FROM entries
+            WHERE deleted_at IS NOT NULL
+              AND deleted_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-90 days')
+            LIMIT 1000
+          )`)
+      ]);
+    } catch (error) {
+      console.error(JSON.stringify({
+        message: "scheduled_cleanup_failed",
+        error: error instanceof Error ? error.message : String(error)
+      }));
     }
   }
 };

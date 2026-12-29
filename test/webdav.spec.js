@@ -314,4 +314,48 @@ describe("WebDAV Protocol Compliance, Tree Guards & Concurrency", () => {
     // 1 root + 55 subfolders + 1 leaf = 57 source * 2 = 114 active entries
     expect(copiedCount.cnt).toBe(114);
   });
+
+  it("preserves existing destination on failed WebDAV MOVE/COPY and updates token last_used_at on PROPFIND", async () => {
+    const src = await seedFile(env.DB, { name: "move-src.txt", content: "source-data" });
+    const dst = await seedFile(env.DB, { name: "move-dst.txt", content: "keep-me-on-failure" });
+
+    // Simulate a D1 batch failure during MOVE overwrite -> destination must remain intact
+    const origBatch = env.DB.batch.bind(env.DB);
+    env.DB.batch = async (stmts) => {
+      const sqls = stmts.map((s) => String(s?.statement ?? s?.sql ?? ""));
+      if (sqls.some((s) => s.includes("parent_id = ?1") || s.includes("deleted_at ="))) {
+        throw new Error("SIMULATED_D1_BATCH_FAILURE");
+      }
+      return origBatch(stmts);
+    };
+    try {
+      const moveRes = await SELF.fetch(testUrl("/dav/move-src.txt"), {
+        method: "MOVE",
+        headers: davAdmin({ Destination: testUrl("/dav/move-dst.txt"), Overwrite: "T" })
+      });
+      expect(moveRes.status).toBe(500);
+    } finally {
+      env.DB.batch = origBatch;
+    }
+
+    const dstRow = await env.DB.prepare("SELECT deleted_at FROM entries WHERE id = ?1").bind(dst.id).first();
+    const srcRow = await env.DB.prepare("SELECT deleted_at FROM entries WHERE id = ?1").bind(src.id).first();
+    expect(dstRow.deleted_at).toBeNull();
+    expect(srcRow.deleted_at).toBeNull();
+
+    // Create a read-only WebDAV token and verify PROPFIND touches last_used_at
+    const { token: tokSecret, record } = await createApiToken({
+      name: "dav-reader",
+      scope: "none",
+      webdav_access: "read"
+    });
+
+    const propRes = await SELF.fetch(testUrl("/dav/"), {
+      method: "PROPFIND",
+      headers: basicAuthHeaders("drive", tokSecret, { Depth: "0" })
+    });
+    expect(propRes.status).toBe(207);
+    const tokRow = await env.DB.prepare("SELECT last_used_at FROM api_tokens WHERE id = ?1").bind(record.id).first();
+    expect(tokRow.last_used_at).toBeTruthy();
+  });
 });
