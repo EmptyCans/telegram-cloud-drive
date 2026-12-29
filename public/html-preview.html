@@ -7,13 +7,24 @@
   <meta name="referrer" content="same-origin">
   <title>文件预览</title>
   <link rel="icon" type="image/svg+xml" href="/logo.svg">
-  <link rel="stylesheet" href="/style.css?v=20261229-5">
-  <script type="importmap">{"imports":{"/drive-i18n.js":"/drive-i18n.js?v=20261229-5"}}</script>
-  <link rel="modulepreload" href="/drive-i18n.js?v=20261229-5">
+  <link rel="stylesheet" href="/style.css?v=20261229-6">
+  <script type="importmap">{"imports":{"/drive-i18n.js":"/drive-i18n.js?v=20261229-6","/media-controls.js":"/media-controls.js?v=20261229-6"}}</script>
+  <link rel="modulepreload" href="/drive-i18n.js?v=20261229-6">
+  <link rel="modulepreload" href="/media-controls.js?v=20261229-6">
   <link rel="modulepreload" href="/media-types.js">
   <style>
     body.preview-standalone { display: flex; flex-direction: column; min-height: 100dvh; background: var(--surface); }
     body.embedded-preview { display: flex; flex-direction: column; background: var(--list-heading); min-height: 100dvh; }
+    body.is-video-preview { background: #09090b; overflow: hidden; height: 100dvh; }
+    body.preview-standalone.is-audio-preview { background: var(--page); justify-content: center; align-items: center; padding: 20px; }
+    body.embedded-preview.is-audio-preview { background: transparent; justify-content: center; align-items: center; padding: 12px; height: 100dvh; overflow: auto; }
+    body.is-image-preview {
+      background-color: var(--list-heading);
+      background-image: radial-gradient(var(--border) 1px, transparent 1px);
+      background-size: 16px 16px;
+      height: 100dvh;
+      overflow: hidden;
+    }
     .preview-status-wrap:not([hidden]) {
       display: grid;
       place-content: center;
@@ -85,7 +96,7 @@
     .workbook-pictures img { display: block; width: 100%; max-width: 100%; }
     :is(.workbook-pictures, .workbook-picture-layer) figure span { position: absolute; display: grid; place-items: center; color: #171717; font-size: clamp(10px, 2cqw, 24px); font-weight: 700; }
   </style>
-  <script type="module" src="/html-preview.js?v=20261229-5"></script>
+  <script type="module" src="/html-preview.js?v=20261229-6"></script>
 </head>
 <body>
   <div id="preview-status-wrap" class="preview-status-wrap">

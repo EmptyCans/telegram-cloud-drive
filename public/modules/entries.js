@@ -822,8 +822,13 @@ export function initEntriesModule(ctx) {
     url.searchParams.set("id", item.id);
     if (!state.token) {
       const type = previewType(item);
-      if (type?.startsWith("video/")) url.searchParams.set("media", "video");
-      else if (type?.startsWith("audio/")) url.searchParams.set("media", "audio");
+      if (type?.startsWith("video/")) {
+        url.searchParams.set("media", "video");
+        url.searchParams.set("name", item.name);
+      } else if (type?.startsWith("audio/")) {
+        url.searchParams.set("media", "audio");
+        url.searchParams.set("name", item.name);
+      }
     }
     return url.href;
   }

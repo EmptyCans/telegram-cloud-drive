@@ -1,0 +1,1704 @@
+import { localizeValue } from "./drive-i18n.js";
+
+const VOLUME_STORAGE_KEY = "tcd-media-volume";
+const MUTED_STORAGE_KEY = "tcd-media-muted";
+const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2];
+
+function readSavedVolume() {
+  try {
+    const raw = Number.parseFloat(localStorage.getItem(VOLUME_STORAGE_KEY) ?? "");
+    if (Number.isFinite(raw) && raw >= 0 && raw <= 1) return raw;
+  } catch {}
+  return 1;
+}
+
+function readSavedMuted() {
+  try {
+    return localStorage.getItem(MUTED_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function saveVolumePrefs(volume, muted) {
+  try {
+    localStorage.setItem(VOLUME_STORAGE_KEY, String(Math.max(0, Math.min(1, volume))));
+    localStorage.setItem(MUTED_STORAGE_KEY, muted ? "1" : "0");
+  } catch {}
+}
+
+export function formatMediaDuration(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return "--:--";
+  const total = Math.floor(seconds);
+  const hrs = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  const pad = (n) => String(n).padStart(2, "0");
+  return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
+}
+
+function makeSvg(paths, size = 16, viewBox = "0 0 24 24", strokeWidth = 1.85) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("width", String(size));
+  svg.setAttribute("height", String(size));
+  svg.setAttribute("viewBox", viewBox);
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", String(strokeWidth));
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  for (const spec of paths) {
+    if (typeof spec === "string") {
+      const p = document.createElementNS(ns, "path");
+      p.setAttribute("d", spec);
+      svg.append(p);
+    } else {
+      const el = document.createElementNS(ns, spec.tag || "path");
+      for (const [k, v] of Object.entries(spec)) {
+        if (k !== "tag") el.setAttribute(k, String(v));
+      }
+      svg.append(el);
+    }
+  }
+  return svg;
+}
+
+function makeSolidPlayIcon(size = 18) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("width", String(size));
+  svg.setAttribute("height", String(size));
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "currentColor");
+  svg.setAttribute("aria-hidden", "true");
+  const p = document.createElementNS(ns, "path");
+  p.setAttribute("d", "M7.5 5.25c0-1.02 1.12-1.64 1.99-1.1l10.2 6.35c.82.51.82 1.7 0 2.2l-10.2 6.35c-.87.54-1.99-.08-1.99-1.1V5.25Z");
+  svg.append(p);
+  return svg;
+}
+
+function makeSolidPauseIcon(size = 18) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("width", String(size));
+  svg.setAttribute("height", String(size));
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "currentColor");
+  svg.setAttribute("aria-hidden", "true");
+  for (const x of [6.5, 13.75]) {
+    const rect = document.createElementNS(ns, "rect");
+    rect.setAttribute("x", String(x));
+    rect.setAttribute("y", "4.75");
+    rect.setAttribute("width", "3.75");
+    rect.setAttribute("height", "14.5");
+    rect.setAttribute("rx", "1.35");
+    svg.append(rect);
+  }
+  return svg;
+}
+
+function volumeIconNode(volume, muted, size = 16) {
+  if (muted || volume <= 0.01) {
+    return makeSvg([
+      "M11 5 6 9H2v6h4l5 4V5Z",
+      "m22 9-6 6",
+      "m16 9 6 6"
+    ], size);
+  }
+  if (volume < 0.5) {
+    return makeSvg([
+      "M11 5 6 9H2v6h4l5 4V5Z",
+      "M15.54 8.46a5 5 0 0 1 0 7.07"
+    ], size);
+  }
+  return makeSvg([
+    "M11 5 6 9H2v6h4l5 4V5Z",
+    "M15.54 8.46a5 5 0 0 1 0 7.07",
+    "M19.07 4.93a10 10 0 0 1 0 14.14"
+  ], size);
+}
+
+function bindLocalizedTip(el, translate, key) {
+  localizeValue(el, () => translate(key), "@aria-label");
+  localizeValue(el, () => translate(key), "title");
+}
+
+function isTextInputTarget(target) {
+  return Boolean(target?.closest?.("input:not([type='range']), textarea, select, [contenteditable]:not([contenteditable='false'])"));
+}
+
+/**
+ * Interactive image inspection stage with cursor-anchored wheel zoom, drag pan,
+ * 2-finger touch pinch, double-click zoom, 90-degree rotation, horizontal flip, and 1:1 / Fit toggle.
+ */
+export function createImageViewer(src, {
+  alt = "",
+  translate = (s) => s,
+  standalone = false,
+  onLoad = null,
+  onError = null
+} = {}) {
+  const root = document.createElement("div");
+  root.className = "media-image-viewer" + (standalone ? " is-standalone" : "");
+
+  const viewport = document.createElement("div");
+  viewport.className = "media-image-viewport";
+
+  const img = document.createElement("img");
+  img.className = "media-image-target";
+  img.alt = alt;
+  img.draggable = false;
+  viewport.append(img);
+
+  const toolbar = document.createElement("div");
+  toolbar.className = "media-image-toolbar";
+  toolbar.setAttribute("role", "toolbar");
+  localizeValue(toolbar, () => translate("图片查看工具"), "@aria-label");
+  toolbar.hidden = true;
+
+  const mkToolBtn = (icon, tipKey, onClick, extraClass = "") => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = ("media-tool-btn " + extraClass).trim();
+    if (icon) btn.append(icon);
+    bindLocalizedTip(btn, translate, tipKey);
+    btn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      onClick();
+    });
+    return btn;
+  };
+
+  const mkSep = () => {
+    const sep = document.createElement("span");
+    sep.className = "media-tool-sep";
+    sep.setAttribute("aria-hidden", "true");
+    return sep;
+  };
+
+  let naturalW = 0;
+  let naturalH = 0;
+  let fitScale = 1;
+  let scale = 1;
+  let mode = "fit"; // "fit" | "custom"
+  let panX = 0;
+  let panY = 0;
+  let quarterTurns = 0; // unbounded integer so CSS rotation never spins backward across 270 -> 0
+  let flipX = 1;
+  let loaded = false;
+  let animTimer = 0;
+
+  const zoomOutBtn = mkToolBtn(
+    makeSvg(["M5 12h14"], 15, "0 0 24 24", 2),
+    "缩小",
+    () => stepZoom(1 / 1.25, true)
+  );
+
+  const zoomReadoutBtn = document.createElement("button");
+  zoomReadoutBtn.type = "button";
+  zoomReadoutBtn.className = "media-tool-btn media-zoom-readout";
+  zoomReadoutBtn.textContent = "100%";
+  bindLocalizedTip(zoomReadoutBtn, translate, "切换 1:1 原始尺寸与适应窗口");
+  zoomReadoutBtn.addEventListener("click", (event) => {
+    event.stopPropagation();
+    toggleActualOrFit(true);
+  });
+
+  const zoomInBtn = mkToolBtn(
+    makeSvg(["M12 5v14", "M5 12h14"], 15, "0 0 24 24", 2),
+    "放大",
+    () => stepZoom(1.25, true)
+  );
+
+  const rotateLeftBtn = mkToolBtn(
+    makeSvg(["M3 12a9 9 0 1 0 3-6.7L3 8", "M3 3v5h5"], 15),
+    "向左旋转 90°",
+    () => rotateBy(-1)
+  );
+
+  const rotateRightBtn = mkToolBtn(
+    makeSvg(["M21 12a9 9 0 1 1-3-6.7L21 8", "M21 3v5h-5"], 15),
+    "向右旋转 90°",
+    () => rotateBy(1)
+  );
+
+  const flipBtn = mkToolBtn(
+    makeSvg(["m8 7-5 5 5 5", "m16 7 5 5-5 5", "M12 4v16"], 15),
+    "水平翻转",
+    () => {
+      flipX *= -1;
+      flipBtn.setAttribute("aria-pressed", String(flipX < 0));
+      applyTransform(true);
+    }
+  );
+  flipBtn.setAttribute("aria-pressed", "false");
+
+  const actualBtn = mkToolBtn(
+    null,
+    "1:1 原始尺寸",
+    () => toggleActualOrFit(true),
+    "media-tool-pill"
+  );
+  actualBtn.textContent = "1:1";
+  actualBtn.setAttribute("aria-pressed", "false");
+
+  const resetBtn = mkToolBtn(
+    makeSvg(["M15 3h6v6", "M9 21H3v-6", "M21 3l-7 7", "M3 21l7-7"], 14.5),
+    "重置视图",
+    () => resetAll(true)
+  );
+
+  toolbar.append(
+    zoomOutBtn,
+    zoomReadoutBtn,
+    zoomInBtn,
+    mkSep(),
+    rotateLeftBtn,
+    rotateRightBtn,
+    flipBtn,
+    mkSep(),
+    actualBtn,
+    resetBtn
+  );
+  root.append(viewport, toolbar);
+
+  function orientedNaturalSize() {
+    const swapped = Math.abs(quarterTurns) % 2 === 1;
+    return {
+      ow: swapped ? naturalH : naturalW,
+      oh: swapped ? naturalW : naturalH
+    };
+  }
+
+  function stageAvailableBox() {
+    const rect = viewport.getBoundingClientRect();
+    const pad = standalone ? 40 : 44;
+    const bottomReserve = 66;
+    const restingOffsetY = -22;
+    return {
+      width: Math.max(80, rect.width - pad),
+      height: Math.max(80, rect.height - pad - bottomReserve),
+      rawWidth: Math.max(80, rect.width),
+      rawHeight: Math.max(80, rect.height),
+      centerX: rect.left + rect.width / 2,
+      centerY: rect.top + rect.height / 2 + restingOffsetY
+    };
+  }
+
+  function computeFitScale() {
+    if (!naturalW || !naturalH) return 1;
+    const { ow, oh } = orientedNaturalSize();
+    const box = stageAvailableBox();
+    return Math.min(1, box.width / ow, box.height / oh);
+  }
+
+  function minAllowedScale() {
+    return Math.min(0.1, fitScale * 0.5);
+  }
+
+  function maxAllowedScale() {
+    return Math.max(8, fitScale * 12);
+  }
+
+  function clampPan(nextPanX, nextPanY, targetScale = scale) {
+    if (!naturalW || !naturalH) return { x: 0, y: 0 };
+    const { ow, oh } = orientedNaturalSize();
+    const box = stageAvailableBox();
+    const visW = ow * targetScale;
+    const visH = oh * targetScale;
+    const slack = 28;
+    const maxX = visW > box.rawWidth - 24 ? (visW - box.rawWidth) / 2 + slack : 0;
+    const maxY = visH > box.rawHeight - 24 ? (visH - box.rawHeight) / 2 + slack : 0;
+    return {
+      x: maxX === 0 ? 0 : Math.max(-maxX, Math.min(maxX, nextPanX)),
+      y: maxY === 0 ? 0 : Math.max(-maxY, Math.min(maxY, nextPanY))
+    };
+  }
+
+  function canPanAtCurrentScale() {
+    if (!loaded) return false;
+    const { ow, oh } = orientedNaturalSize();
+    const box = stageAvailableBox();
+    return ow * scale > box.rawWidth - 24 || oh * scale > box.rawHeight - 24;
+  }
+
+  function syncToolbarState() {
+    const pct = Math.max(1, Math.round(scale * 100));
+    zoomReadoutBtn.textContent = `${pct}%`;
+    const isAtActual = Math.abs(scale - 1) < 0.015 && mode === "custom";
+    actualBtn.setAttribute("aria-pressed", String(isAtActual));
+    zoomOutBtn.disabled = scale <= minAllowedScale() + 0.002;
+    zoomInBtn.disabled = scale >= maxAllowedScale() - 0.01;
+    const isDefault =
+      mode === "fit" &&
+      Math.abs(scale - fitScale) < 0.005 &&
+      quarterTurns % 4 === 0 &&
+      flipX === 1 &&
+      Math.abs(panX) < 0.5 &&
+      Math.abs(panY) < 0.5;
+    resetBtn.disabled = isDefault;
+    viewport.classList.toggle("is-pannable", canPanAtCurrentScale());
+  }
+
+  function applyTransform(animate = false) {
+    if (!loaded) return;
+    if (animate) {
+      clearTimeout(animTimer);
+      img.classList.add("is-animating");
+      animTimer = setTimeout(() => img.classList.remove("is-animating"), 220);
+    } else {
+      img.classList.remove("is-animating");
+    }
+    const clamped = clampPan(panX, panY, scale);
+    panX = clamped.x;
+    panY = clamped.y;
+    const deg = quarterTurns * 90;
+    img.style.transform = `translate3d(calc(-50% + ${panX.toFixed(2)}px), calc(-50% + ${panY.toFixed(2)}px), 0) rotate(${deg}deg) scale(${(scale * flipX).toFixed(5)}, ${scale.toFixed(5)})`;
+    syncToolbarState();
+  }
+
+  function zoomAroundPoint(targetScale, clientX, clientY, animate = false) {
+    if (!loaded) return;
+    const clampedScale = Math.max(minAllowedScale(), Math.min(maxAllowedScale(), targetScale));
+    const box = stageAvailableBox();
+    const cx = clientX - box.centerX;
+    const cy = clientY - box.centerY;
+    const ratio = clampedScale / (scale || 1);
+    panX = cx - (cx - panX) * ratio;
+    panY = cy - (cy - panY) * ratio;
+    scale = clampedScale;
+    mode = Math.abs(scale - fitScale) < 0.006 && Math.abs(panX) < 1 && Math.abs(panY) < 1 ? "fit" : "custom";
+    applyTransform(animate);
+  }
+
+  function stepZoom(factor, animate = true) {
+    if (!loaded) return;
+    const box = stageAvailableBox();
+    let next = scale * factor;
+    if (Math.abs(next - 1) < 0.04) next = 1;
+    else if (Math.abs(next - fitScale) < fitScale * 0.04) next = fitScale;
+    zoomAroundPoint(next, box.centerX, box.centerY, animate);
+  }
+
+  function toggleActualOrFit(animate = true) {
+    if (!loaded) return;
+    const box = stageAvailableBox();
+    if (Math.abs(scale - 1) > 0.015) {
+      zoomAroundPoint(1, box.centerX, box.centerY, animate);
+      mode = "custom";
+      syncToolbarState();
+    } else {
+      fitScale = computeFitScale();
+      scale = fitScale;
+      panX = 0;
+      panY = 0;
+      mode = "fit";
+      applyTransform(animate);
+    }
+  }
+
+  function rotateBy(deltaTurns) {
+    if (!loaded) return;
+    quarterTurns += deltaTurns;
+    fitScale = computeFitScale();
+    if (mode === "fit") {
+      scale = fitScale;
+      panX = 0;
+      panY = 0;
+    }
+    applyTransform(true);
+  }
+
+  function resetAll(animate = true) {
+    if (!loaded) return;
+    // Normalize quarterTurns to nearest multiple of 4 so animation takes shortest angle (<= 180 deg)
+    const mod = ((quarterTurns % 4) + 4) % 4;
+    if (mod === 1) quarterTurns -= 1;
+    else if (mod === 2) quarterTurns -= 2;
+    else if (mod === 3) quarterTurns += 1;
+    flipX = 1;
+    flipBtn.setAttribute("aria-pressed", "false");
+    fitScale = computeFitScale();
+    scale = fitScale;
+    panX = 0;
+    panY = 0;
+    mode = "fit";
+    applyTransform(animate);
+  }
+
+  // Wheel & trackpad pinch zoom
+  viewport.addEventListener("wheel", (event) => {
+    if (!loaded) return;
+    event.preventDefault();
+    const delta = event.deltaMode === 1 ? event.deltaY * 18 : (event.deltaMode === 2 ? event.deltaY * 120 : event.deltaY);
+    const factor = Math.exp(-delta * (event.ctrlKey ? 0.006 : 0.002));
+    zoomAroundPoint(scale * factor, event.clientX, event.clientY, false);
+  }, { passive: false });
+
+  // Double-click toggle between Fit and zoomed-in detail at cursor
+  viewport.addEventListener("dblclick", (event) => {
+    if (!loaded || event.target.closest(".media-image-toolbar")) return;
+    event.preventDefault();
+    if (scale <= fitScale * 1.08) {
+      const target = Math.max(1, fitScale * 2.25);
+      zoomAroundPoint(target, event.clientX, event.clientY, true);
+    } else {
+      fitScale = computeFitScale();
+      scale = fitScale;
+      panX = 0;
+      panY = 0;
+      mode = "fit";
+      applyTransform(true);
+    }
+  });
+
+  // Multi-pointer pan + 2-finger touch pinch
+  const activePointers = new Map();
+  let lastPinchDist = 0;
+  let lastPinchMid = null;
+
+  function pointerDistanceAndMid() {
+    const pts = [...activePointers.values()];
+    if (pts.length < 2) return null;
+    const dx = pts[1].x - pts[0].x;
+    const dy = pts[1].y - pts[0].y;
+    return {
+      dist: Math.hypot(dx, dy),
+      midX: (pts[0].x + pts[1].x) / 2,
+      midY: (pts[0].y + pts[1].y) / 2
+    };
+  }
+
+  viewport.addEventListener("pointerdown", (event) => {
+    if (!loaded || (event.pointerType === "mouse" && event.button !== 0)) return;
+    activePointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    if (activePointers.size === 2) {
+      const info = pointerDistanceAndMid();
+      lastPinchDist = info?.dist || 0;
+      lastPinchMid = info ? { x: info.midX, y: info.midY } : null;
+      try { viewport.setPointerCapture(event.pointerId); } catch {}
+      viewport.classList.add("is-dragging");
+      return;
+    }
+    if (activePointers.size === 1 && canPanAtCurrentScale()) {
+      event.preventDefault();
+      try { viewport.setPointerCapture(event.pointerId); } catch {}
+      viewport.classList.add("is-dragging");
+    }
+  });
+
+  viewport.addEventListener("pointermove", (event) => {
+    if (!activePointers.has(event.pointerId)) return;
+    const prev = activePointers.get(event.pointerId);
+    activePointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+
+    if (activePointers.size >= 2) {
+      const info = pointerDistanceAndMid();
+      if (info && lastPinchDist > 4 && lastPinchMid) {
+        panX += info.midX - lastPinchMid.x;
+        panY += info.midY - lastPinchMid.y;
+        const factor = info.dist / lastPinchDist;
+        zoomAroundPoint(scale * factor, info.midX, info.midY, false);
+      }
+      if (info) {
+        lastPinchDist = info.dist;
+        lastPinchMid = { x: info.midX, y: info.midY };
+      }
+      return;
+    }
+
+    if (activePointers.size === 1 && viewport.classList.contains("is-dragging")) {
+      panX += event.clientX - prev.x;
+      panY += event.clientY - prev.y;
+      applyTransform(false);
+    }
+  });
+
+  function releasePointer(event) {
+    if (!activePointers.has(event.pointerId)) return;
+    activePointers.delete(event.pointerId);
+    try {
+      if (viewport.hasPointerCapture(event.pointerId)) viewport.releasePointerCapture(event.pointerId);
+    } catch {}
+    if (activePointers.size < 2) {
+      lastPinchDist = 0;
+      lastPinchMid = null;
+    }
+    if (activePointers.size === 0) {
+      viewport.classList.remove("is-dragging");
+    }
+  }
+  viewport.addEventListener("pointerup", releasePointer);
+  viewport.addEventListener("pointercancel", releasePointer);
+
+  function handleKeydown(event) {
+    if (!loaded || !root.isConnected || event.altKey || event.ctrlKey || event.metaKey) return;
+    const openDialogs = document.querySelectorAll("dialog[open]");
+    if (openDialogs.length > 0 && openDialogs[openDialogs.length - 1] !== root.closest("dialog")) return;
+    if (isTextInputTarget(event.target)) return;
+
+    if (event.key === "+" || event.key === "=") {
+      event.preventDefault();
+      stepZoom(1.25, true);
+    } else if (event.key === "-" || event.key === "_") {
+      event.preventDefault();
+      stepZoom(1 / 1.25, true);
+    } else if (event.key === "0") {
+      event.preventDefault();
+      resetAll(true);
+    } else if (event.key === "1") {
+      event.preventDefault();
+      toggleActualOrFit(true);
+    } else if (event.key === "r") {
+      event.preventDefault();
+      rotateBy(1);
+    } else if (event.key === "R") {
+      event.preventDefault();
+      rotateBy(-1);
+    }
+  }
+  document.addEventListener("keydown", handleKeydown);
+
+  const resizeObserver = typeof ResizeObserver === "function"
+    ? new ResizeObserver(() => {
+        if (!loaded) return;
+        fitScale = computeFitScale();
+        if (mode === "fit") {
+          scale = fitScale;
+          panX = 0;
+          panY = 0;
+        }
+        applyTransform(false);
+      })
+    : null;
+  resizeObserver?.observe(viewport);
+
+  img.addEventListener("load", () => {
+    naturalW = img.naturalWidth || 1;
+    naturalH = img.naturalHeight || 1;
+    img.style.width = `${naturalW}px`;
+    img.style.height = `${naturalH}px`;
+    loaded = true;
+    toolbar.hidden = false;
+    fitScale = computeFitScale();
+    scale = fitScale;
+    panX = 0;
+    panY = 0;
+    mode = "fit";
+    applyTransform(false);
+    img.classList.add("is-ready");
+    onLoad?.({ width: naturalW, height: naturalH });
+  });
+
+  img.addEventListener("error", () => {
+    onError?.();
+  });
+
+  img.src = src;
+
+  return {
+    element: root,
+    destroy() {
+      clearTimeout(animTimer);
+      resizeObserver?.disconnect();
+      document.removeEventListener("keydown", handleKeydown);
+      img.removeAttribute("src");
+    }
+  };
+}
+
+/**
+ * Custom cinema video player with buffered timeline scrubber, hover timestamp preview,
+ * +/-10s skip, playback speed menu, 90-degree aspect-fitted rotation, PiP, and Fullscreen.
+ */
+export function createVideoPlayer(src, {
+  name = "",
+  translate = (s) => s,
+  embedded = false,
+  onError = null,
+  onHotkey = null
+} = {}) {
+  const root = document.createElement("div");
+  root.className = "tcd-video-player is-paused" + (embedded ? " is-embedded" : " is-standalone");
+  root.tabIndex = -1;
+
+  const stage = document.createElement("div");
+  stage.className = "tcd-video-stage";
+
+  const video = document.createElement("video");
+  video.className = "tcd-video-el";
+  video.playsInline = true;
+  video.preload = "metadata";
+  video.controls = false;
+  if (name) video.setAttribute("aria-label", name);
+  video.volume = readSavedVolume();
+  video.muted = readSavedMuted();
+  stage.append(video);
+
+  // Top-right subtle indicator pills (rotation / playback rate)
+  const badges = document.createElement("div");
+  badges.className = "tcd-video-badges";
+  const rateBadge = document.createElement("span");
+  rateBadge.className = "tcd-video-badge";
+  rateBadge.hidden = true;
+  const rotBadge = document.createElement("span");
+  rotBadge.className = "tcd-video-badge";
+  rotBadge.hidden = true;
+  badges.append(rateBadge, rotBadge);
+
+  // Center play button & buffering spinner
+  const centerPlay = document.createElement("button");
+  centerPlay.type = "button";
+  centerPlay.className = "tcd-video-center-play";
+  centerPlay.append(makeSolidPlayIcon(24));
+  bindLocalizedTip(centerPlay, translate, "播放");
+
+  const bufferSpinner = document.createElement("div");
+  bufferSpinner.className = "tcd-video-spinner";
+  bufferSpinner.hidden = true;
+  localizeValue(bufferSpinner, () => translate("正在缓冲…"), "@aria-label");
+
+  // Bottom control bar
+  const chrome = document.createElement("div");
+  chrome.className = "tcd-video-chrome";
+
+  const timeline = document.createElement("div");
+  timeline.className = "tcd-video-timeline";
+  timeline.tabIndex = 0;
+  timeline.setAttribute("role", "slider");
+  timeline.setAttribute("aria-valuemin", "0");
+  timeline.setAttribute("aria-valuemax", "100");
+  timeline.setAttribute("aria-valuenow", "0");
+  localizeValue(timeline, () => translate("播放进度"), "@aria-label");
+
+  const track = document.createElement("div");
+  track.className = "tcd-video-track";
+  const bufferedBar = document.createElement("div");
+  bufferedBar.className = "tcd-video-buffered";
+  const playedBar = document.createElement("div");
+  playedBar.className = "tcd-video-played";
+  const thumb = document.createElement("span");
+  thumb.className = "tcd-video-thumb";
+  const hoverTime = document.createElement("span");
+  hoverTime.className = "tcd-video-hover-time";
+  hoverTime.hidden = true;
+  track.append(bufferedBar, playedBar, thumb);
+  timeline.append(track, hoverTime);
+
+  const bar = document.createElement("div");
+  bar.className = "tcd-video-bar";
+
+  const leftControls = document.createElement("div");
+  leftControls.className = "tcd-video-group";
+
+  const mkCtrlBtn = (icon, tipKey, onClick, extraClass = "") => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = ("tcd-vbtn " + extraClass).trim();
+    if (icon) btn.append(icon);
+    bindLocalizedTip(btn, translate, tipKey);
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      onClick(e);
+    });
+    return btn;
+  };
+
+  const playBtn = mkCtrlBtn(makeSolidPlayIcon(17), "播放", () => togglePlay());
+  const back10Btn = mkCtrlBtn(
+    makeSvg(["M3 12a9 9 0 1 0 3-6.7L3 8", "M3 3v5h5", "M9.5 10.5v5", "M12.5 11.5a1.5 1.5 0 0 1 3 0v2a1.5 1.5 0 0 1-3 0v-2Z"], 16),
+    "快退 10 秒",
+    () => seekBy(-10)
+  );
+  const fwd10Btn = mkCtrlBtn(
+    makeSvg(["M21 12a9 9 0 1 1-3-6.7L21 8", "M21 3v5h-5", "M9.5 10.5v5", "M12.5 11.5a1.5 1.5 0 0 1 3 0v2a1.5 1.5 0 0 1-3 0v-2Z"], 16),
+    "快进 10 秒",
+    () => seekBy(10)
+  );
+
+  const volumeWrap = document.createElement("div");
+  volumeWrap.className = "tcd-volume-wrap";
+  const muteBtn = mkCtrlBtn(volumeIconNode(video.volume, video.muted, 16), "静音", () => {
+    if (video.muted || video.volume === 0) {
+      video.muted = false;
+      if (video.volume === 0) video.volume = 0.75;
+    } else {
+      video.muted = true;
+    }
+    saveVolumePrefs(video.volume, video.muted);
+  });
+  const volSlider = document.createElement("input");
+  volSlider.type = "range";
+  volSlider.className = "tcd-volume-slider";
+  volSlider.min = "0";
+  volSlider.max = "1";
+  volSlider.step = "0.02";
+  volSlider.value = String(video.muted ? 0 : video.volume);
+  localizeValue(volSlider, () => translate("音量"), "@aria-label");
+  volSlider.addEventListener("input", () => {
+    const val = Number.parseFloat(volSlider.value);
+    video.volume = val;
+    video.muted = val === 0;
+    saveVolumePrefs(video.volume, video.muted);
+  });
+  volumeWrap.append(muteBtn, volSlider);
+
+  const timeEl = document.createElement("span");
+  timeEl.className = "tcd-video-time";
+  timeEl.textContent = "00:00 / --:--";
+
+  leftControls.append(playBtn, back10Btn, fwd10Btn, volumeWrap, timeEl);
+
+  const rightControls = document.createElement("div");
+  rightControls.className = "tcd-video-group";
+
+  let quarterTurns = 0;
+  const rotateBtn = mkCtrlBtn(
+    makeSvg(["M21 12a9 9 0 1 1-3-6.7L21 8", "M21 3v5h-5"], 15.5),
+    "旋转画面 90°",
+    () => rotateVideo(1)
+  );
+
+  // Speed selector popover
+  const speedWrap = document.createElement("div");
+  speedWrap.className = "tcd-speed-wrap";
+  const speedBtn = document.createElement("button");
+  speedBtn.type = "button";
+  speedBtn.className = "tcd-vbtn tcd-speed-btn";
+  speedBtn.textContent = "1.0×";
+  speedBtn.setAttribute("aria-haspopup", "menu");
+  speedBtn.setAttribute("aria-expanded", "false");
+  bindLocalizedTip(speedBtn, translate, "播放倍速");
+
+  const speedMenu = document.createElement("div");
+  speedMenu.className = "tcd-speed-menu";
+  speedMenu.setAttribute("role", "menu");
+  speedMenu.hidden = true;
+
+  function setPlaybackRate(rate) {
+    video.playbackRate = rate;
+    speedBtn.textContent = `${rate === 1 ? "1.0" : rate}×`;
+    rateBadge.hidden = rate === 1;
+    rateBadge.textContent = `${rate}×`;
+    for (const item of speedMenu.querySelectorAll("button")) {
+      const active = Number(item.dataset.rate) === rate;
+      item.setAttribute("aria-checked", String(active));
+      item.classList.toggle("is-active", active);
+    }
+    closeSpeedMenu();
+  }
+
+  for (const r of PLAYBACK_RATES) {
+    const opt = document.createElement("button");
+    opt.type = "button";
+    opt.setAttribute("role", "menuitemradio");
+    opt.dataset.rate = String(r);
+    opt.textContent = `${r === 1 ? "1.0" : r}×`;
+    opt.setAttribute("aria-checked", String(r === 1));
+    if (r === 1) opt.classList.add("is-active");
+    opt.addEventListener("click", (e) => {
+      e.stopPropagation();
+      setPlaybackRate(r);
+    });
+    speedMenu.append(opt);
+  }
+
+  function closeSpeedMenu() {
+    speedMenu.hidden = true;
+    speedBtn.setAttribute("aria-expanded", "false");
+  }
+
+  speedBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const nextOpen = speedMenu.hidden;
+    speedMenu.hidden = !nextOpen;
+    speedBtn.setAttribute("aria-expanded", String(nextOpen));
+    showChromeTemporarily();
+  });
+  speedWrap.append(speedBtn, speedMenu);
+
+  const pipBtn = mkCtrlBtn(
+    makeSvg([
+      { tag: "rect", x: 2, y: 4, width: 20, height: 15, rx: 2 },
+      { tag: "rect", x: 12, y: 11, width: 8, height: 6, rx: 1 }
+    ], 15.5),
+    "画中画",
+    async () => {
+      try {
+        if (document.pictureInPictureElement === video) await document.exitPictureInPicture();
+        else await video.requestPictureInPicture();
+      } catch {}
+    }
+  );
+  pipBtn.hidden = !document.pictureInPictureEnabled;
+
+  const fsEnterIcon = () => makeSvg(["M8 3H5a2 2 0 0 0-2 2v3", "M21 8V5a2 2 0 0 0-2-2h-3", "M3 16v3a2 2 0 0 0 2 2h3", "M16 21h3a2 2 0 0 0 2-2v-3"], 15.5);
+  const fsExitIcon = () => makeSvg(["M8 3v3a2 2 0 0 1-2 2H3", "M21 8h-3a2 2 0 0 1-2-2V3", "M3 16h3a2 2 0 0 1 2 2v3", "M16 21v-3a2 2 0 0 1 2-2h3"], 15.5);
+  const fsBtn = mkCtrlBtn(fsEnterIcon(), "全屏", () => toggleFullscreen());
+
+  rightControls.append(rotateBtn, speedWrap, pipBtn, fsBtn);
+  bar.append(leftControls, rightControls);
+  chrome.append(timeline, bar);
+  root.append(stage, badges, centerPlay, bufferSpinner, chrome);
+
+  let hideTimer = 0;
+  let scrubbing = false;
+
+  function showChromeTemporarily() {
+    root.classList.remove("is-idle");
+    clearTimeout(hideTimer);
+    if (!video.paused && !scrubbing && speedMenu.hidden) {
+      hideTimer = setTimeout(() => {
+        if (!video.paused && !scrubbing && speedMenu.hidden && !chrome.matches(":hover, :focus-within")) {
+          root.classList.add("is-idle");
+        }
+      }, 2400);
+    }
+  }
+
+  function applyVideoRotation() {
+    const mod = ((quarterTurns % 4) + 4) % 4;
+    rotBadge.hidden = mod === 0;
+    rotBadge.textContent = `${mod * 90}°`;
+    const deg = quarterTurns * 90;
+    if (mod % 2 === 0) {
+      video.style.transform = deg === 0 ? "" : `rotate(${deg}deg)`;
+      return;
+    }
+    const rect = stage.getBoundingClientRect();
+    const vw = video.videoWidth || 16;
+    const vh = video.videoHeight || 9;
+    if (rect.width <= 0 || rect.height <= 0) {
+      video.style.transform = `rotate(${deg}deg)`;
+      return;
+    }
+    // Unrotated <video> object-fit: contain box inside rect.width x rect.height
+    const unrotScale = Math.min(rect.width / vw, rect.height / vh);
+    const boxW = vw * unrotScale;
+    const boxH = vh * unrotScale;
+    // Scale needed so rotated (boxH x boxW) fits inside (rect.width x rect.height)
+    const targetScale = Math.min(rect.width / vh, rect.height / vw);
+    const factor = (boxW > 0 && boxH > 0) ? Math.min(rect.width / boxH, rect.height / boxW, (vw * targetScale) / boxW + 4) : 1;
+    video.style.transform = `rotate(${deg}deg) scale(${factor.toFixed(4)})`;
+  }
+
+  function rotateVideo(delta = 1) {
+    quarterTurns += delta;
+    applyVideoRotation();
+    showChromeTemporarily();
+  }
+
+  function togglePlay() {
+    if (video.paused || video.ended) {
+      void video.play().catch(() => {});
+    } else {
+      video.pause();
+    }
+  }
+
+  function seekBy(deltaSec) {
+    if (!Number.isFinite(video.duration) || video.duration <= 0) return;
+    video.currentTime = Math.max(0, Math.min(video.duration, (video.currentTime || 0) + deltaSec));
+    showChromeTemporarily();
+  }
+
+  async function toggleFullscreen() {
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      } else if (root.requestFullscreen) {
+        await root.requestFullscreen();
+      } else if (video.webkitEnterFullscreen) {
+        video.webkitEnterFullscreen();
+      }
+    } catch {}
+  }
+
+  function syncPlayState() {
+    const paused = video.paused || video.ended;
+    root.classList.toggle("is-paused", paused);
+    playBtn.replaceChildren(paused ? makeSolidPlayIcon(17) : makeSolidPauseIcon(17));
+    bindLocalizedTip(playBtn, translate, paused ? "播放" : "暂停");
+    centerPlay.hidden = !paused;
+    showChromeTemporarily();
+  }
+
+  function syncTimeAndProgress() {
+    const dur = video.duration;
+    const cur = video.currentTime || 0;
+    timeEl.textContent = `${formatMediaDuration(cur)} / ${formatMediaDuration(dur)}`;
+    if (Number.isFinite(dur) && dur > 0) {
+      const pct = Math.max(0, Math.min(100, (cur / dur) * 100));
+      playedBar.style.width = `${pct.toFixed(3)}%`;
+      thumb.style.left = `${pct.toFixed(3)}%`;
+      timeline.setAttribute("aria-valuenow", String(Math.round(pct)));
+      timeline.setAttribute("aria-valuetext", `${formatMediaDuration(cur)} / ${formatMediaDuration(dur)}`);
+
+      let bufEnd = 0;
+      for (let i = 0; i < video.buffered.length; i += 1) {
+        if (video.buffered.start(i) <= cur + 0.5 && video.buffered.end(i) > bufEnd) {
+          bufEnd = video.buffered.end(i);
+        }
+      }
+      bufferedBar.style.width = `${Math.max(0, Math.min(100, (bufEnd / dur) * 100)).toFixed(2)}%`;
+    } else {
+      playedBar.style.width = "0%";
+      thumb.style.left = "0%";
+      bufferedBar.style.width = "0%";
+    }
+  }
+
+  function syncVolumeUI() {
+    const effective = video.muted ? 0 : video.volume;
+    volSlider.value = String(effective);
+    muteBtn.replaceChildren(volumeIconNode(video.volume, video.muted, 16));
+    bindLocalizedTip(muteBtn, translate, video.muted || video.volume === 0 ? "取消静音" : "静音");
+  }
+
+  video.addEventListener("play", syncPlayState);
+  video.addEventListener("pause", syncPlayState);
+  video.addEventListener("ended", syncPlayState);
+  video.addEventListener("loadedmetadata", () => {
+    syncTimeAndProgress();
+    applyVideoRotation();
+  });
+  video.addEventListener("durationchange", syncTimeAndProgress);
+  video.addEventListener("timeupdate", () => {
+    if (!scrubbing) syncTimeAndProgress();
+  });
+  video.addEventListener("progress", syncTimeAndProgress);
+  video.addEventListener("volumechange", syncVolumeUI);
+  video.addEventListener("waiting", () => { bufferSpinner.hidden = false; });
+  video.addEventListener("playing", () => { bufferSpinner.hidden = true; });
+  video.addEventListener("canplay", () => { bufferSpinner.hidden = true; });
+  video.addEventListener("seeking", () => { bufferSpinner.hidden = false; });
+  video.addEventListener("seeked", () => { bufferSpinner.hidden = true; });
+  video.addEventListener("error", () => {
+    bufferSpinner.hidden = true;
+    onError?.();
+  });
+
+  // Stage click / double-click
+  centerPlay.addEventListener("click", (e) => {
+    e.stopPropagation();
+    togglePlay();
+  });
+  stage.addEventListener("click", () => {
+    if (!speedMenu.hidden) {
+      closeSpeedMenu();
+      return;
+    }
+    togglePlay();
+  });
+  stage.addEventListener("dblclick", (e) => {
+    e.preventDefault();
+    void toggleFullscreen();
+  });
+
+  root.addEventListener("pointermove", showChromeTemporarily);
+  root.addEventListener("pointerleave", () => {
+    if (!video.paused && !scrubbing && speedMenu.hidden) {
+      clearTimeout(hideTimer);
+      root.classList.add("is-idle");
+    }
+  });
+
+  // Scrubber pointer interactions
+  function ratioFromClientX(clientX) {
+    const rect = timeline.getBoundingClientRect();
+    if (rect.width <= 0) return 0;
+    return Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+  }
+
+  function updateHoverTimestamp(clientX) {
+    if (!Number.isFinite(video.duration) || video.duration <= 0) {
+      hoverTime.hidden = true;
+      return;
+    }
+    const ratio = ratioFromClientX(clientX);
+    hoverTime.textContent = formatMediaDuration(ratio * video.duration);
+    hoverTime.style.left = `${(ratio * 100).toFixed(2)}%`;
+    hoverTime.hidden = false;
+  }
+
+  timeline.addEventListener("pointermove", (e) => {
+    updateHoverTimestamp(e.clientX);
+    if (scrubbing && Number.isFinite(video.duration) && video.duration > 0) {
+      const ratio = ratioFromClientX(e.clientX);
+      playedBar.style.width = `${(ratio * 100).toFixed(3)}%`;
+      thumb.style.left = `${(ratio * 100).toFixed(3)}%`;
+      video.currentTime = ratio * video.duration;
+      timeEl.textContent = `${formatMediaDuration(video.currentTime)} / ${formatMediaDuration(video.duration)}`;
+    }
+  });
+  timeline.addEventListener("pointerleave", () => {
+    if (!scrubbing) hoverTime.hidden = true;
+  });
+  timeline.addEventListener("pointerdown", (e) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    if (!Number.isFinite(video.duration) || video.duration <= 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    scrubbing = true;
+    root.classList.add("is-scrubbing");
+    try { timeline.setPointerCapture(e.pointerId); } catch {}
+    const ratio = ratioFromClientX(e.clientX);
+    video.currentTime = ratio * video.duration;
+    syncTimeAndProgress();
+    updateHoverTimestamp(e.clientX);
+  });
+  const endScrub = (e) => {
+    if (!scrubbing) return;
+    scrubbing = false;
+    root.classList.remove("is-scrubbing");
+    hoverTime.hidden = true;
+    try {
+      if (timeline.hasPointerCapture(e.pointerId)) timeline.releasePointerCapture(e.pointerId);
+    } catch {}
+    showChromeTemporarily();
+  };
+  timeline.addEventListener("pointerup", endScrub);
+  timeline.addEventListener("pointercancel", endScrub);
+
+  const onDocClick = (e) => {
+    if (!speedMenu.hidden && !speedWrap.contains(e.target)) closeSpeedMenu();
+  };
+  document.addEventListener("pointerdown", onDocClick);
+
+  const onFullscreenChange = () => {
+    const isFs = document.fullscreenElement === root;
+    root.classList.toggle("is-fullscreen", isFs);
+    fsBtn.replaceChildren(isFs ? fsExitIcon() : fsEnterIcon());
+    bindLocalizedTip(fsBtn, translate, isFs ? "退出全屏" : "全屏");
+    applyVideoRotation();
+  };
+  document.addEventListener("fullscreenchange", onFullscreenChange);
+
+  const onKeydown = (e) => {
+    if (!root.isConnected || e.defaultPrevented || e.isComposing || e.altKey || e.ctrlKey || e.metaKey) return;
+    if (isTextInputTarget(e.target)) return;
+    if (e.key === "Escape") {
+      if (!speedMenu.hidden) {
+        e.preventDefault();
+        e.stopPropagation();
+        closeSpeedMenu();
+        return;
+      }
+      if (embedded && onHotkey) {
+        e.preventDefault();
+        onHotkey("Escape");
+      }
+      return;
+    }
+    if (e.key === " " || e.key.toLowerCase() === "k") {
+      if (e.target?.closest?.("button") && e.key === " ") return;
+      e.preventDefault();
+      togglePlay();
+    } else if (e.key.toLowerCase() === "m") {
+      e.preventDefault();
+      muteBtn.click();
+    } else if (e.key.toLowerCase() === "f") {
+      e.preventDefault();
+      void toggleFullscreen();
+    } else if (e.key.toLowerCase() === "r") {
+      e.preventDefault();
+      rotateVideo(e.shiftKey ? -1 : 1);
+    } else if (e.key.toLowerCase() === "j" || (e.key === "ArrowLeft" && e.shiftKey)) {
+      e.preventDefault();
+      seekBy(-10);
+    } else if (e.key.toLowerCase() === "l" || (e.key === "ArrowRight" && e.shiftKey)) {
+      e.preventDefault();
+      seekBy(10);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      video.muted = false;
+      video.volume = Math.min(1, video.volume + 0.05);
+      saveVolumePrefs(video.volume, video.muted);
+      showChromeTemporarily();
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      video.volume = Math.max(0, video.volume - 0.05);
+      if (video.volume === 0) video.muted = true;
+      saveVolumePrefs(video.volume, video.muted);
+      showChromeTemporarily();
+    } else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+      const playingOrTimeline = !video.paused || document.activeElement === timeline;
+      if (!embedded || playingOrTimeline) {
+        e.preventDefault();
+        e.stopPropagation();
+        seekBy(e.key === "ArrowLeft" ? -5 : 5);
+      } else if (embedded && onHotkey) {
+        e.preventDefault();
+        e.stopPropagation();
+        onHotkey(e.key);
+      }
+    }
+  };
+  document.addEventListener("keydown", onKeydown, true);
+
+  const ro = typeof ResizeObserver === "function"
+    ? new ResizeObserver(() => applyVideoRotation())
+    : null;
+  ro?.observe(stage);
+
+  video.src = src;
+
+  return {
+    element: root,
+    video,
+    destroy() {
+      clearTimeout(hideTimer);
+      ro?.disconnect();
+      document.removeEventListener("pointerdown", onDocClick);
+      document.removeEventListener("fullscreenchange", onFullscreenChange);
+      document.removeEventListener("keydown", onKeydown, true);
+      video.pause();
+      video.removeAttribute("src");
+      video.load();
+    }
+  };
+}
+
+function buildSeededWaveform(seedText, barCount = 52) {
+  let h = 2166136261 >>> 0;
+  const str = String(seedText || "audio");
+  for (let i = 0; i < str.length; i += 1) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  const bars = new Float32Array(barCount);
+  for (let i = 0; i < barCount; i += 1) {
+    h ^= h << 13;
+    h ^= h >>> 17;
+    h ^= h << 5;
+    const rand = ((h >>> 0) % 1000) / 1000;
+    const arch = Math.sin(((i + 0.5) / barCount) * Math.PI);
+    const phrase = 0.5 + 0.5 * Math.sin(i * 0.55 + (h % 7));
+    bars[i] = Math.max(0.18, Math.min(0.96, 0.22 + 0.42 * rand + 0.22 * arch + 0.14 * phrase));
+  }
+  return bars;
+}
+
+function isVoiceRecordingName(name = "") {
+  return /\.(opus|ogg|m4a|wav|weba|amr)$/i.test(name) || /voice|record|memo|录音|语音|会议/i.test(name);
+}
+
+/**
+ * Daylight "Mineral Studio Deck" audio & voice player with 52-bar interactive waveform
+ * canvas scrubber (modulated live by Web Audio AnalyserNode when playing), -10s/+15s skip,
+ * loop toggle, playback rate (0.75x-2.0x), and volume persistence.
+ */
+export function createAudioPlayer(src, {
+  name = "",
+  downloadUrl = "",
+  translate = (s) => s,
+  embedded = false,
+  onError = null,
+  onHotkey = null
+} = {}) {
+  const root = document.createElement("div");
+  root.className = "tcd-audio-deck" + (embedded ? " is-embedded" : " is-standalone");
+
+  const audio = document.createElement("audio");
+  audio.preload = "metadata";
+  audio.volume = readSavedVolume();
+  audio.muted = readSavedMuted();
+
+  const isVoice = isVoiceRecordingName(name);
+  const extMatch = /\.([a-z0-9]{2,5})$/i.exec(name || "");
+  const extUpper = extMatch ? extMatch[1].toUpperCase() : "AUDIO";
+
+  // Header: Emblem + Title + Format/Duration Pill
+  const head = document.createElement("div");
+  head.className = "tcd-audio-head";
+
+  const emblem = document.createElement("div");
+  emblem.className = "tcd-audio-emblem";
+  emblem.append(
+    isVoice
+      ? makeSvg([
+          { tag: "rect", x: 9, y: 2, width: 6, height: 12, rx: 3 },
+          "M5 10a7 7 0 0 0 14 0",
+          "M12 17v4",
+          "M8 21h8"
+        ], 20)
+      : makeSvg([
+          "M9 18V5l12-2v13",
+          { tag: "circle", cx: 6, cy: 18, r: 3 },
+          { tag: "circle", cx: 18, cy: 16, r: 3 }
+        ], 20)
+  );
+
+  const meta = document.createElement("div");
+  meta.className = "tcd-audio-meta";
+  const titleEl = document.createElement("strong");
+  titleEl.className = "tcd-audio-title";
+  titleEl.textContent = name || translate("音频");
+  titleEl.title = name || "";
+  const subEl = document.createElement("span");
+  subEl.className = "tcd-audio-sub";
+  localizeValue(subEl, () => `${extUpper} · ${translate(isVoice ? "语音与录音" : "音频回放")}`);
+  meta.append(titleEl, subEl);
+  head.append(emblem, meta);
+
+  // Waveform Well
+  const waveWell = document.createElement("div");
+  waveWell.className = "tcd-audio-wave-well";
+
+  const waveStage = document.createElement("div");
+  waveStage.className = "tcd-audio-wave-stage";
+  waveStage.tabIndex = 0;
+  waveStage.setAttribute("role", "slider");
+  waveStage.setAttribute("aria-valuemin", "0");
+  waveStage.setAttribute("aria-valuemax", "100");
+  waveStage.setAttribute("aria-valuenow", "0");
+  localizeValue(waveStage, () => translate("播放进度"), "@aria-label");
+
+  const canvas = document.createElement("canvas");
+  canvas.className = "tcd-audio-canvas";
+  const hoverBadge = document.createElement("span");
+  hoverBadge.className = "tcd-audio-hover-time";
+  hoverBadge.hidden = true;
+  waveStage.append(canvas, hoverBadge);
+
+  const timeRow = document.createElement("div");
+  timeRow.className = "tcd-audio-times";
+  const curTimeEl = document.createElement("span");
+  curTimeEl.className = "tcd-audio-cur";
+  curTimeEl.textContent = "00:00";
+  const totalTimeEl = document.createElement("span");
+  totalTimeEl.className = "tcd-audio-dur";
+  totalTimeEl.textContent = "--:--";
+  timeRow.append(curTimeEl, totalTimeEl);
+  waveWell.append(waveStage, timeRow);
+
+  // Transport Row
+  const transport = document.createElement("div");
+  transport.className = "tcd-audio-transport";
+
+  const mkDeckBtn = (icon, tipKey, onClick, cls = "") => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = ("tcd-abtn " + cls).trim();
+    if (icon) btn.append(icon);
+    bindLocalizedTip(btn, translate, tipKey);
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      onClick(e);
+    });
+    return btn;
+  };
+
+  const loopBtn = mkDeckBtn(
+    makeSvg(["m17 2 4 4-4 4", "M3 11v-1a4 4 0 0 1 4-4h14", "m7 22-4-4 4-4", "M21 13v1a4 4 0 0 1-4 4H3"], 15.5),
+    "循环播放",
+    () => {
+      audio.loop = !audio.loop;
+      loopBtn.setAttribute("aria-pressed", String(audio.loop));
+    }
+  );
+  loopBtn.setAttribute("aria-pressed", "false");
+
+  const back10Btn = mkDeckBtn(
+    makeSvg(["M3 12a9 9 0 1 0 3-6.7L3 8", "M3 3v5h5"], 16.5),
+    "快退 10 秒",
+    () => seekBy(-10),
+    "tcd-abtn-skip"
+  );
+  const backLabel = document.createElement("small");
+  backLabel.textContent = "10";
+  back10Btn.append(backLabel);
+
+  const playBtn = mkDeckBtn(makeSolidPlayIcon(20), "播放", () => togglePlay(), "tcd-abtn-play");
+
+  const fwd15Btn = mkDeckBtn(
+    makeSvg(["M21 12a9 9 0 1 1-3-6.7L21 8", "M21 3v5h-5"], 16.5),
+    "快进 15 秒",
+    () => seekBy(15),
+    "tcd-abtn-skip"
+  );
+  const fwdLabel = document.createElement("small");
+  fwdLabel.textContent = "15";
+  fwd15Btn.append(fwdLabel);
+
+  const audioRates = [0.75, 1, 1.25, 1.5, 2];
+  const speedBtn = document.createElement("button");
+  speedBtn.type = "button";
+  speedBtn.className = "tcd-abtn tcd-abtn-rate";
+  speedBtn.textContent = "1.0×";
+  bindLocalizedTip(speedBtn, translate, "播放倍速");
+  speedBtn.addEventListener("click", () => {
+    const idx = audioRates.indexOf(audio.playbackRate);
+    const next = audioRates[(idx + 1) % audioRates.length];
+    audio.playbackRate = next;
+    speedBtn.textContent = `${next === 1 ? "1.0" : next}×`;
+    speedBtn.classList.toggle("is-boosted", next !== 1);
+  });
+
+  transport.append(loopBtn, back10Btn, playBtn, fwd15Btn, speedBtn);
+
+  // Utility Footer Row (Volume + optional Standalone Download)
+  const foot = document.createElement("div");
+  foot.className = "tcd-audio-foot";
+
+  const volGroup = document.createElement("div");
+  volGroup.className = "tcd-audio-vol";
+  const muteBtn = mkDeckBtn(volumeIconNode(audio.volume, audio.muted, 15.5), "静音", () => {
+    if (audio.muted || audio.volume === 0) {
+      audio.muted = false;
+      if (audio.volume === 0) audio.volume = 0.75;
+    } else {
+      audio.muted = true;
+    }
+    saveVolumePrefs(audio.volume, audio.muted);
+  }, "tcd-abtn-ghost");
+  const volSlider = document.createElement("input");
+  volSlider.type = "range";
+  volSlider.className = "tcd-audio-vol-slider";
+  volSlider.min = "0";
+  volSlider.max = "1";
+  volSlider.step = "0.02";
+  volSlider.value = String(audio.muted ? 0 : audio.volume);
+  localizeValue(volSlider, () => translate("音量"), "@aria-label");
+  volSlider.addEventListener("input", () => {
+    const val = Number.parseFloat(volSlider.value);
+    audio.volume = val;
+    audio.muted = val === 0;
+    saveVolumePrefs(audio.volume, audio.muted);
+  });
+  volGroup.append(muteBtn, volSlider);
+  foot.append(volGroup);
+
+  if (!embedded && downloadUrl) {
+    const dlLink = document.createElement("a");
+    dlLink.className = "tcd-audio-dl";
+    dlLink.href = downloadUrl;
+    dlLink.download = name || "audio";
+    dlLink.append(makeSvg(["M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4", "m7 10 5 5 5-5", "M12 15V3"], 14.5));
+    const dlText = document.createElement("span");
+    localizeValue(dlText, () => translate("下载原文件"));
+    dlLink.append(dlText);
+    foot.append(dlLink);
+  }
+
+  root.append(head, waveWell, transport, foot);
+
+  const barCount = 52;
+  const baseBars = buildSeededWaveform(name, barCount);
+  const liveBars = new Float32Array(baseBars);
+  let hoverRatio = -1;
+  let scrubbing = false;
+  let scrubRatio = 0;
+  let rafId = 0;
+  let audioCtx = null;
+  let analyser = null;
+  let freqBins = null;
+  let webAudioTried = false;
+
+  function ensureWebAudio() {
+    if (webAudioTried) return;
+    webAudioTried = true;
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return;
+      audioCtx = new Ctx();
+      const source = audioCtx.createMediaElementSource(audio);
+      analyser = audioCtx.createAnalyser();
+      analyser.fftSize = 128;
+      analyser.smoothingTimeConstant = 0.78;
+      source.connect(analyser);
+      analyser.connect(audioCtx.destination);
+      freqBins = new Uint8Array(analyser.frequencyBinCount);
+    } catch {
+      // Fall back cleanly to deterministic envelope without affecting audio output
+      analyser = null;
+      if (audioCtx) {
+        audioCtx.close().catch(() => {});
+        audioCtx = null;
+      }
+    }
+  }
+
+  function drawWaveform() {
+    const rect = waveStage.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const dpr = Math.min(2.5, window.devicePixelRatio || 1);
+    const pxW = Math.round(rect.width * dpr);
+    const pxH = Math.round(rect.height * dpr);
+    if (canvas.width !== pxW || canvas.height !== pxH) {
+      canvas.width = pxW;
+      canvas.height = pxH;
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.clearRect(0, 0, pxW, pxH);
+
+    const dur = audio.duration;
+    const cur = audio.currentTime || 0;
+    const playedRatio = scrubbing
+      ? scrubRatio
+      : (Number.isFinite(dur) && dur > 0 ? Math.max(0, Math.min(1, cur / dur)) : 0);
+
+    let bufRatio = 0;
+    if (Number.isFinite(dur) && dur > 0) {
+      for (let i = 0; i < audio.buffered.length; i += 1) {
+        if (audio.buffered.start(i) <= cur + 0.5 && audio.buffered.end(i) / dur > bufRatio) {
+          bufRatio = Math.min(1, audio.buffered.end(i) / dur);
+        }
+      }
+    }
+
+    if (analyser && !audio.paused && !audio.muted && freqBins) {
+      analyser.getByteFrequencyData(freqBins);
+      for (let i = 0; i < barCount; i += 1) {
+        const binIdx = Math.min(freqBins.length - 1, Math.floor((i / barCount) * (freqBins.length * 0.72)));
+        const energy = freqBins[binIdx] / 255;
+        const target = Math.max(0.16, Math.min(0.98, baseBars[i] * 0.58 + energy * 0.56));
+        liveBars[i] = liveBars[i] * 0.62 + target * 0.38;
+      }
+    } else {
+      for (let i = 0; i < barCount; i += 1) {
+        liveBars[i] = liveBars[i] * 0.84 + baseBars[i] * 0.16;
+      }
+    }
+
+    const gap = 3 * dpr;
+    const totalGaps = (barCount - 1) * gap;
+    const barW = Math.max(2 * dpr, (pxW - totalGaps) / barCount);
+    const midY = pxH / 2;
+    const maxBarH = pxH - 8 * dpr;
+    const radius = Math.min(barW / 2, 3 * dpr);
+
+    for (let i = 0; i < barCount; i += 1) {
+      const barCenterRatio = (i + 0.5) / barCount;
+      const h = Math.max(5 * dpr, liveBars[i] * maxBarH);
+      const x = i * (barW + gap);
+      const y = midY - h / 2;
+
+      if (barCenterRatio <= playedRatio) {
+        ctx.fillStyle = "#244cc8";
+      } else if (hoverRatio >= 0 && barCenterRatio <= hoverRatio) {
+        ctx.fillStyle = "#8ca6f5";
+      } else if (barCenterRatio <= bufRatio) {
+        ctx.fillStyle = "#cbd5e1";
+      } else {
+        ctx.fillStyle = "#e4e4e7";
+      }
+
+      ctx.beginPath();
+      if (typeof ctx.roundRect === "function") {
+        ctx.roundRect(x, y, barW, h, radius);
+      } else {
+        ctx.rect(x, y, barW, h);
+      }
+      ctx.fill();
+    }
+  }
+
+  function tickVisualizer() {
+    drawWaveform();
+    if (!audio.paused && !audio.ended) {
+      rafId = requestAnimationFrame(tickVisualizer);
+    } else {
+      rafId = 0;
+    }
+  }
+
+  function togglePlay() {
+    if (audio.paused || audio.ended) {
+      ensureWebAudio();
+      if (audioCtx?.state === "suspended") audioCtx.resume().catch(() => {});
+      void audio.play().catch(() => {});
+    } else {
+      audio.pause();
+    }
+  }
+
+  function seekBy(deltaSec) {
+    if (!Number.isFinite(audio.duration) || audio.duration <= 0) return;
+    audio.currentTime = Math.max(0, Math.min(audio.duration, (audio.currentTime || 0) + deltaSec));
+    syncTimeUI();
+    drawWaveform();
+  }
+
+  function syncPlayUI() {
+    const paused = audio.paused || audio.ended;
+    root.classList.toggle("is-playing", !paused);
+    playBtn.replaceChildren(paused ? makeSolidPlayIcon(20) : makeSolidPauseIcon(20));
+    bindLocalizedTip(playBtn, translate, paused ? "播放" : "暂停");
+    cancelAnimationFrame(rafId);
+    if (!paused) {
+      rafId = requestAnimationFrame(tickVisualizer);
+    } else {
+      drawWaveform();
+    }
+  }
+
+  function syncTimeUI() {
+    const dur = audio.duration;
+    const cur = scrubbing && Number.isFinite(dur) ? scrubRatio * dur : (audio.currentTime || 0);
+    curTimeEl.textContent = formatMediaDuration(cur);
+    totalTimeEl.textContent = formatMediaDuration(dur);
+    if (Number.isFinite(dur) && dur > 0) {
+      const pct = Math.round((cur / dur) * 100);
+      waveStage.setAttribute("aria-valuenow", String(Math.max(0, Math.min(100, pct))));
+      waveStage.setAttribute("aria-valuetext", `${formatMediaDuration(cur)} / ${formatMediaDuration(dur)}`);
+    }
+  }
+
+  function syncVolumeUI() {
+    volSlider.value = String(audio.muted ? 0 : audio.volume);
+    muteBtn.replaceChildren(volumeIconNode(audio.volume, audio.muted, 15.5));
+    bindLocalizedTip(muteBtn, translate, audio.muted || audio.volume === 0 ? "取消静音" : "静音");
+  }
+
+  audio.addEventListener("play", syncPlayUI);
+  audio.addEventListener("pause", syncPlayUI);
+  audio.addEventListener("ended", syncPlayUI);
+  audio.addEventListener("loadedmetadata", () => {
+    syncTimeUI();
+    drawWaveform();
+  });
+  audio.addEventListener("durationchange", syncTimeUI);
+  audio.addEventListener("timeupdate", () => {
+    if (!scrubbing) {
+      syncTimeUI();
+      if (!rafId) drawWaveform();
+    }
+  });
+  audio.addEventListener("progress", () => {
+    if (!rafId) drawWaveform();
+  });
+  audio.addEventListener("volumechange", syncVolumeUI);
+  audio.addEventListener("error", () => {
+    onError?.();
+  });
+
+  function waveRatioFromX(clientX) {
+    const rect = waveStage.getBoundingClientRect();
+    if (rect.width <= 0) return 0;
+    return Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+  }
+
+  function updateWaveHover(clientX) {
+    hoverRatio = waveRatioFromX(clientX);
+    if (Number.isFinite(audio.duration) && audio.duration > 0) {
+      hoverBadge.textContent = formatMediaDuration(hoverRatio * audio.duration);
+      hoverBadge.style.left = `${(hoverRatio * 100).toFixed(2)}%`;
+      hoverBadge.hidden = false;
+    }
+    if (!rafId) drawWaveform();
+  }
+
+  waveStage.addEventListener("pointermove", (e) => {
+    updateWaveHover(e.clientX);
+    if (scrubbing && Number.isFinite(audio.duration) && audio.duration > 0) {
+      scrubRatio = hoverRatio;
+      audio.currentTime = scrubRatio * audio.duration;
+      syncTimeUI();
+      if (!rafId) drawWaveform();
+    }
+  });
+  waveStage.addEventListener("pointerleave", () => {
+    hoverRatio = -1;
+    if (!scrubbing) hoverBadge.hidden = true;
+    if (!rafId) drawWaveform();
+  });
+  waveStage.addEventListener("pointerdown", (e) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    if (!Number.isFinite(audio.duration) || audio.duration <= 0) return;
+    e.preventDefault();
+    scrubbing = true;
+    scrubRatio = waveRatioFromX(e.clientX);
+    try { waveStage.setPointerCapture(e.pointerId); } catch {}
+    audio.currentTime = scrubRatio * audio.duration;
+    syncTimeUI();
+    updateWaveHover(e.clientX);
+  });
+  const finishWaveScrub = (e) => {
+    if (!scrubbing) return;
+    scrubbing = false;
+    hoverBadge.hidden = true;
+    try {
+      if (waveStage.hasPointerCapture(e.pointerId)) waveStage.releasePointerCapture(e.pointerId);
+    } catch {}
+    if (!rafId) drawWaveform();
+  };
+  waveStage.addEventListener("pointerup", finishWaveScrub);
+  waveStage.addEventListener("pointercancel", finishWaveScrub);
+
+  const onKeydown = (e) => {
+    if (!root.isConnected || e.defaultPrevented || e.isComposing || e.altKey || e.ctrlKey || e.metaKey) return;
+    if (isTextInputTarget(e.target)) return;
+    if (e.key === "Escape") {
+      if (embedded && onHotkey) {
+        e.preventDefault();
+        onHotkey("Escape");
+      }
+      return;
+    }
+    if (e.key === " " || e.key.toLowerCase() === "k") {
+      if (e.target?.closest?.("button, a") && e.key === " ") return;
+      e.preventDefault();
+      togglePlay();
+    } else if (e.key.toLowerCase() === "m") {
+      e.preventDefault();
+      muteBtn.click();
+    } else if (e.key.toLowerCase() === "j" || (e.key === "ArrowLeft" && e.shiftKey)) {
+      e.preventDefault();
+      seekBy(-10);
+    } else if (e.key.toLowerCase() === "l" || (e.key === "ArrowRight" && e.shiftKey)) {
+      e.preventDefault();
+      seekBy(15);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      audio.muted = false;
+      audio.volume = Math.min(1, audio.volume + 0.05);
+      saveVolumePrefs(audio.volume, audio.muted);
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      audio.volume = Math.max(0, audio.volume - 0.05);
+      if (audio.volume === 0) audio.muted = true;
+      saveVolumePrefs(audio.volume, audio.muted);
+    } else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+      const playingOrWave = !audio.paused || document.activeElement === waveStage;
+      if (!embedded || playingOrWave) {
+        e.preventDefault();
+        e.stopPropagation();
+        seekBy(e.key === "ArrowLeft" ? -5 : 5);
+      } else if (embedded && onHotkey) {
+        e.preventDefault();
+        e.stopPropagation();
+        onHotkey(e.key);
+      }
+    }
+  };
+  document.addEventListener("keydown", onKeydown, true);
+
+  const ro = typeof ResizeObserver === "function"
+    ? new ResizeObserver(() => drawWaveform())
+    : null;
+  ro?.observe(waveStage);
+  queueMicrotask(() => drawWaveform());
+
+  audio.src = src;
+
+  return {
+    element: root,
+    audio,
+    destroy() {
+      cancelAnimationFrame(rafId);
+      ro?.disconnect();
+      document.removeEventListener("keydown", onKeydown, true);
+      audio.pause();
+      audio.removeAttribute("src");
+      audio.load();
+      if (audioCtx) {
+        audioCtx.close().catch(() => {});
+        audioCtx = null;
+      }
+    }
+  };
+}

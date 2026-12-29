@@ -1,5 +1,6 @@
 import { isRenderedDocument, isWorkbookPreview, previewType } from "./media-types.js";
 import { localizeDrive, localizeValue, translate } from "./drive-i18n.js";
+import { createAudioPlayer, createImageViewer, createVideoPlayer } from "./media-controls.js";
 
 const statusWrap = document.getElementById("preview-status-wrap");
 const status = document.getElementById("status");
@@ -7,18 +8,25 @@ const errorActions = document.getElementById("preview-error-actions");
 const frame = document.querySelector("iframe");
 localizeDrive();
 const embedded = window.parent !== window;
+
+function emitParentHotkey(key) {
+  if (embedded) {
+    window.parent.postMessage({ type: "tcd-preview-hotkey", key }, location.origin);
+  }
+}
+
 if (embedded) {
   document.addEventListener("keydown", (event) => {
     if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
     if (event.key === "Escape") {
       event.preventDefault();
-      window.parent.postMessage({ type: "tcd-preview-hotkey", key: "Escape" }, location.origin);
+      emitParentHotkey("Escape");
       return;
     }
     if ((event.key === "ArrowLeft" || event.key === "ArrowRight") && !event.shiftKey) {
       if (event.target?.closest?.("input, textarea, select, [contenteditable]:not([contenteditable='false'])")) return;
       event.preventDefault();
-      window.parent.postMessage({ type: "tcd-preview-hotkey", key: event.key }, location.origin);
+      emitParentHotkey(event.key);
     }
   });
 }
@@ -69,7 +77,45 @@ function addActionLink(container, href, labelKey, downloadName = null) {
 
 const statusIcon = document.getElementById("preview-status-icon");
 
+function setBodyMediaClass(kind = "") {
+  document.body.classList.remove("is-video-preview", "is-audio-preview", "is-image-preview");
+  if (kind) document.body.classList.add(`is-${kind}-preview`);
+}
+
+function mountRichMedia(kind, src, { name, downloadUrl, onFail }) {
+  setBodyMediaClass(kind);
+  let instance = null;
+  const handleFail = () => {
+    instance?.destroy();
+    instance?.element?.remove();
+    setBodyMediaClass("");
+    onFail();
+  };
+  if (kind === "video") {
+    instance = createVideoPlayer(src, {
+      name,
+      translate,
+      embedded,
+      onHotkey: emitParentHotkey,
+      onError: handleFail
+    });
+  } else {
+    instance = createAudioPlayer(src, {
+      name,
+      downloadUrl,
+      translate,
+      embedded,
+      onHotkey: emitParentHotkey,
+      onError: handleFail
+    });
+  }
+  showStatusContainer(false);
+  document.body.append(instance.element);
+  return instance;
+}
+
 function downloadFallback(messageKey, url, name) {
+  setBodyMediaClass("");
   status.classList.add("is-error");
   if (statusIcon) statusIcon.hidden = false;
   localizeValue(status, () => translate(messageKey));
@@ -140,20 +186,11 @@ async function loadPreview() {
     }
     const headKind = headType.split("/")[0];
     if (headKind === "video" || headKind === "audio") {
-      const player = document.createElement(headKind);
-      player.className = "shared-media-player";
-      player.controls = true;
-      player.preload = "metadata";
-      player.playsInline = true;
-      if (headKind === "video") player.classList.add("shared-video-full");
-      player.setAttribute("aria-label", headName);
-      player.addEventListener("error", () => {
-        player.hidden = true;
-        downloadFallback("浏览器无法播放此文件。", streamPath + "?download=1", headName);
+      mountRichMedia(headKind, streamPath, {
+        name: headName,
+        downloadUrl: streamPath + "?download=1",
+        onFail: () => downloadFallback("浏览器无法播放此文件。", streamPath + "?download=1", headName)
       });
-      player.src = streamPath;
-      showStatusContainer(false);
-      document.body.append(player);
       return;
     }
     if (headLen > 20 * 1024 * 1024) {
@@ -164,35 +201,30 @@ async function loadPreview() {
 
   const mediaHint = useCookieAuth ? params.get("media") : null;
   if (mediaHint === "video" || mediaHint === "audio") {
-    const player = document.createElement(mediaHint);
-    player.className = "shared-media-player";
-    player.controls = true;
-    player.preload = "metadata";
-    player.playsInline = true;
-    if (mediaHint === "video") player.classList.add("shared-video-full");
-    player.setAttribute("aria-label", translate("文件"));
-    player.addEventListener("error", async () => {
-      player.hidden = true;
-      try {
-        const probe = await fetch(path, { ...options, method: "HEAD", signal: AbortSignal.timeout(10000) });
-        if (probe.status === 401) {
-          showPreviewError(Object.assign(new Error("请登录云盘后重新打开该文件。"), { adminLink: true, homeLink: true }));
-          return;
+    const hintedName = (params.get("name") || "").trim() || translate("文件");
+    if (params.get("name")) document.title = hintedName;
+    mountRichMedia(mediaHint, path + "?preview=1", {
+      name: hintedName,
+      downloadUrl: path,
+      onFail: async () => {
+        try {
+          const probe = await fetch(path, { ...options, method: "HEAD", signal: AbortSignal.timeout(10000) });
+          if (probe.status === 401) {
+            showPreviewError(Object.assign(new Error("请登录云盘后重新打开该文件。"), { adminLink: true, homeLink: true }));
+            return;
+          }
+          if (!probe.ok) {
+            showPreviewError(Object.assign(new Error("无法打开文件，请重试。"), { homeLink: true }));
+            return;
+          }
+          const probeFile = probe.headers.get("Content-Disposition")?.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
+          const probeName = probeFile ? decodeURIComponent(probeFile) : hintedName;
+          downloadFallback("浏览器无法播放此文件。", path, probeName);
+        } catch {
+          downloadFallback("浏览器无法播放此文件。", path, hintedName);
         }
-        if (!probe.ok) {
-          showPreviewError(Object.assign(new Error("无法打开文件，请重试。"), { homeLink: true }));
-          return;
-        }
-        const probeFile = probe.headers.get("Content-Disposition")?.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
-        const probeName = probeFile ? decodeURIComponent(probeFile) : translate("文件");
-        downloadFallback("浏览器无法播放此文件。", path, probeName);
-      } catch {
-        downloadFallback("浏览器无法播放此文件。", path, translate("文件"));
       }
     });
-    player.src = path + "?preview=1";
-    showStatusContainer(false);
-    document.body.append(player);
     return;
   }
 
@@ -221,20 +253,11 @@ async function loadPreview() {
   const byteLength = Number(response.headers.get("Content-Length")) || 0;
   if ((publicAccess || useCookieAuth) && (kind === "video" || kind === "audio") && byteLength > 256 * 1024) {
     await response.body?.cancel();
-    const player = document.createElement(kind);
-    player.className = "shared-media-player";
-    player.controls = true;
-    player.preload = "metadata";
-    player.playsInline = true;
-    if (kind === "video") player.classList.add("shared-video-full");
-    player.setAttribute("aria-label", name);
-    player.addEventListener("error", () => {
-      player.hidden = true;
-      downloadFallback("浏览器无法播放此文件。", path, name);
+    mountRichMedia(kind, path + "?preview=1", {
+      name,
+      downloadUrl: path,
+      onFail: () => downloadFallback("浏览器无法播放此文件。", path, name)
     });
-    player.src = path + "?preview=1";
-    showStatusContainer(false);
-    document.body.append(player);
     return;
   }
   const blob = await response.blob();
@@ -279,29 +302,27 @@ async function loadPreview() {
   if (pdf && await blob.slice(0, 5).text() !== "%PDF-") throw Object.assign(new Error("文件内容不是有效的 PDF，请下载后检查。"), { homeLink: true });
   const previewObjectUrl = createTrackedObjectUrl();
   if (kind === "video" || kind === "audio") {
-    const player = document.createElement(kind);
-    player.className = "shared-media-player";
-    player.controls = true;
-    player.preload = "auto";
-    player.playsInline = true;
-    if (kind === "video") player.classList.add("shared-video-full");
-    player.setAttribute("aria-label", name);
-    player.addEventListener("error", () => {
-      player.hidden = true;
-      downloadFallback("浏览器无法播放此文件。", previewObjectUrl, name);
+    mountRichMedia(kind, previewObjectUrl, {
+      name,
+      downloadUrl: previewObjectUrl,
+      onFail: () => downloadFallback("浏览器无法播放此文件。", previewObjectUrl, name)
     });
-    player.src = previewObjectUrl;
-    showStatusContainer(false);
-    document.body.append(player);
     return;
   }
   if (kind === "image") {
-    const image = document.createElement("img");
-    image.className = "shared-media-player";
-    image.alt = name;
-    image.src = previewObjectUrl;
+    setBodyMediaClass("image");
+    const viewer = createImageViewer(previewObjectUrl, {
+      alt: name,
+      translate,
+      standalone: true,
+      onError: () => {
+        viewer.destroy();
+        viewer.element.remove();
+        downloadFallback("浏览器无法预览此文件，请下载后打开。", previewObjectUrl, name);
+      }
+    });
     showStatusContainer(false);
-    document.body.append(image);
+    document.body.append(viewer.element);
     return;
   }
   if (pdf && navigator.pdfViewerEnabled === false) {

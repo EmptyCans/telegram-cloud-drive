@@ -2,6 +2,7 @@ import { isClientOnlyFile, isDocumentPreview, previewType } from "./media-types.
 import { fileIcon } from "./file-icons.js";
 import { formatEntryKind, formatEntrySize } from "./entry-format.js";
 import { clearLocalizedValue, localizeValue } from "./drive-i18n.js";
+import { createImageViewer } from "./media-controls.js";
 
 const HINT_DISMISSED_KEY = "cloud-drive-preview-hints-dismissed";
 const HINT_USES_KEY = "cloud-drive-preview-shortcut-uses";
@@ -16,6 +17,7 @@ function writeStorage(key, value) {
 }
 
 export function createMediaPreview(dialog, { load, download, address, openTab, openClient = null, translate, isLocalMode = () => false, isDesktopApp = () => false }) {
+  const stage = dialog.querySelector(".media-stage");
   const title = dialog.querySelector("h2");
   const details = dialog.querySelector(".media-details");
   const counter = dialog.querySelector(".media-position");
@@ -33,6 +35,7 @@ export function createMediaPreview(dialog, { load, download, address, openTab, o
   let index = 0;
   let request;
   let url;
+  let activeCleanup = null;
   let loadTimer = 0;
   let hintHideTimer = 0;
   let keyPulseTimer = 0;
@@ -99,9 +102,22 @@ export function createMediaPreview(dialog, { load, download, address, openTab, o
     clearTimeout(loadTimer);
     loadTimer = 0;
     request?.abort();
+    if (activeCleanup) {
+      activeCleanup();
+      activeCleanup = null;
+    }
     content.replaceChildren();
+    if (stage) delete stage.dataset.kind;
     if (url) URL.revokeObjectURL(url);
     url = undefined;
+  }
+
+  function renderDetails(item, resolutionText = "") {
+    localizeValue(details, () => [
+      translate(formatEntryKind(item)),
+      Number.isFinite(item.size) ? formatEntrySize(item.size) : "",
+      resolutionText
+    ].filter(Boolean).join(" · "));
   }
 
   async function show(position) {
@@ -115,11 +131,18 @@ export function createMediaPreview(dialog, { load, download, address, openTab, o
     const desktopApp = Boolean(isDesktopApp());
     const clientOnly = !localMode && isClientOnlyFile(item);
     const largeNonMedia = localMode && Boolean(type) && !/^(audio|video)\//.test(type) && Number(item.size ?? 0) > 20 * 1024 * 1024;
+    if (stage) {
+      if (clientOnly || largeNonMedia || !type) stage.dataset.kind = "fallback";
+      else if (type.startsWith("video/")) stage.dataset.kind = "video";
+      else if (type.startsWith("audio/")) stage.dataset.kind = "audio";
+      else if (type.startsWith("image/")) stage.dataset.kind = "image";
+      else if (isDocumentPreview(type)) stage.dataset.kind = "document";
+      else stage.dataset.kind = "fallback";
+    }
     if (fileMark) fileMark.replaceChildren(fileIcon(item.name, type));
     title.textContent = item.name;
     title.title = item.name;
-    localizeValue(details, () => [translate(formatEntryKind(item)), Number.isFinite(item.size) ? formatEntrySize(item.size) : ""]
-      .filter(Boolean).join(" · "));
+    renderDetails(item);
     counter.textContent = (index + 1) + " / " + items.length;
     previous.disabled = index === 0;
     next.disabled = index === items.length - 1;
@@ -165,6 +188,8 @@ export function createMediaPreview(dialog, { load, download, address, openTab, o
       if (isDocumentPreview(type) || /^(audio|video)\//.test(type)) {
         const frame = document.createElement("iframe");
         frame.title = item.name;
+        frame.allow = "fullscreen; picture-in-picture";
+        frame.allowFullscreen = true;
         const onFrameFail = () => {
           if (controller.signal.aborted) return;
           clearTimeout(loadTimer);
@@ -186,20 +211,26 @@ export function createMediaPreview(dialog, { load, download, address, openTab, o
       }
       const blob = await load(item, type, controller.signal);
       if (controller.signal.aborted || !dialog.open) return;
-      const media = document.createElement("img");
-      media.alt = item.name;
-      media.addEventListener("load", () => {
-        if (!controller.signal.aborted) {
+      url = URL.createObjectURL(blob.slice(0, blob.size, type));
+      const viewer = createImageViewer(url, {
+        alt: item.name,
+        translate,
+        onLoad: ({ width, height }) => {
+          if (controller.signal.aborted) return;
           clearLocalizedValue(status);
           status.textContent = "";
+          if (width > 0 && height > 0) renderDetails(item, `${width} × ${height}`);
+        },
+        onError: () => {
+          if (controller.signal.aborted) return;
+          viewer.destroy();
+          activeCleanup = null;
+          content.replaceChildren();
+          localizeValue(status, () => translate("浏览器无法预览此文件，请下载后打开。"));
         }
       });
-      media.addEventListener("error", () => {
-        if (!controller.signal.aborted) localizeValue(status, () => translate("浏览器无法预览此文件，请下载后打开。"));
-      });
-      url = URL.createObjectURL(blob.slice(0, blob.size, type));
-      media.src = url;
-      content.append(media);
+      activeCleanup = () => viewer.destroy();
+      content.append(viewer.element);
     } catch (error) {
       if (!controller.signal.aborted) {
         clearLocalizedValue(status);
