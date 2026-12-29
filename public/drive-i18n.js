@@ -850,6 +850,19 @@ const messages = new Map([
   ["音频回放",["Audio playback","오디오 재생","オーディオ再生"]],
   ["已恢复至 {time}",["Resumed at {time}","{time}부터 이어서 재생","{time} から再開"]],
   ["从头播放",["Start over","처음부터","最初から再生"]],
+  ["FFmpeg 可执行文件路径",["FFmpeg executable path","FFmpeg 실행 파일 경로","FFmpeg 実行ファイルのパス"]],
+  ["未检测到系统 FFmpeg，可手动填入路径",["System FFmpeg not detected — enter a custom path","시스템 FFmpeg 미감지 — 경로 직접 입력","システム FFmpeg 未検出（パスを直接指定可能）"]],
+  ["自动探测",["Auto-detect","자동 감지","自動検出"]],
+  ["选择 FFmpeg 可执行文件",["Select FFmpeg executable","FFmpeg 실행 파일 선택","FFmpeg 実行ファイルを選択"]],
+  ["默认填入系统自动探测路径；用于本地视频封面补齐与进度条关键帧预览生成",["Pre-filled with the auto-detected system path; used for local video cover extraction and timeline keyframe previews.","시스템에서 자동 감지된 경로가 기본으로 입력되며 로컬 비디오 썸네일 및 타임라인 키프레임 미리보기 생성에 사용됩니다.","自動検出されたシステムパスが既定で入力されます。ローカル動画のサムネイル抽出とシークバーのキーフレーム生成に使用します。"]],
+  ["当前使用手动指定的 FFmpeg 路径；用于本地视频封面补齐与进度条关键帧预览",["Using your custom FFmpeg path for local video covers and timeline keyframe previews.","사용자 지정 FFmpeg 경로를 사용하여 로컬 비디오 썸네일 및 타임라인 키프레임 미리보기를 생성합니다.","手動指定された FFmpeg パスを使用して、ローカル動画のサムネイルとキーフレームプレビューを生成します。"]],
+  ["当前手动指定的 FFmpeg 路径不可用，请检查路径或点击「自动探测」",["The custom FFmpeg path is unavailable. Check the path or click Auto-detect.","지정한 FFmpeg 경로를 사용할 수 없습니다. 경로를 확인하거나 '자동 감지'를 클릭하세요.","指定された FFmpeg パスが利用できません。パスを確認するか「自動検出」をクリックしてください。"]],
+  ["默认使用系统自动探测结果；用于本地视频封面补齐与进度条关键帧预览",["Using the auto-detected system FFmpeg for local video covers and timeline keyframe previews.","자동 감지된 시스템 FFmpeg를 사용하여 로컬 비디오 썸네일 및 타임라인 키프레임 미리보기를 생성합니다.","自動検出されたシステム FFmpeg を使用して、ローカル動画のサムネイルとキーフレームプレビューを生成します。"]],
+  ["未检测到系统 FFmpeg（可安装后点击「自动探测」或手动指定路径以开启视频关键帧预览）",["System FFmpeg not detected (install it and click Auto-detect, or enter a path manually to enable keyframe previews).","시스템 FFmpeg가 감지되지 않았습니다 (설치 후 '자동 감지'를 누르거나 경로를 직접 지정해 키프레임 미리보기를 활성화하세요).","システム FFmpeg が検出されませんでした（インストール後に「自動検出」を押すか、パスを指定するとキーフレームプレビューが有効になります）。"]],
+  ["已自动探测到 FFmpeg：{path}",["Auto-detected FFmpeg: {path}","FFmpeg 자동 감지됨: {path}","FFmpeg を自動検出しました：{path}"]],
+  ["未在系统环境变量或默认目录中探测到 FFmpeg",["FFmpeg was not found in system PATH or default locations.","시스템 PATH 또는 기본 경로에서 FFmpeg를 찾지 못했습니다.","システム PATH または既定のフォルダーから FFmpeg が見つかりませんでした。"]],
+  ["指定的 FFmpeg 路径不存在或不是可执行文件",["The specified FFmpeg path does not exist or is not an executable file.","지정한 FFmpeg 경로가 존재하지 않거나 실행 파일이 아닙니다.","指定された FFmpeg パスが存在しないか、実行ファイルではありません。"]],
+  ["指定目录中未找到 ffmpeg 可执行文件",["No ffmpeg executable was found in the specified directory.","지정한 폴더에서 ffmpeg 실행 파일을 찾지 못했습니다.","指定されたフォルダー内に ffmpeg 実行ファイルが見つかりませんでした。"]],
 ]);
 
 function preferredLanguage() {

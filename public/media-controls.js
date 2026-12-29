@@ -1,4 +1,5 @@
 import { localizeValue } from "./drive-i18n.js";
+import { thumbHashToDataURL } from "./media-meta.js";
 
 const VOLUME_STORAGE_KEY = "tcd-media-volume";
 const MUTED_STORAGE_KEY = "tcd-media-muted";
@@ -698,8 +699,14 @@ export function createImageViewer(src, {
 export function createVideoPlayer(src, {
   name = "",
   mediaKey = "",
+  mediaMeta = null,
+  posterUrl = "",
+  spriteUrl = "",
+  authHeaders = null,
+  publicAccess = false,
   translate = (s) => s,
   embedded = false,
+  onMetadata = null,
   onError = null,
   onHotkey = null
 } = {}) {
@@ -718,6 +725,24 @@ export function createVideoPlayer(src, {
   if (name) video.setAttribute("aria-label", name);
   video.volume = readSavedVolume();
   video.muted = readSavedMuted();
+  const posterAbort = new AbortController();
+  let posterObjectUrl = "";
+  const thDataUrl = mediaMeta?.thumb_hash ? thumbHashToDataURL(mediaMeta.thumb_hash) : "";
+  if (thDataUrl) video.poster = thDataUrl;
+  if (posterUrl) {
+    void fetch(posterUrl, {
+      credentials: publicAccess ? "omit" : "same-origin",
+      ...(authHeaders ? { headers: authHeaders } : {}),
+      signal: posterAbort.signal,
+      priority: "low"
+    }).then((resp) => (resp.ok && resp.status !== 204 ? resp.blob() : null))
+      .then((blob) => {
+        if (!blob || blob.size === 0 || posterAbort.signal.aborted) return;
+        posterObjectUrl = URL.createObjectURL(blob);
+        video.poster = posterObjectUrl;
+      })
+      .catch(() => {});
+  }
   stage.append(video);
 
   // Top-right subtle indicator pills (rotation / playback rate)
@@ -764,11 +789,76 @@ export function createVideoPlayer(src, {
   playedBar.className = "tcd-video-played";
   const thumb = document.createElement("span");
   thumb.className = "tcd-video-thumb";
+  const hoverCard = document.createElement("div");
+  hoverCard.className = "tcd-video-hover-card";
+  hoverCard.hidden = true;
+  const hoverFrame = document.createElement("div");
+  hoverFrame.className = "tcd-video-hover-frame";
+  hoverFrame.hidden = true;
   const hoverTime = document.createElement("span");
   hoverTime.className = "tcd-video-hover-time";
-  hoverTime.hidden = true;
+  hoverCard.append(hoverFrame, hoverTime);
   track.append(bufferedBar, playedBar, thumb);
-  timeline.append(track, hoverTime);
+  timeline.append(track, hoverCard);
+
+  const spriteAbort = new AbortController();
+  let spriteObjectUrl = "";
+  let spritePollTimer = 0;
+  let spriteState = null;
+  let lastHoverClientX = null;
+
+  function loadSpriteSheet(attempt = 0) {
+    if (!spriteUrl || spriteAbort.signal.aborted) return;
+    void fetch(spriteUrl, {
+      credentials: publicAccess ? "omit" : "same-origin",
+      ...(authHeaders ? { headers: authHeaders } : {}),
+      signal: spriteAbort.signal,
+      priority: "low"
+    }).then(async (resp) => {
+      if (spriteAbort.signal.aborted) return;
+      if (resp.status === 202 && attempt < 6) {
+        const delays = [1800, 2800, 4000, 5500, 7500, 10000];
+        spritePollTimer = setTimeout(() => loadSpriteSheet(attempt + 1), delays[attempt] || 8000);
+        return;
+      }
+      if (!resp.ok || resp.status === 204) return;
+      const metaRaw = resp.headers.get("X-Sprite-Meta") || "";
+      if (!metaRaw) return;
+      let parsed;
+      try {
+        parsed = JSON.parse(metaRaw);
+      } catch {
+        return;
+      }
+      const cols = Number(parsed?.cols) || 0;
+      const rows = Number(parsed?.rows) || 0;
+      const count = Number(parsed?.count) || 0;
+      const frameW = Number(parsed?.frame_w) || 160;
+      const frameH = Number(parsed?.frame_h) || 90;
+      if (cols <= 0 || rows <= 0 || count <= 0 || frameW <= 0 || frameH <= 0) return;
+      const blob = await resp.blob();
+      if (!blob || blob.size === 0 || spriteAbort.signal.aborted) return;
+      spriteObjectUrl = URL.createObjectURL(blob);
+      const pre = new Image();
+      pre.decoding = "async";
+      pre.src = spriteObjectUrl;
+      try { await pre.decode?.(); } catch {}
+      if (spriteAbort.signal.aborted) return;
+      spriteState = { cols, rows, count, frameW, frameH };
+      hoverFrame.style.width = `${frameW}px`;
+      hoverFrame.style.height = `${frameH}px`;
+      hoverFrame.style.backgroundImage = `url("${spriteObjectUrl}")`;
+      hoverFrame.style.backgroundSize = `${cols * frameW}px ${rows * frameH}px`;
+      hoverFrame.hidden = false;
+      hoverCard.classList.add("has-sprite");
+      if (!hoverCard.hidden && lastHoverClientX !== null) {
+        updateHoverTimestamp(lastHoverClientX);
+      }
+    }).catch(() => {});
+  }
+  if (spriteUrl) {
+    loadSpriteSheet(0);
+  }
 
   const bar = document.createElement("div");
   bar.className = "tcd-video-bar";
@@ -830,7 +920,7 @@ export function createVideoPlayer(src, {
 
   const timeEl = document.createElement("span");
   timeEl.className = "tcd-video-time";
-  timeEl.textContent = "00:00 / --:--";
+  timeEl.textContent = `00:00 / ${formatMediaDuration(mediaMeta?.duration > 0 ? mediaMeta.duration : NaN)}`;
 
   leftControls.append(playBtn, back10Btn, fwd10Btn, volumeWrap, timeEl);
 
@@ -1068,7 +1158,9 @@ export function createVideoPlayer(src, {
   }
 
   function syncTimeAndProgress() {
-    const dur = video.duration;
+    const dur = Number.isFinite(video.duration) && video.duration > 0
+      ? video.duration
+      : (mediaMeta?.duration > 0 ? mediaMeta.duration : NaN);
     const cur = video.currentTime || 0;
     timeEl.textContent = `${formatMediaDuration(cur)} / ${formatMediaDuration(dur)}`;
     if (Number.isFinite(dur) && dur > 0) {
@@ -1121,6 +1213,11 @@ export function createVideoPlayer(src, {
     }
     syncTimeAndProgress();
     applyVideoRotation();
+    onMetadata?.({
+      duration: Number.isFinite(video.duration) && video.duration > 0 ? video.duration : undefined,
+      width: video.videoWidth || undefined,
+      height: video.videoHeight || undefined
+    });
   });
   video.addEventListener("durationchange", syncTimeAndProgress);
   video.addEventListener("timeupdate", () => {
@@ -1187,15 +1284,34 @@ export function createVideoPlayer(src, {
     return Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
   }
 
+  function effectiveVideoDuration() {
+    if (Number.isFinite(video.duration) && video.duration > 0) return video.duration;
+    return mediaMeta?.duration > 0 ? mediaMeta.duration : NaN;
+  }
+
   function updateHoverTimestamp(clientX) {
-    if (!Number.isFinite(video.duration) || video.duration <= 0) {
-      hoverTime.hidden = true;
+    const dur = effectiveVideoDuration();
+    const rect = timeline.getBoundingClientRect();
+    if (!Number.isFinite(dur) || dur <= 0 || rect.width <= 0) {
+      hoverCard.hidden = true;
       return;
     }
-    const ratio = ratioFromClientX(clientX);
-    hoverTime.textContent = formatMediaDuration(ratio * video.duration);
-    hoverTime.style.left = `${(ratio * 100).toFixed(2)}%`;
-    hoverTime.hidden = false;
+    lastHoverClientX = clientX;
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    hoverTime.textContent = formatMediaDuration(ratio * dur);
+    if (spriteState) {
+      const idx = Math.min(spriteState.count - 1, Math.max(0, Math.floor(ratio * spriteState.count)));
+      const col = idx % spriteState.cols;
+      const row = Math.floor(idx / spriteState.cols);
+      hoverFrame.style.backgroundPosition = `-${col * spriteState.frameW}px -${row * spriteState.frameH}px`;
+    }
+    const halfCard = spriteState ? (spriteState.frameW / 2 + 4) : 28;
+    const rawPx = ratio * rect.width;
+    const clampedPx = rect.width > halfCard * 2
+      ? Math.max(halfCard, Math.min(rect.width - halfCard, rawPx))
+      : rect.width / 2;
+    hoverCard.style.left = `${clampedPx.toFixed(1)}px`;
+    hoverCard.hidden = false;
   }
 
   timeline.addEventListener("pointermove", (e) => {
@@ -1209,7 +1325,10 @@ export function createVideoPlayer(src, {
     }
   });
   timeline.addEventListener("pointerleave", () => {
-    if (!scrubbing) hoverTime.hidden = true;
+    if (!scrubbing) {
+      hoverCard.hidden = true;
+      lastHoverClientX = null;
+    }
   });
   timeline.addEventListener("pointerdown", (e) => {
     if (e.pointerType === "mouse" && e.button !== 0) return;
@@ -1228,7 +1347,8 @@ export function createVideoPlayer(src, {
     if (!scrubbing) return;
     scrubbing = false;
     root.classList.remove("is-scrubbing");
-    hoverTime.hidden = true;
+    hoverCard.hidden = true;
+    lastHoverClientX = null;
     try {
       if (timeline.hasPointerCapture(e.pointerId)) timeline.releasePointerCapture(e.pointerId);
     } catch {}
@@ -1331,6 +1451,17 @@ export function createVideoPlayer(src, {
     video,
     destroy() {
       persistProgressNow();
+      posterAbort.abort();
+      spriteAbort.abort();
+      clearTimeout(spritePollTimer);
+      if (posterObjectUrl) {
+        URL.revokeObjectURL(posterObjectUrl);
+        posterObjectUrl = "";
+      }
+      if (spriteObjectUrl) {
+        URL.revokeObjectURL(spriteObjectUrl);
+        spriteObjectUrl = "";
+      }
       clearTimeout(hideTimer);
       clearTimeout(resumeTimer);
       ro?.disconnect();
@@ -1378,9 +1509,14 @@ function isVoiceRecordingName(name = "") {
 export function createAudioPlayer(src, {
   name = "",
   mediaKey = "",
+  mediaMeta = null,
+  coverUrl = "",
+  authHeaders = null,
+  publicAccess = false,
   downloadUrl = "",
   translate = (s) => s,
   embedded = false,
+  onMetadata = null,
   onError = null,
   onHotkey = null
 } = {}) {
@@ -1392,17 +1528,18 @@ export function createAudioPlayer(src, {
   audio.volume = readSavedVolume();
   audio.muted = readSavedMuted();
 
-  const isVoice = isVoiceRecordingName(name);
+  const hasMusicTags = Boolean(mediaMeta?.artist || mediaMeta?.album || mediaMeta?.title);
+  const isVoice = !hasMusicTags && isVoiceRecordingName(name);
   const extMatch = /\.([a-z0-9]{2,5})$/i.exec(name || "");
-  const extUpper = extMatch ? extMatch[1].toUpperCase() : "AUDIO";
+  const extUpper = mediaMeta?.codec || (extMatch ? extMatch[1].toUpperCase() : "AUDIO");
 
-  // Header: Emblem + Title + Format/Duration Pill
+  // Header: Emblem / Album Art Sleeve + Title + Artist/Album/Format
   const head = document.createElement("div");
   head.className = "tcd-audio-head";
 
   const emblem = document.createElement("div");
   emblem.className = "tcd-audio-emblem";
-  emblem.append(
+  const makeFallbackEmblemSvg = () => (
     isVoice
       ? makeSvg([
           { tag: "rect", x: 9, y: 2, width: 6, height: 12, rx: 3 },
@@ -1416,16 +1553,72 @@ export function createAudioPlayer(src, {
           { tag: "circle", cx: 18, cy: 16, r: 3 }
         ], 20)
   );
+  const coverAbort = new AbortController();
+  let coverObjectUrl = "";
+  const mountAlbumCover = (imgSrc, isPlaceholder = false) => {
+    const img = document.createElement("img");
+    img.className = "tcd-audio-cover-img" + (isPlaceholder ? " is-thumbhash" : "");
+    img.alt = "";
+    img.decoding = "async";
+    img.src = imgSrc;
+    root.classList.add("has-album-art");
+    emblem.classList.add("has-cover");
+    emblem.replaceChildren(img);
+  };
+  const audioThumbDataUrl = mediaMeta?.thumb_hash ? thumbHashToDataURL(mediaMeta.thumb_hash) : "";
+  if (audioThumbDataUrl) {
+    mountAlbumCover(audioThumbDataUrl, true);
+  } else {
+    emblem.append(makeFallbackEmblemSvg());
+  }
+  if (coverUrl) {
+    void fetch(coverUrl, {
+      credentials: publicAccess ? "omit" : "same-origin",
+      ...(authHeaders ? { headers: authHeaders } : {}),
+      signal: coverAbort.signal,
+      priority: "low"
+    }).then((resp) => (resp.ok && resp.status !== 204 ? resp.blob() : null))
+      .then((blob) => {
+        if (!blob || blob.size === 0 || coverAbort.signal.aborted) return;
+        coverObjectUrl = URL.createObjectURL(blob);
+        mountAlbumCover(coverObjectUrl, false);
+      })
+      .catch(() => {});
+  }
 
   const meta = document.createElement("div");
   meta.className = "tcd-audio-meta";
   const titleEl = document.createElement("strong");
   titleEl.className = "tcd-audio-title";
-  titleEl.textContent = name || translate("音频");
-  titleEl.title = name || "";
+  const displayTitle = mediaMeta?.title || name || translate("音频");
+  titleEl.textContent = displayTitle;
+  titleEl.title = mediaMeta?.title && name && mediaMeta.title !== name
+    ? `${mediaMeta.title} (${name})`
+    : (name || displayTitle);
   const subEl = document.createElement("span");
   subEl.className = "tcd-audio-sub";
-  localizeValue(subEl, () => `${extUpper} · ${translate(isVoice ? "语音与录音" : "音频回放")}`);
+  const artistText = mediaMeta?.artist || "";
+  const albumYearText = [
+    mediaMeta?.album || "",
+    mediaMeta?.year ? `(${mediaMeta.year})` : ""
+  ].filter(Boolean).join(" ");
+  if (artistText || albumYearText) {
+    if (artistText) {
+      const artistEl = document.createElement("span");
+      artistEl.className = "tcd-audio-artist";
+      artistEl.textContent = artistText;
+      subEl.append(artistEl);
+    }
+    const restParts = [albumYearText, extUpper].filter(Boolean).join(" · ");
+    if (restParts) {
+      const restEl = document.createElement("span");
+      restEl.textContent = (artistText ? " · " : "") + restParts;
+      subEl.append(restEl);
+    }
+    subEl.title = [artistText, albumYearText, extUpper].filter(Boolean).join(" · ");
+  } else {
+    localizeValue(subEl, () => `${extUpper} · ${translate(isVoice ? "语音与录音" : "音频回放")}`);
+  }
   meta.append(titleEl, subEl);
   head.append(emblem, meta);
 
@@ -1468,7 +1661,7 @@ export function createAudioPlayer(src, {
 
   const totalTimeEl = document.createElement("span");
   totalTimeEl.className = "tcd-audio-dur";
-  totalTimeEl.textContent = "--:--";
+  totalTimeEl.textContent = mediaMeta?.duration > 0 ? formatMediaDuration(mediaMeta.duration) : "--:--";
   timeRow.append(curTimeEl, resumePill, totalTimeEl);
   waveWell.append(waveStage, timeRow);
 
@@ -1781,8 +1974,13 @@ export function createAudioPlayer(src, {
     }
   }
 
+  function effectiveAudioDuration() {
+    if (Number.isFinite(audio.duration) && audio.duration > 0) return audio.duration;
+    return mediaMeta?.duration > 0 ? mediaMeta.duration : NaN;
+  }
+
   function syncTimeUI() {
-    const dur = audio.duration;
+    const dur = effectiveAudioDuration();
     const cur = scrubbing && Number.isFinite(dur) ? scrubRatio * dur : (audio.currentTime || 0);
     curTimeEl.textContent = formatMediaDuration(cur);
     totalTimeEl.textContent = formatMediaDuration(dur);
@@ -1823,6 +2021,9 @@ export function createAudioPlayer(src, {
     }
     syncTimeUI();
     drawWaveform();
+    if (Number.isFinite(audio.duration) && audio.duration > 0) {
+      onMetadata?.({ duration: audio.duration });
+    }
   });
   audio.addEventListener("durationchange", syncTimeUI);
   audio.addEventListener("timeupdate", () => {
@@ -1853,8 +2054,9 @@ export function createAudioPlayer(src, {
 
   function updateWaveHover(clientX) {
     hoverRatio = waveRatioFromX(clientX);
-    if (Number.isFinite(audio.duration) && audio.duration > 0) {
-      hoverBadge.textContent = formatMediaDuration(hoverRatio * audio.duration);
+    const dur = effectiveAudioDuration();
+    if (Number.isFinite(dur) && dur > 0) {
+      hoverBadge.textContent = formatMediaDuration(hoverRatio * dur);
       hoverBadge.style.left = `${(hoverRatio * 100).toFixed(2)}%`;
       hoverBadge.hidden = false;
     }
@@ -1965,6 +2167,11 @@ export function createAudioPlayer(src, {
     audio,
     destroy() {
       persistProgressNow();
+      coverAbort.abort();
+      if (coverObjectUrl) {
+        URL.revokeObjectURL(coverObjectUrl);
+        coverObjectUrl = "";
+      }
       cancelAnimationFrame(rafId);
       clearTimeout(resumeTimer);
       ro?.disconnect();

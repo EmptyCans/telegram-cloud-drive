@@ -1059,6 +1059,30 @@ func (s *Store) SavePeerAccessHash(ctx context.Context, chatID, accessHash int64
 	return err
 }
 
+// MergeEntryMediaMeta merges extracted media metadata into the local SQLite mirror's
+// storage_meta JSON object immediately so listings reflect backfilled metadata right away.
+func (s *Store) MergeEntryMediaMeta(ctx context.Context, entryID string, media any) error {
+	if s == nil || entryID == "" || media == nil {
+		return nil
+	}
+	var raw sql.NullString
+	err := s.readDB.QueryRowContext(ctx, `SELECT storage_meta FROM entries WHERE id = ? AND deleted_at IS NULL`, entryID).Scan(&raw)
+	if err != nil {
+		return err
+	}
+	obj := make(map[string]any)
+	if raw.Valid && strings.TrimSpace(raw.String) != "" && raw.String != "null" {
+		_ = json.Unmarshal([]byte(raw.String), &obj)
+	}
+	obj["media"] = media
+	merged, err := json.Marshal(obj)
+	if err != nil || len(merged) > 32768 {
+		return err
+	}
+	_, err = s.writeDB.ExecContext(ctx, `UPDATE entries SET storage_meta = ? WHERE id = ? AND deleted_at IS NULL`, string(merged), entryID)
+	return err
+}
+
 func sortEntries(items []Entry) {
 	if len(items) < 2 {
 		return

@@ -1,4 +1,5 @@
 import { clearLocalizedValue, localizeValue } from "./drive-i18n.js";
+import { extractClientUploadMedia } from "./media-meta.js";
 import { dismissWithMotion, getToastStack } from "./ui-feedback.js";
 
 function stampDefaultClipboardName(file, seq = 0) {
@@ -145,7 +146,11 @@ export function uploadFile(path, file, headers, update, translate = null, signal
 
     const onAbort = () => {
       stopPolling();
-      request.abort();
+      if (request.readyState > 0) request.abort();
+      else {
+        cleanup();
+        reject(Object.assign(new Error(translate?.("上传已取消。") ?? "上传已取消。"), { aborted: true }));
+      }
     };
     signal?.addEventListener("abort", onAbort, { once: true });
     const cleanup = () => {
@@ -174,7 +179,7 @@ export function uploadFile(path, file, headers, update, translate = null, signal
                 percent: receivingPercent,
                 uploaded: receivingLoaded,
                 totalBytes: receivingTotal,
-                 determinate: receivingPercent > 0
+                determinate: receivingPercent > 0
               });
             } else if (tx.status === "uploading") {
               mtprotoPhaseStarted = true;
@@ -209,57 +214,69 @@ export function uploadFile(path, file, headers, update, translate = null, signal
       }, delay);
     };
 
-    request.open("POST", path);
-    if (options?.withCredentials) request.withCredentials = true;
-    for (const [name, value] of Object.entries(headers ?? {})) {
-      if (value) request.setRequestHeader(name, value);
-    }
-    request.setRequestHeader("Content-Type", file.type || "application/octet-stream");
-    if (transferPollUrl) {
-      request.upload.addEventListener("progress", (event) => {
-        if (!event.lengthComputable || mtprotoPhaseStarted || pollStopped) return;
-        receivingLoaded = event.loaded;
-        receivingTotal = event.total || Number(file.size || 0);
-        receivingPercent = Math.min(99, Math.floor((event.loaded / event.total) * 100));
-        update({
-          phase: "preparing",
-          percent: receivingPercent,
-          uploaded: receivingLoaded,
-          totalBytes: receivingTotal,
-          determinate: true
-        });
-      });
-      update({ phase: "preparing", percent: 0 });
-      schedulePoll(120);
-    } else {
-      request.upload.addEventListener("progress", (event) => {
-        if (event.lengthComputable) update(Math.min(100, Math.floor(event.loaded / event.total * 100)));
-      });
-      request.upload.addEventListener("load", () => update(100));
-    }
-    request.addEventListener("load", () => {
-      cleanup();
-      if (request.status >= 200 && request.status < 300) {
-        update(transferPollUrl ? { phase: "saving", percent: 100 } : 100);
-        resolve(request.response);
-        return;
+    void (async () => {
+      let mediaHeaders = null;
+      if (!options?.skipMediaProbe && !headers?.["X-Media-Meta"]) {
+        const extracted = await extractClientUploadMedia(file, signal);
+        if (extracted?.metaHeader) {
+          mediaHeaders = { "X-Media-Meta": extracted.metaHeader };
+          if (extracted.thumbBase64) mediaHeaders["X-Media-Thumb"] = extracted.thumbBase64;
+        }
       }
-      const serverError = request.response?.error;
-      const message = serverError
-        ? (translate ? translate(serverError) : serverError)
-        : (translate ? translate("上传失败（{status}）", { status: request.status }) : "上传失败（" + request.status + "）");
-      reject(Object.assign(new Error(message), { status: request.status }));
-    });
-    request.addEventListener("error", () => {
-      cleanup();
-      reject(new Error(translate?.("网络连接失败，请重试。") ?? "网络连接失败，请重试。"));
-    });
-    request.addEventListener("abort", () => {
-      cleanup();
-      reject(Object.assign(new Error(translate?.("上传已取消。") ?? "上传已取消。"), { aborted: true }));
-    });
-    request.responseType = "json";
-    request.send(file);
+      if (signal?.aborted) return;
+
+      request.open("POST", path);
+      if (options?.withCredentials) request.withCredentials = true;
+      for (const [name, value] of Object.entries({ ...(headers ?? {}), ...(mediaHeaders ?? {}) })) {
+        if (value) request.setRequestHeader(name, value);
+      }
+      request.setRequestHeader("Content-Type", file.type || "application/octet-stream");
+      if (transferPollUrl) {
+        request.upload.addEventListener("progress", (event) => {
+          if (!event.lengthComputable || mtprotoPhaseStarted || pollStopped) return;
+          receivingLoaded = event.loaded;
+          receivingTotal = event.total || Number(file.size || 0);
+          receivingPercent = Math.min(99, Math.floor((event.loaded / event.total) * 100));
+          update({
+            phase: "preparing",
+            percent: receivingPercent,
+            uploaded: receivingLoaded,
+            totalBytes: receivingTotal,
+            determinate: true
+          });
+        });
+        update({ phase: "preparing", percent: 0 });
+        schedulePoll(120);
+      } else {
+        request.upload.addEventListener("progress", (event) => {
+          if (event.lengthComputable) update(Math.min(100, Math.floor(event.loaded / event.total * 100)));
+        });
+        request.upload.addEventListener("load", () => update(100));
+      }
+      request.addEventListener("load", () => {
+        cleanup();
+        if (request.status >= 200 && request.status < 300) {
+          update(transferPollUrl ? { phase: "saving", percent: 100 } : 100);
+          resolve(request.response);
+          return;
+        }
+        const serverError = request.response?.error;
+        const message = serverError
+          ? (translate ? translate(serverError) : serverError)
+          : (translate ? translate("上传失败（{status}）", { status: request.status }) : "上传失败（" + request.status + "）");
+        reject(Object.assign(new Error(message), { status: request.status }));
+      });
+      request.addEventListener("error", () => {
+        cleanup();
+        reject(new Error(translate?.("网络连接失败，请重试。") ?? "网络连接失败，请重试。"));
+      });
+      request.addEventListener("abort", () => {
+        cleanup();
+        reject(Object.assign(new Error(translate?.("上传已取消。") ?? "上传已取消。"), { aborted: true }));
+      });
+      request.responseType = "json";
+      request.send(file);
+    })();
   });
 }
 

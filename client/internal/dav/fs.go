@@ -22,6 +22,7 @@ import (
 
 	"github.com/innboom/telegram-cloud-drive/client/internal/cache"
 	"github.com/innboom/telegram-cloud-drive/client/internal/cloud"
+	"github.com/innboom/telegram-cloud-drive/client/internal/mediameta"
 	"github.com/innboom/telegram-cloud-drive/client/internal/store"
 	"github.com/innboom/telegram-cloud-drive/client/internal/syncer"
 	"github.com/innboom/telegram-cloud-drive/client/internal/tg"
@@ -45,6 +46,8 @@ type Config struct {
 	Media         MediaBackend
 	LockSystem    webdav.LockSystem
 	TempTracker   *cache.TempTracker
+	ThumbCache    *cache.DiskCache
+	MediaCache    *cache.DiskCache
 }
 
 const maxDavUploadBytes int64 = 2000 * 1024 * 1024
@@ -141,6 +144,8 @@ func NewHandler(cfg Config) http.Handler {
 		cloud:         cfg.Cloud,
 		syncer:        cfg.Syncer,
 		media:         cfg.Media,
+		thumbCache:    cfg.ThumbCache,
+		mediaCache:    cfg.MediaCache,
 	}
 	h := &webdav.Handler{
 		Prefix:     cfg.Prefix,
@@ -195,6 +200,8 @@ type driveFS struct {
 	cloud         *cloud.Client
 	syncer        *syncer.Syncer
 	media         MediaBackend
+	thumbCache    *cache.DiskCache
+	mediaCache    *cache.DiskCache
 }
 
 func cleanDavPath(name string) string {
@@ -742,13 +749,68 @@ func (w *davWriteFile) Close() error {
 		mimeType = "application/octet-stream"
 	}
 
-	upRes, err := w.fs.media.UploadStream(ctx, w.fs.storageChatID, w.name, mimeType, w.tmp, size, nil)
+	metaInfo := mediameta.Inspect(w.tmp, size, w.name)
+	var spriteCachePayload []byte
+	if size > 0 && mediameta.IsVideoFileName(w.name) && mediameta.DetectFFmpeg() != "" {
+		_ = w.tmp.Sync()
+		if metaInfo == nil {
+			metaInfo = &mediameta.Info{}
+		}
+		if metaInfo.Duration <= 0 || metaInfo.Width <= 0 {
+			dur, pw, ph := mediameta.ProbeVideoBasicFFmpeg(ctx, w.tmpPath)
+			if metaInfo.Duration <= 0 && dur > 0 {
+				metaInfo.Duration = dur
+			}
+			if metaInfo.Width <= 0 && pw > 0 && ph > 0 {
+				metaInfo.Width = pw
+				metaInfo.Height = ph
+			}
+		}
+		if len(metaInfo.CoverJPEG) == 0 {
+			if jpg, th, ok := mediameta.ExtractVideoCoverFFmpeg(ctx, w.tmpPath, metaInfo.Duration); ok {
+				metaInfo.CoverJPEG = jpg
+				metaInfo.ThumbHash = th
+				metaInfo.HasThumb = true
+			}
+		}
+		metaInfo.Sanitize()
+		if w.fs.mediaCache != nil && (metaInfo.Duration <= 0 || metaInfo.Duration >= 1.5) {
+			if sheet, serr := mediameta.GenerateSpriteSheetFFmpeg(ctx, w.tmpPath, metaInfo.Duration); serr == nil && sheet != nil {
+				if metaInfo.Duration <= 0 && sheet.Duration > 0 {
+					metaInfo.Duration = sheet.Duration
+					metaInfo.Sanitize()
+				}
+				spriteCachePayload, _ = mediameta.EncodeSpriteCacheEntry(sheet)
+			}
+		}
+		if metaInfo.IsEmpty() {
+			metaInfo = nil
+		}
+	}
+	if _, err := w.tmp.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	var (
+		upRes *tg.UploadResult
+		err   error
+	)
+	if richUp, ok := w.fs.media.(tg.RichMediaUploader); ok && metaInfo != nil && len(metaInfo.CoverJPEG) > 0 {
+		upRes, err = richUp.UploadStreamWithOptions(ctx, w.fs.storageChatID, w.name, mimeType, w.tmp, size, tg.UploadOptions{
+			ThumbJPEG: metaInfo.CoverJPEG,
+		}, nil)
+	} else {
+		upRes, err = w.fs.media.UploadStream(ctx, w.fs.storageChatID, w.name, mimeType, w.tmp, size, nil)
+	}
 	_ = w.tmp.Close()
 	if err != nil {
 		return err
 	}
 
-	metaBytes, _ := json.Marshal(map[string]any{"sha256": upRes.SHA256})
+	metaMap := map[string]any{"sha256": upRes.SHA256}
+	if metaInfo != nil && !metaInfo.IsEmpty() {
+		metaMap["media"] = metaInfo
+	}
+	metaBytes, _ := json.Marshal(metaMap)
 	req := cloud.RegisterRequest{
 		Parent:      w.parentID,
 		Name:        w.name,
@@ -769,6 +831,15 @@ func (w *davWriteFile) Close() error {
 			_ = w.fs.media.DeleteMessages(context.Background(), upRes.ChatID, []int{upRes.MessageID})
 		}
 		return mapCloudErr(err)
+	}
+
+	if regResp != nil && regResp.ID != "" {
+		if w.fs.thumbCache != nil && metaInfo != nil && len(metaInfo.CoverJPEG) > 0 {
+			w.fs.thumbCache.Put(fmt.Sprintf("%s-%d", regResp.ID, regResp.SyncSeq), metaInfo.CoverJPEG)
+		}
+		if w.fs.mediaCache != nil && len(spriteCachePayload) > 0 {
+			w.fs.mediaCache.Put(fmt.Sprintf("sprite_%s_%d", regResp.ID, regResp.SyncSeq), spriteCachePayload)
+		}
 	}
 
 	if w.fs.syncer != nil {

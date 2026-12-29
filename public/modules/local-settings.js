@@ -162,6 +162,25 @@ export function initSettingsModule(ctx) {
     if (urlEl) urlEl.textContent = `http://${displayListenHost(listenInput.value || "127.0.0.1:8788")}/dav/`;
   }
 
+  function syncFFmpegStatusHint(data = localConfigData) {
+    const hintEl = $("local-ffmpeg-status-hint");
+    if (!hintEl) return;
+    const configuredFF = data?.desktop?.ffmpeg_path || "";
+    const detectedFF = data?.status?.ffmpeg_detected || "";
+    const available = Boolean(data?.status?.ffmpeg_available);
+    localizeValue(hintEl, () => {
+      if (configuredFF) {
+        return available
+          ? translate("当前使用手动指定的 FFmpeg 路径；用于本地视频封面补齐与进度条关键帧预览")
+          : translate("当前手动指定的 FFmpeg 路径不可用，请检查路径或点击「自动探测」");
+      }
+      if (detectedFF) {
+        return translate("默认使用系统自动探测结果；用于本地视频封面补齐与进度条关键帧预览");
+      }
+      return translate("未检测到系统 FFmpeg（可安装后点击「自动探测」或手动指定路径以开启视频关键帧预览）");
+    });
+  }
+
   function populateLocalConfigForm(data) {
     localConfigData = data;
     const form = $("local-settings-form");
@@ -313,6 +332,14 @@ export function initSettingsModule(ctx) {
     form.elements.namedItem("desktop_start_minimized").checked = Boolean(data.desktop?.start_minimized);
     const playerInput = form.elements.namedItem("desktop_external_player");
     if (playerInput) playerInput.value = data.desktop?.external_player || "";
+
+    const ffmpegInput = form.elements.namedItem("desktop_ffmpeg_path");
+    const configuredFF = data.desktop?.ffmpeg_path || "";
+    const detectedFF = data.status?.ffmpeg_detected || "";
+    if (ffmpegInput) {
+      ffmpegInput.value = configuredFF || detectedFF;
+    }
+    syncFFmpegStatusHint(data);
 
     for (const toggleBtn of form.querySelectorAll(".dialog-secret-toggle")) {
       toggleBtn.setAttribute("aria-pressed", "false");
@@ -478,7 +505,8 @@ export function initSettingsModule(ctx) {
       desktop: {
         close_to_tray: form.elements.namedItem("desktop_close_to_tray").checked,
         start_minimized: form.elements.namedItem("desktop_start_minimized").checked,
-        external_player: (form.elements.namedItem("desktop_external_player")?.value || "").trim()
+        external_player: (form.elements.namedItem("desktop_external_player")?.value || "").trim(),
+        ffmpeg_path: (form.elements.namedItem("desktop_ffmpeg_path")?.value || "").trim()
       }
     };
   }
@@ -622,6 +650,53 @@ export function initSettingsModule(ctx) {
           input.value = res.path;
           updateLocalSettingsDock();
         }
+      }
+    } catch (error) {
+      notice(error.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  $("local-pick-ffmpeg")?.addEventListener("click", async () => {
+    const btn = $("local-pick-ffmpeg");
+    btn.disabled = true;
+    try {
+      const res = await api("/api/local/pick-file", {
+        method: "POST",
+        json: { title: translate("选择 FFmpeg 可执行文件") },
+        signal: typeof AbortSignal?.timeout === "function" ? AbortSignal.timeout(120000) : undefined
+      });
+      if (res?.path) {
+        const input = $("local-settings-form")?.elements.namedItem("desktop_ffmpeg_path");
+        if (input) {
+          input.value = res.path;
+          updateLocalSettingsDock();
+        }
+      }
+    } catch (error) {
+      notice(error.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  $("local-detect-ffmpeg")?.addEventListener("click", async () => {
+    const btn = $("local-detect-ffmpeg");
+    btn.disabled = true;
+    try {
+      const res = await api("/api/local/detect-ffmpeg", { method: "POST" });
+      const detected = res?.detected || "";
+      if (localConfigData?.status) {
+        localConfigData.status.ffmpeg_detected = detected;
+      }
+      const input = $("local-settings-form")?.elements.namedItem("desktop_ffmpeg_path");
+      if (input) {
+        input.value = detected;
+        updateLocalSettingsDock();
+      }
+      if (detected) {
+        notice(translate("已自动探测到 FFmpeg：{path}", { path: detected }));
+      } else {
+        notice(translate("未在系统环境变量或默认目录中探测到 FFmpeg"), "info");
       }
     } catch (error) {
       notice(error.message, true);

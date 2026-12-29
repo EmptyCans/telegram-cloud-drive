@@ -252,7 +252,7 @@ func (c *Client) ProxyRequest(w http.ResponseWriter, r *http.Request, body io.Re
 		req.ContentLength = contentLength
 	}
 	req.Header.Set("Authorization", "Bearer "+c.adminToken)
-	for _, h := range []string{"Content-Type", "Accept", "Range", "If-None-Match"} {
+	for _, h := range []string{"Content-Type", "Accept", "Range", "If-None-Match", "X-Media-Meta", "X-Media-Thumb"} {
 		if v := r.Header.Get(h); v != "" {
 			req.Header.Set(h, v)
 		}
@@ -348,6 +348,12 @@ func (c *Client) RenameEntry(ctx context.Context, id, newName string) error {
 func (c *Client) MoveEntry(ctx context.Context, id string, parentID *string) error {
 	return c.doJSON(ctx, http.MethodPatch, "/api/entries/"+url.PathEscape(id), map[string]any{
 		"parent": parentID,
+	}, nil)
+}
+
+func (c *Client) UpdateEntryMediaMeta(ctx context.Context, id string, media any) error {
+	return c.doJSON(ctx, http.MethodPatch, "/api/entries/"+url.PathEscape(id), map[string]any{
+		"media_meta": media,
 	}, nil)
 }
 

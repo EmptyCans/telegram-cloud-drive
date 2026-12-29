@@ -3,6 +3,14 @@ import { fileIcon } from "./file-icons.js";
 import { formatEntryKind, formatEntrySize } from "./entry-format.js";
 import { clearLocalizedValue, localizeValue } from "./drive-i18n.js";
 import { createImageViewer } from "./media-controls.js";
+import {
+  formatArtistAlbum,
+  formatCompactDuration,
+  formatDimensionsText,
+  getEntryMediaMeta,
+  mergeMediaMeta,
+  thumbHashToDataURL
+} from "./media-meta.js";
 
 const HINT_DISMISSED_KEY = "cloud-drive-preview-hints-dismissed";
 const HINT_USES_KEY = "cloud-drive-preview-shortcut-uses";
@@ -19,6 +27,14 @@ function writeStorage(key, value) {
 export function createMediaPreview(dialog, { load, download, address, openTab, openClient = null, translate, isLocalMode = () => false, isDesktopApp = () => false }) {
   const stage = dialog.querySelector(".media-stage");
   const title = dialog.querySelector("h2");
+  const headingWrap = dialog.querySelector(".media-heading");
+  let subMetaEl = headingWrap?.querySelector(".media-submeta") ?? null;
+  if (headingWrap && !subMetaEl) {
+    subMetaEl = document.createElement("p");
+    subMetaEl.className = "media-submeta";
+    subMetaEl.hidden = true;
+    headingWrap.append(subMetaEl);
+  }
   const details = dialog.querySelector(".media-details");
   const counter = dialog.querySelector(".media-position");
   const status = dialog.querySelector("#preview-status");
@@ -112,12 +128,31 @@ export function createMediaPreview(dialog, { load, download, address, openTab, o
     url = undefined;
   }
 
-  function renderDetails(item, resolutionText = "") {
-    localizeValue(details, () => [
-      translate(formatEntryKind(item)),
-      Number.isFinite(item.size) ? formatEntrySize(item.size) : "",
-      resolutionText
-    ].filter(Boolean).join(" · "));
+  function renderDetails(item, resolutionText = "", runtimeMeta = null) {
+    const meta = mergeMediaMeta(runtimeMeta, getEntryMediaMeta(item));
+    const dims = resolutionText || formatDimensionsText(meta);
+    const dur = meta?.duration > 0 ? formatCompactDuration(meta.duration) : "";
+    if (subMetaEl) {
+      const artistAlbum = formatArtistAlbum(meta, { includeYear: true });
+      const titleTag = meta?.title && meta.title !== item.name && !item.name.startsWith(meta.title + ".") ? meta.title : "";
+      const subText = [titleTag, artistAlbum].filter(Boolean).join(" — ");
+      subMetaEl.textContent = subText;
+      subMetaEl.title = subText;
+      subMetaEl.hidden = !subText;
+    }
+    localizeValue(details, () => {
+      const kindText = translate(formatEntryKind(item));
+      const codecText = meta?.codec && meta.codec.toUpperCase() !== kindText.trim().toUpperCase()
+        ? meta.codec
+        : "";
+      return [
+        kindText,
+        Number.isFinite(item.size) ? formatEntrySize(item.size) : "",
+        dims,
+        codecText,
+        dur
+      ].filter(Boolean).join(" · ");
+    });
   }
 
   async function show(position) {
@@ -139,7 +174,20 @@ export function createMediaPreview(dialog, { load, download, address, openTab, o
       else if (isDocumentPreview(type)) stage.dataset.kind = "document";
       else stage.dataset.kind = "fallback";
     }
-    if (fileMark) fileMark.replaceChildren(fileIcon(item.name, type));
+    if (fileMark) {
+      const meta = getEntryMediaMeta(item);
+      const thUrl = meta?.thumb_hash ? thumbHashToDataURL(meta.thumb_hash) : "";
+      if (thUrl) {
+        const img = document.createElement("img");
+        img.alt = "";
+        img.src = thUrl;
+        fileMark.classList.add("has-cover");
+        fileMark.replaceChildren(img);
+      } else {
+        fileMark.classList.remove("has-cover");
+        fileMark.replaceChildren(fileIcon(item.name, type));
+      }
+    }
     title.textContent = item.name;
     title.title = item.name;
     renderDetails(item);
@@ -342,6 +390,13 @@ export function createMediaPreview(dialog, { load, download, address, openTab, o
     if (!dialog.open || event.origin !== location.origin) return;
     const activeFrame = content.querySelector("iframe");
     if (!activeFrame || event.source !== activeFrame.contentWindow) return;
+    if (event.data?.type === "tcd-preview-meta") {
+      const current = items[index]?.item;
+      if (current && (!event.data.id || event.data.id === current.id)) {
+        renderDetails(current, "", event.data.meta);
+      }
+      return;
+    }
     if (event.data?.type !== "tcd-preview-hotkey") return;
     if (event.data.key === "Escape") {
       recordShortcutUse();

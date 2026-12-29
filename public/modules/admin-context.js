@@ -342,6 +342,8 @@ export function createAdminContext() {
     state.isDesktopApp = Boolean(value.desktopApp);
     const pickPlayerBtn = $("local-pick-player");
     if (pickPlayerBtn) pickPlayerBtn.hidden = !state.isDesktopApp;
+    const pickFFmpegBtn = $("local-pick-ffmpeg");
+    if (pickFFmpegBtn) pickFFmpegBtn.hidden = !state.isDesktopApp;
     const title = () => value.title === "云盘" ? translate("云盘") : value.title;
     localizeValue($("title"), title);
     $("description").textContent = value.description;

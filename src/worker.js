@@ -150,6 +150,91 @@ function newShareCode() {
   return btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_");
 }
 
+function sanitizeMediaMeta(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const out = {};
+  if (typeof raw.duration === "number" && Number.isFinite(raw.duration) && raw.duration > 0 && raw.duration <= 86400 * 30) {
+    out.duration = Math.round(raw.duration * 100) / 100;
+  }
+  const w = Number(raw.width);
+  const h = Number(raw.height);
+  if (Number.isInteger(w) && Number.isInteger(h) && w > 0 && w <= 65535 && h > 0 && h <= 65535) {
+    out.width = w;
+    out.height = h;
+  }
+  const cleanStr = (v, maxLen) => typeof v === "string"
+    ? v.replace(/[\u0000-\u001F\u007F\uFEFF]+/g, " ").trim().slice(0, maxLen)
+    : "";
+  const codec = cleanStr(raw.codec, 32);
+  if (codec) out.codec = codec;
+  const title = cleanStr(raw.title, 160);
+  if (title) out.title = title;
+  const artist = cleanStr(raw.artist, 160);
+  if (artist) out.artist = artist;
+  const album = cleanStr(raw.album, 160);
+  if (album) out.album = album;
+  const year = Number(raw.year);
+  if (Number.isInteger(year) && year >= 1000 && year <= 2999) out.year = year;
+  if (typeof raw.thumb_hash === "string" && raw.thumb_hash.length >= 8 && raw.thumb_hash.length <= 64 && /^[A-Za-z0-9+/=]+$/.test(raw.thumb_hash)) {
+    out.thumb_hash = raw.thumb_hash;
+  }
+  if (raw.has_thumb === true) out.has_thumb = true;
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function publicStorageMeta(rawCol) {
+  const parsed = parseJsonColumn(rawCol);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const media = sanitizeMediaMeta(parsed.media);
+  return media ? { media } : null;
+}
+
+function encodeMediaMetaHeader(rawCol) {
+  const pub = publicStorageMeta(rawCol);
+  if (!pub?.media) return "";
+  try {
+    const bytes = new TextEncoder().encode(JSON.stringify(pub.media));
+    let bin = "";
+    for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin);
+  } catch {
+    return "";
+  }
+}
+
+function decodeBase64Bytes(raw, maxChars) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > maxChars) return null;
+  try {
+    const norm = trimmed.replaceAll("-", "+").replaceAll("_", "/");
+    const pad = norm.length % 4 === 0 ? "" : "=".repeat(4 - (norm.length % 4));
+    const bin = atob(norm + pad);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+function decodeMediaMetaHeader(request) {
+  const bytes = decodeBase64Bytes(request.headers.get("X-Media-Meta"), 4096);
+  if (!bytes) return null;
+  try {
+    return sanitizeMediaMeta(JSON.parse(new TextDecoder().decode(bytes)));
+  } catch {
+    return null;
+  }
+}
+
+function decodeMediaThumbHeader(request) {
+  const bytes = decodeBase64Bytes(request.headers.get("X-Media-Thumb"), 131072);
+  if (!bytes || bytes.byteLength < 32 || bytes.byteLength > 98304) return null;
+  if (bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes[2] !== 0xff) return null;
+  return bytes;
+}
+
 function generateApiToken() {
   const bytes = crypto.getRandomValues(new Uint8Array(24));
   const secret = btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
@@ -1294,7 +1379,7 @@ async function telegram(env, method, body) {
   return data.result;
 }
 
-async function saveTelegramFile(db, env, { blob = null, chunks = null, size, contentType, name, parent, inboxCode = null, inImageHost = false, requireImage = false, tags = [], tokenRow = null, createdFolders = 0, origin = null }) {
+async function saveTelegramFile(db, env, { blob = null, chunks = null, size, contentType, name, parent, inboxCode = null, inImageHost = false, requireImage = false, tags = [], tokenRow = null, createdFolders = 0, origin = null, mediaMeta = null, mediaThumb = null }) {
   if (!size) throw new HttpError(400, "请选择非空文件");
   precheckTokenDailyQuota(tokenRow, size);
   const headerChunks = chunks ?? [new Uint8Array(await blob.slice(0, 64).arrayBuffer())];
@@ -1315,17 +1400,32 @@ async function saveTelegramFile(db, env, { blob = null, chunks = null, size, con
     ? (blob.type === mime ? blob : blob.slice(0, blob.size, mime))
     : new Blob(chunks, { type: mime });
   form.set("document", documentBlob, savedName);
+  if (mediaThumb && !detectedMime) {
+    form.set("thumbnail", new Blob([mediaThumb], { type: "image/jpeg" }), "thumb.jpg");
+  }
   const message = await telegram(env, "sendDocument", form);
   if (!message.document?.file_id) throw new HttpError(502, "文件保存失败，请稍后重试");
   const messageId = String(message.message_id);
   const chatId = String(message.chat?.id ?? env.TELEGRAM_STORAGE_CHAT_ID);
+  const thumbFileId = message.document?.thumbnail?.file_id ?? message.document?.thumb?.file_id ?? null;
+  const cleanMedia = sanitizeMediaMeta(
+    mediaMeta || thumbFileId
+      ? { ...(mediaMeta ?? {}), ...(thumbFileId ? { has_thumb: true } : {}) }
+      : null
+  );
+  const storageMeta = (cleanMedia || thumbFileId)
+    ? {
+        ...(cleanMedia ? { media: cleanMedia } : {}),
+        ...(thumbFileId ? { thumb_file_id: thumbFileId } : {})
+      }
+    : null;
   const imageCode = (inImageHost || requireImage) && imageTypes.has(mime) ? newShareCode() : null;
   let created;
   for (let attempt = 0; attempt < 4; attempt += 1) {
     try {
       created = await createEntry(db, {
         parent, kind: "file", name: savedName, mime, size, fileId: message.document.file_id,
-        messageId, chatId, inboxCode, imageCode, tags, origin
+        messageId, chatId, inboxCode, imageCode, tags, storageMeta, origin
       });
       break;
     } catch (error) {
@@ -1437,7 +1537,9 @@ async function upload(request, db, env, { name, parent, inboxCode, maxUploadMiB,
     tags,
     tokenRow,
     createdFolders,
-    origin
+    origin,
+    mediaMeta: decodeMediaMetaHeader(request),
+    mediaThumb: decodeMediaThumbHeader(request)
   });
 }
 
@@ -1512,6 +1614,7 @@ async function streamTelegramItem(request, env, item, { inlineType = null, publi
     "Content-Disposition": `${inlineType ? "inline" : "attachment"}; filename*=UTF-8''${encodedName}`,
     "Cache-Control": isInlineAV ? "private, max-age=1800" : "private, no-cache",
     "ETag": etag,
+    ...(item._mediaMetaHdr ? { "X-Media-Meta": item._mediaMetaHdr } : {}),
     ...(publicCache ? {
       "Cross-Origin-Resource-Policy": "cross-origin",
       "Access-Control-Allow-Origin": "*"
@@ -1655,12 +1758,29 @@ async function content(request, db, env, column, id, preview, inboxCode = null, 
   const expiry = column === "share_code" ? `AND ${activeShare}` : "";
   const scope = inboxCode ? `AND ${hasSharedAncestor("item.parent_id", "?2")}` : "";
   const item = await db.prepare(
-    `SELECT id, name, mime, size, telegram_file_id, sync_seq, storage_mode FROM entries AS item
+    `SELECT id, name, mime, size, telegram_file_id, sync_seq, storage_mode, storage_meta FROM entries AS item
      WHERE ${column} = ?1 AND kind = 'file' AND deleted_at IS NULL ${expiry} ${scope}`
   ).bind(...(inboxCode ? [id, inboxCode] : [id])).first();
   if (!item) throw new HttpError(404, "文件不存在或链接已失效");
-  const type = (preview || allowMediaInline) ? previewType(item) : undefined;
+  const reqUrl = new URL(request.url);
+  const type = (preview || allowMediaInline || reqUrl.searchParams.get("thumb") === "1") ? previewType(item) : undefined;
+  if (reqUrl.searchParams.get("thumb") === "1") {
+    const parsedMeta = parseJsonColumn(item.storage_meta);
+    if (parsedMeta?.thumb_file_id && !isClientOnlyEntry(item)) {
+      return streamTelegramItem(request, env, {
+        ...item,
+        id: `${item.id}-thumb`,
+        mime: "image/jpeg",
+        size: 0,
+        telegram_file_id: parsedMeta.thumb_file_id
+      }, { inlineType: "image/jpeg" });
+    }
+    if (!imageTypes.has(type)) {
+      return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
+    }
+  }
   const inlineType = (preview && imageTypes.has(type)) || (allowMediaInline && inlineMediaPrefix.test(type ?? "")) ? type : null;
+  item._mediaMetaHdr = encodeMediaMetaHeader(item.storage_meta);
   return streamTelegramItem(request, env, item, { inlineType });
 }
 
@@ -1957,6 +2077,31 @@ async function updateEntry(db, id, body, url) {
     if (!meta.changes) throw new HttpError(404, "项目不存在");
     return json({ ok: true, tags });
   }
+  if (body?.media_meta !== undefined) {
+    if (body.media_meta !== null && (typeof body.media_meta !== "object" || Array.isArray(body.media_meta))) {
+      throw new HttpError(400, "无效的媒体元数据");
+    }
+    const row = await db.prepare(
+      "SELECT storage_meta FROM entries WHERE id = ?1 AND kind = 'file' AND deleted_at IS NULL"
+    ).bind(id).first();
+    if (!row) throw new HttpError(404, "文件不存在");
+    const existing = parseJsonColumn(row.storage_meta);
+    const nextObj = (existing && typeof existing === "object" && !Array.isArray(existing)) ? { ...existing } : {};
+    const cleanMedia = sanitizeMediaMeta(body.media_meta);
+    if (cleanMedia) {
+      nextObj.media = { ...(sanitizeMediaMeta(nextObj.media) ?? {}), ...cleanMedia };
+    } else {
+      delete nextObj.media;
+    }
+    const nextJson = Object.keys(nextObj).length ? JSON.stringify(nextObj) : null;
+    if (nextJson && nextJson.length > 32768) throw new HttpError(400, "storage_meta 体积不能超过 32 KiB");
+    await db.batch([
+      bumpSyncSeqStmt(db),
+      db.prepare(`UPDATE entries SET storage_meta = ?1, sync_seq = ${currentSyncSeqExpr} WHERE id = ?2 AND kind = 'file' AND deleted_at IS NULL`)
+        .bind(nextJson, id)
+    ]);
+    return json({ ok: true, storage_meta: nextObj });
+  }
   throw new HttpError(400, "无效的修改参数");
 }
 
@@ -2151,12 +2296,12 @@ async function publicFolder(request, db, env, url, code, folder) {
         SELECT e.id FROM entries e JOIN scope_folders s ON e.parent_id = s.id
         WHERE e.kind = 'folder' AND e.deleted_at IS NULL
       )
-      SELECT id, kind, name, mime, size, image_host, storage_mode, created_at FROM entries
+      SELECT id, kind, name, mime, size, image_host, storage_mode, storage_meta, created_at FROM entries
       WHERE parent_id IN (SELECT id FROM scope_folders) AND deleted_at IS NULL
       AND (?4 = '' OR instr(lower(name), lower(?4)) > 0)
       AND ${filter.sql}
       ORDER BY kind DESC, ${order}, id LIMIT 51 OFFSET ?3`
-    : `SELECT id, kind, name, mime, size, image_host, storage_mode, created_at FROM entries
+    : `SELECT id, kind, name, mime, size, image_host, storage_mode, storage_meta, created_at FROM entries
       WHERE parent_id = ?1 AND deleted_at IS NULL AND ${hasSharedAncestor("?1", "?2")}
       AND (?4 = '' OR instr(lower(name), lower(?4)) > 0)
       AND ${filter.sql}
@@ -2166,7 +2311,7 @@ async function publicFolder(request, db, env, url, code, folder) {
     const { results } = await entriesQuery.all();
     const entries = await addFolderEntryCodes(db, results.slice(0, 50), code);
     return json({ id, name: folder.name, parent: folder.parent_id ?? null, root: id === rootId,
-      imageHost, allowUpload, entries: entries.map((entry) => ({ ...entry, image_host: Boolean(entry.image_host) })),
+      imageHost, allowUpload, entries: entries.map((entry) => ({ ...entry, image_host: Boolean(entry.image_host), storage_meta: publicStorageMeta(entry.storage_meta) })),
       hasMore: results.length > 50 });
   }
   const tree = `WITH RECURSIVE tree(id, parent_id, name, image_host) AS (
@@ -2197,7 +2342,7 @@ async function publicFolder(request, db, env, url, code, folder) {
     root: id === rootId,
     imageHost,
     allowUpload,
-    entries: entries.map((entry) => ({ ...entry, image_host: Boolean(entry.image_host) })),
+    entries: entries.map((entry) => ({ ...entry, image_host: Boolean(entry.image_host), storage_meta: publicStorageMeta(entry.storage_meta) })),
     folders: folders.map((item) => ({ ...item, image_host: Boolean(item.image_host) })),
     rootId,
     hasMore: results.length > 50,
@@ -2211,14 +2356,19 @@ async function publicShares(db, url) {
   const whereClause = `WHERE deleted_at IS NULL AND share_code IS NOT NULL AND ${activeShare}
     AND NOT ${hasSharedAncestor("item.parent_id")}`;
   const [{ results }, countRes] = await db.batch([
-    db.prepare(`SELECT id, name, kind, mime, size, created_at, share_code, image_host, storage_mode FROM entries AS item
+    db.prepare(`SELECT id, name, kind, mime, size, created_at, share_code, image_host, storage_mode, storage_meta FROM entries AS item
       ${whereClause}
       ORDER BY kind DESC, name COLLATE NOCASE, id LIMIT 51 OFFSET ?`).bind(offset),
     db.prepare(`SELECT count(*) AS total FROM entries AS item ${whereClause}`)
   ]);
   const total = Number(countRes.results?.[0]?.total ?? 0);
   return json({
-    entries: results.slice(0, 50).map((entry) => ({ ...entry, image_host: Boolean(entry.image_host), storage_mode: entry.storage_mode || "direct" })),
+    entries: results.slice(0, 50).map((entry) => ({
+      ...entry,
+      image_host: Boolean(entry.image_host),
+      storage_mode: entry.storage_mode || "direct",
+      storage_meta: publicStorageMeta(entry.storage_meta)
+    })),
     hasMore: results.length > 50,
     total
   });
@@ -2381,7 +2531,14 @@ async function registerEntry(db, env, body, url, tokenRow = null) {
   let metaJson = null;
   if (body?.storage_meta !== undefined && body?.storage_meta !== null) {
     if (typeof body.storage_meta !== "object") throw new HttpError(400, "storage_meta 必须为 JSON 对象或数组");
-    metaJson = JSON.stringify(body.storage_meta);
+    let normalizedMeta = body.storage_meta;
+    if (!Array.isArray(body.storage_meta) && body.storage_meta.media !== undefined) {
+      normalizedMeta = { ...body.storage_meta };
+      const cleanMedia = sanitizeMediaMeta(body.storage_meta.media);
+      if (cleanMedia) normalizedMeta.media = cleanMedia;
+      else delete normalizedMeta.media;
+    }
+    metaJson = JSON.stringify(normalizedMeta);
     if (metaJson.length > 32768) throw new HttpError(400, "storage_meta 体积不能超过 32 KiB");
   }
 

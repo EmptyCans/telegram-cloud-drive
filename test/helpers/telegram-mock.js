@@ -173,6 +173,26 @@ export class TelegramMockController {
           mimeType,
           content: bytes
         });
+        const thumbPart = formData.get("thumbnail");
+        let thumbResult = undefined;
+        if (thumbPart instanceof Blob) {
+          const thumbBytes = new Uint8Array(await thumbPart.arrayBuffer());
+          const thumbRecord = this.putFile({
+            chatId,
+            fileName: "thumb.jpg",
+            mimeType: thumbPart.type || "image/jpeg",
+            content: thumbBytes
+          });
+          record.thumbFileId = thumbRecord.fileId;
+          record.thumbBytes = thumbBytes;
+          thumbResult = {
+            file_id: thumbRecord.fileId,
+            file_unique_id: `uniq_${thumbRecord.fileId}`,
+            width: 320,
+            height: 180,
+            file_size: thumbRecord.size
+          };
+        }
         this.sentMessages.push(record);
         return jsonResponse({
           ok: true,
@@ -184,7 +204,8 @@ export class TelegramMockController {
               file_unique_id: `uniq_${record.fileId}`,
               file_name: record.fileName,
               mime_type: record.mimeType,
-              file_size: record.size
+              file_size: record.size,
+              ...(thumbResult ? { thumbnail: thumbResult } : {})
             }
           }
         });

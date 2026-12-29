@@ -1,6 +1,7 @@
 import { isRenderedDocument, isWorkbookPreview, previewType } from "./media-types.js";
 import { localizeDrive, localizeValue, translate } from "./drive-i18n.js";
 import { createAudioPlayer, createImageViewer, createVideoPlayer } from "./media-controls.js";
+import { decodeMediaMetaHeader, mergeMediaMeta } from "./media-meta.js";
 
 const statusWrap = document.getElementById("preview-status-wrap");
 const status = document.getElementById("status");
@@ -12,6 +13,12 @@ const embedded = window.parent !== window;
 function emitParentHotkey(key) {
   if (embedded) {
     window.parent.postMessage({ type: "tcd-preview-hotkey", key }, location.origin);
+  }
+}
+
+function emitParentMediaMeta(id, meta) {
+  if (embedded && meta) {
+    window.parent.postMessage({ type: "tcd-preview-meta", id: id || "", meta }, location.origin);
   }
 }
 
@@ -95,8 +102,24 @@ function cleanEtagVersion(headers, fallback = "") {
   return raw || fallback;
 }
 
-function mountRichMedia(kind, src, { name, mediaKey = "", downloadUrl, onFail }) {
+function mountRichMedia(kind, src, {
+  name,
+  entryId = "",
+  mediaKey = "",
+  mediaMeta = null,
+  coverUrl = "",
+  spriteUrl = "",
+  authHeaders = null,
+  publicAccess = false,
+  downloadUrl,
+  onFail
+}) {
   setBodyMediaClass(kind);
+  if (mediaMeta) emitParentMediaMeta(entryId, mediaMeta);
+  const handleLoadedMeta = (runtime) => {
+    const merged = mergeMediaMeta(runtime, mediaMeta);
+    if (merged) emitParentMediaMeta(entryId, merged);
+  };
   let instance = null;
   const handleFail = () => {
     instance?.destroy();
@@ -108,8 +131,14 @@ function mountRichMedia(kind, src, { name, mediaKey = "", downloadUrl, onFail })
     instance = createVideoPlayer(src, {
       name,
       mediaKey,
+      mediaMeta,
+      posterUrl: coverUrl,
+      spriteUrl,
+      authHeaders,
+      publicAccess,
       translate,
       embedded,
+      onMetadata: handleLoadedMeta,
       onHotkey: emitParentHotkey,
       onError: handleFail
     });
@@ -117,9 +146,14 @@ function mountRichMedia(kind, src, { name, mediaKey = "", downloadUrl, onFail })
     instance = createAudioPlayer(src, {
       name,
       mediaKey,
+      mediaMeta,
+      coverUrl,
+      authHeaders,
+      publicAccess,
       downloadUrl,
       translate,
       embedded,
+      onMetadata: handleLoadedMeta,
       onHotkey: emitParentHotkey,
       onError: handleFail
     });
@@ -160,6 +194,7 @@ async function loadPreview() {
   const params = new URLSearchParams(location.search);
   const id = params.get("id");
   const hintedVer = (params.get("v") || "").trim();
+  const hintedMeta = decodeMediaMetaHeader(params.get("mm") || "");
   const localMode = params.get("local") === "1";
   const code = location.pathname.match(/^\/s\/([a-zA-Z0-9_-]{12}|[a-f0-9]{18})$/)?.[1];
   const mediaKey = code ? `share:${code}` : (id ? `entry:${id}` : "");
@@ -206,9 +241,19 @@ async function loadPreview() {
     }
     const headKind = headType.split("/")[0];
     if (headKind === "video" || headKind === "audio") {
+      const headerMeta = decodeMediaMetaHeader(headResp.headers.get("X-Media-Meta") || "");
+      const mediaMeta = mergeMediaMeta(headerMeta, hintedMeta);
+      const coverUrl = withQueryParams("/api/entries/" + id + "/preview", { thumb: "1", v: streamVer });
+      const spriteUrl = headKind === "video"
+        ? withQueryParams("/api/local/sprites/" + encodeURIComponent(id), { v: streamVer })
+        : "";
       mountRichMedia(headKind, streamSrc, {
         name: headName,
+        entryId: id,
         mediaKey,
+        mediaMeta,
+        coverUrl,
+        spriteUrl,
         downloadUrl: streamDl,
         onFail: () => downloadFallback("浏览器无法播放此文件。", streamDl, headName)
       });
@@ -225,9 +270,15 @@ async function loadPreview() {
     const hintedName = (params.get("name") || "").trim() || translate("文件");
     if (params.get("name")) document.title = hintedName;
     const hintedSrc = withQueryParams(path, { preview: "1", v: hintedVer });
+    const hintedCover = hintedMeta?.has_thumb
+      ? withQueryParams("/api/entries/" + id + "/preview", { thumb: "1", v: hintedVer })
+      : "";
     mountRichMedia(mediaHint, hintedSrc, {
       name: hintedName,
+      entryId: id,
       mediaKey,
+      mediaMeta: hintedMeta,
+      coverUrl: hintedCover,
       downloadUrl: path,
       onFail: async () => {
         try {
@@ -273,13 +324,23 @@ async function loadPreview() {
     return;
   }
   const kind = type.split("/")[0];
+  const respMediaMeta = mergeMediaMeta(
+    decodeMediaMetaHeader(response.headers.get("X-Media-Meta") || ""),
+    hintedMeta
+  );
   const byteLength = Number(response.headers.get("Content-Length")) || 0;
   if ((publicAccess || useCookieAuth) && (kind === "video" || kind === "audio") && byteLength > 256 * 1024) {
     const streamVer = cleanEtagVersion(response.headers, String(byteLength));
     await response.body?.cancel();
+    const coverBase = publicAccess ? path : ("/api/entries/" + id + "/preview");
+    const coverUrl = respMediaMeta?.has_thumb ? withQueryParams(coverBase, { thumb: "1", v: streamVer }) : "";
     mountRichMedia(kind, withQueryParams(path, { preview: "1", v: streamVer }), {
       name,
+      entryId: id,
       mediaKey,
+      mediaMeta: respMediaMeta,
+      coverUrl,
+      publicAccess,
       downloadUrl: path,
       onFail: () => downloadFallback("浏览器无法播放此文件。", path, name)
     });
@@ -327,9 +388,16 @@ async function loadPreview() {
   if (pdf && await blob.slice(0, 5).text() !== "%PDF-") throw Object.assign(new Error("文件内容不是有效的 PDF，请下载后检查。"), { homeLink: true });
   const previewObjectUrl = createTrackedObjectUrl();
   if (kind === "video" || kind === "audio") {
+    const coverBase = publicAccess ? path : ("/api/entries/" + id + "/preview");
+    const coverUrl = respMediaMeta?.has_thumb ? withQueryParams(coverBase, { thumb: "1", v: hintedVer }) : "";
     mountRichMedia(kind, previewObjectUrl, {
       name,
+      entryId: id,
       mediaKey,
+      mediaMeta: respMediaMeta,
+      coverUrl,
+      authHeaders: options.headers || null,
+      publicAccess,
       downloadUrl: previewObjectUrl,
       onFail: () => downloadFallback("浏览器无法播放此文件。", previewObjectUrl, name)
     });

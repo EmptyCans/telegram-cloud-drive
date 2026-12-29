@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -33,6 +34,7 @@ import (
 	"github.com/innboom/telegram-cloud-drive/client/internal/cloud"
 	"github.com/innboom/telegram-cloud-drive/client/internal/config"
 	"github.com/innboom/telegram-cloud-drive/client/internal/dav"
+	"github.com/innboom/telegram-cloud-drive/client/internal/mediameta"
 	"github.com/innboom/telegram-cloud-drive/client/internal/store"
 	"github.com/innboom/telegram-cloud-drive/client/internal/syncer"
 	"github.com/innboom/telegram-cloud-drive/client/internal/sysopen"
@@ -157,6 +159,17 @@ type Server struct {
 	openFlightMu sync.Mutex
 	openFlights  map[string]*openFlightCall
 
+	activeStreams   atomic.Int32
+	backfillMu      sync.Mutex
+	backfillQueue   []string
+	backfillSeen    map[string]struct{}
+	backfillRunning bool
+
+	spriteMu      sync.Mutex
+	spriteFlights map[string]context.CancelFunc
+	spriteFailed  map[string]time.Time
+	spriteSem     chan struct{}
+
 	cmdMu          sync.Mutex
 	cmdSubs        map[chan sysopen.DesktopCommand]struct{}
 	pendingCmds    []sysopen.DesktopCommand
@@ -187,6 +200,9 @@ func NewServer(cfg *config.Config, st *store.Store, cl *cloud.Client, sy *syncer
 		davLockSys:       webdav.NewMemLS(),
 		tempTracker:      cache.NewTempTracker(),
 		openFlights:      make(map[string]*openFlightCall),
+		spriteFlights:    make(map[string]context.CancelFunc),
+		spriteFailed:     make(map[string]time.Time),
+		spriteSem:        make(chan struct{}, 1),
 	}
 	if cfg != nil && cfg.DataDir != "" {
 		s.tempTracker.CleanOrphans(filepath.Join(cfg.DataDir, "tmp"))
@@ -208,22 +224,8 @@ type thumbFlightCall struct {
 
 func (s *Server) UpdateRuntime(cfg *config.Config, cl *cloud.Client, sy *syncer.Syncer, media dav.MediaBackend) {
 	cfgCopy := cfg.Clone()
-	var davH http.Handler
-	if cfgCopy != nil && stNotNil(s.store) && cl != nil && sy != nil {
-		tempDir := filepath.Join(cfgCopy.DataDir, "tmp")
-		davH = dav.NewHandler(dav.Config{
-			Prefix:        "/dav",
-			TempDir:       tempDir,
-			StorageChatID: cfgCopy.Telegram.StorageChatID,
-			Username:      cfgCopy.Server.WebDAVUsername,
-			Password:      cfgCopy.Server.WebDAVPassword,
-			Store:         s.store,
-			Cloud:         cl,
-			Syncer:        sy,
-			Media:         media,
-			LockSystem:    s.davLockSys,
-			TempTracker:   s.tempTracker,
-		})
+	if cfgCopy != nil {
+		mediameta.SetConfiguredFFmpegPath(cfgCopy.Desktop.FFmpegPath)
 	}
 	s.rtMu.Lock()
 	var thumbC, mediaC *cache.DiskCache
@@ -244,6 +246,25 @@ func (s *Server) UpdateRuntime(cfg *config.Config, cl *cloud.Client, sy *syncer.
 		} else {
 			mediaC = cache.NewDiskCache(mediaDir, mediaMax)
 		}
+	}
+	var davH http.Handler
+	if cfgCopy != nil && stNotNil(s.store) && cl != nil && sy != nil {
+		tempDir := filepath.Join(cfgCopy.DataDir, "tmp")
+		davH = dav.NewHandler(dav.Config{
+			Prefix:        "/dav",
+			TempDir:       tempDir,
+			StorageChatID: cfgCopy.Telegram.StorageChatID,
+			Username:      cfgCopy.Server.WebDAVUsername,
+			Password:      cfgCopy.Server.WebDAVPassword,
+			Store:         s.store,
+			Cloud:         cl,
+			Syncer:        sy,
+			Media:         media,
+			LockSystem:    s.davLockSys,
+			TempTracker:   s.tempTracker,
+			ThumbCache:    thumbC,
+			MediaCache:    mediaC,
+		})
 	}
 	if binder, ok := media.(PersistentChunkCacheBinder); ok {
 		binder.SetPersistentChunkStore(mediaC)
@@ -354,7 +375,9 @@ func (s *Server) HandlerWithMode(mode HandlerMode) http.Handler {
 	mux.HandleFunc("/api/local/clear-cache", s.handleClearCache(mode))
 	mux.HandleFunc("/api/local/open-entry", s.handleOpenEntry(mode))
 	mux.HandleFunc("/api/local/pick-file", s.handlePickFile(mode))
+	mux.HandleFunc("/api/local/detect-ffmpeg", s.handleDetectFFmpeg(mode))
 	mux.HandleFunc("/api/local/events", s.handleDesktopEvents(mode))
+	mux.HandleFunc("/api/local/sprites/", s.handleLocalSprites)
 
 	// Unified public/ frontend pages & static assets
 	fileServer := http.FileServer(http.FS(s.webFS))
@@ -916,6 +939,7 @@ func (s *Server) configPayload(ctx context.Context, mode HandlerMode, r *http.Re
 		"mtprotoState":         rtStatus.MTProtoState,
 		"mtprotoError":         rtStatus.MTProtoError,
 		"channelBound":         channelBound,
+		"ffmpegAvailable":      mediameta.DetectFFmpeg() != "",
 		"proxyEnabled":         effectiveProxy != "",
 		"proxySource":          proxySource,
 		"sync":                 state,
@@ -1189,6 +1213,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"mtproto_state":      rtStatus.MTProtoState,
 		"mtproto_error":      rtStatus.MTProtoError,
 		"channel_bound":      channelBound,
+		"ffmpeg_available":   mediameta.DetectFFmpeg() != "",
 		"desktop_app":        s.desktopApp,
 		"configured": map[string]bool{
 			"cloud":    snap.cfg.CloudConfigured(),
@@ -1229,6 +1254,7 @@ func (s *Server) buildLocalConfigView(ctx context.Context, snap runtimeSnapshot)
 		mediaCount, mediaBytes = snap.mediaCache.Stats()
 	}
 	openCount, openBytes = openCacheStats(cfg)
+	effFF, detFF, _, srcFF := mediameta.FFmpegStatus()
 	return map[string]any{
 		"config_path": cfg.ConfigPath,
 		"data_dir":    cfg.DataDir,
@@ -1242,6 +1268,10 @@ func (s *Server) buildLocalConfigView(ctx context.Context, snap runtimeSnapshot)
 			"mtproto_state":      rtStatus.MTProtoState,
 			"mtproto_error":      rtStatus.MTProtoError,
 			"channel_bound":      s.isChannelBound(ctx, cfg),
+			"ffmpeg_available":   effFF != "",
+			"ffmpeg_effective":   effFF,
+			"ffmpeg_detected":    detFF,
+			"ffmpeg_source":      srcFF,
 			"effective_proxy":    effectiveProxy,
 			"proxy_source":       proxySource,
 			"external_listening": rtStatus.ExternalListening,
@@ -1289,6 +1319,7 @@ func (s *Server) buildLocalConfigView(ctx context.Context, snap runtimeSnapshot)
 			"close_to_tray":   cfg.Desktop.CloseToTrayEnabled(),
 			"start_minimized": cfg.Desktop.StartMinimized,
 			"external_player": cfg.Desktop.ExternalPlayer,
+			"ffmpeg_path":     cfg.Desktop.FFmpegPath,
 		},
 	}
 }
@@ -1331,6 +1362,7 @@ type localConfigPatch struct {
 		CloseToTray    *bool   `json:"close_to_tray"`
 		StartMinimized *bool   `json:"start_minimized"`
 		ExternalPlayer *string `json:"external_player"`
+		FFmpegPath     *string `json:"ffmpeg_path"`
 	} `json:"desktop"`
 }
 
@@ -1487,6 +1519,24 @@ func (s *Server) handleLocalConfig(mode HandlerMode) http.HandlerFunc {
 				}
 				if patch.Desktop.ExternalPlayer != nil {
 					next.Desktop.ExternalPlayer = strings.TrimSpace(*patch.Desktop.ExternalPlayer)
+				}
+				if patch.Desktop.FFmpegPath != nil {
+					rawFF := strings.Trim(strings.TrimSpace(*patch.Desktop.FFmpegPath), `"'`)
+					if rawFF == "" {
+						next.Desktop.FFmpegPath = ""
+					} else {
+						resolvedFF, ferr := mediameta.ResolveCustomFFmpegPath(rawFF)
+						if ferr != nil {
+							writeErr(w, http.StatusBadRequest, ferr.Error())
+							return
+						}
+						autoFF := mediameta.DetectAutoFFmpeg()
+						if autoFF != "" && mediameta.SameExecutablePath(resolvedFF, autoFF) {
+							next.Desktop.FFmpegPath = ""
+						} else {
+							next.Desktop.FFmpegPath = resolvedFF
+						}
+					}
 				}
 			}
 
@@ -1746,8 +1796,28 @@ func (s *Server) handleEntries(w http.ResponseWriter, r *http.Request) {
 	if focus != "" {
 		out["offset"] = res.Offset
 	}
-	s.prefetchEntryDocsAsync(s.snapshot(), res.Entries)
+	snap := s.snapshot()
+	s.prefetchEntryDocsAsync(snap, res.Entries)
+	s.enqueueMediaBackfill(snap, res.Entries)
 	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleDetectFFmpeg(mode HandlerMode) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.allowLocalAdmin(mode, r) {
+			writeErr(w, http.StatusForbidden, "仅允许本机回环地址访问本地配置接口")
+			return
+		}
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		det := mediameta.ForceDetectAutoFFmpeg()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"detected":  det,
+			"available": det != "",
+		})
+	}
 }
 
 func (s *Server) handleClearCache(mode HandlerMode) http.HandlerFunc {
@@ -2052,11 +2122,68 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	metaInfo := extractAndMergeUploadMediaMeta(payloadReader, size, name, r.Header)
+	var spriteCachePayload []byte
+	if size > 0 && mediameta.IsVideoFileName(name) && mediameta.DetectFFmpeg() != "" {
+		if localVidPath, lerr := upBuf.EnsureLocalFile(tempDir, s.tempTracker); lerr == nil && localVidPath != "" {
+			if metaInfo == nil {
+				metaInfo = &mediameta.Info{}
+			}
+			if metaInfo.Duration <= 0 || metaInfo.Width <= 0 {
+				dur, pw, ph := mediameta.ProbeVideoBasicFFmpeg(r.Context(), localVidPath)
+				if metaInfo.Duration <= 0 && dur > 0 {
+					metaInfo.Duration = dur
+				}
+				if metaInfo.Width <= 0 && pw > 0 && ph > 0 {
+					metaInfo.Width = pw
+					metaInfo.Height = ph
+				}
+			}
+			if len(metaInfo.CoverJPEG) == 0 {
+				if jpg, th, ok := mediameta.ExtractVideoCoverFFmpeg(r.Context(), localVidPath, metaInfo.Duration); ok {
+					metaInfo.CoverJPEG = jpg
+					metaInfo.ThumbHash = th
+					metaInfo.HasThumb = true
+				}
+			}
+			metaInfo.Sanitize()
+			if snap.mediaCache != nil && (metaInfo.Duration <= 0 || metaInfo.Duration >= 1.5) {
+				if sheet, serr := mediameta.GenerateSpriteSheetFFmpeg(r.Context(), localVidPath, metaInfo.Duration); serr == nil && sheet != nil {
+					if metaInfo.Duration <= 0 && sheet.Duration > 0 {
+						metaInfo.Duration = sheet.Duration
+						metaInfo.Sanitize()
+					}
+					spriteCachePayload, _ = mediameta.EncodeSpriteCacheEntry(sheet)
+				}
+			}
+			if metaInfo.IsEmpty() {
+				metaInfo = nil
+			}
+		}
+	}
+	payloadReader, err = upBuf.RewindReader()
+	if err != nil {
+		markTransferErr(err.Error())
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	s.updateTransfer(txID, func(t *TransferState) {
 		t.Size = size
 		t.Uploaded = 0
 		t.Status = "uploading"
 	})
+
+	cacheUploadedArtifacts := func(entryID string, syncSeq int64) {
+		if entryID == "" {
+			return
+		}
+		if snap.thumbCache != nil && metaInfo != nil && len(metaInfo.CoverJPEG) > 0 {
+			snap.thumbCache.Put(fmt.Sprintf("%s-%d", entryID, syncSeq), metaInfo.CoverJPEG)
+		}
+		if snap.mediaCache != nil && len(spriteCachePayload) > 0 {
+			snap.mediaCache.Put(fmt.Sprintf("sprite_%s_%d", entryID, syncSeq), spriteCachePayload)
+		}
+	}
 
 	siteCfg, err := snap.cloud.GetConfig(r.Context(), false)
 	cloudLimitMiB := 20
@@ -2072,12 +2199,13 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusRequestEntityTooLarge, msg)
 			return
 		}
-		s.proxySmallUploadToCloud(w, r, snap, payloadReader, size, reqContentType, txID, parentID, name, overwrite)
+		s.proxySmallUploadToCloud(w, r, snap, payloadReader, size, reqContentType, txID, parentID, name, overwrite, nil)
 		return
 	}
 
 	if !forceMTProto && size > 0 && size <= int64(cloudLimitMiB)*miBBytes {
-		if s.proxySmallUploadToCloud(w, r, snap, payloadReader, size, reqContentType, txID, parentID, name, overwrite) {
+		injectMediaHeadersForCloudProxy(r.Header, metaInfo)
+		if s.proxySmallUploadToCloud(w, r, snap, payloadReader, size, reqContentType, txID, parentID, name, overwrite, cacheUploadedArtifacts) {
 			return
 		}
 		return
@@ -2101,7 +2229,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		mimeType = "application/octet-stream"
 	}
 
-	upRes, err := snap.media.UploadStream(r.Context(), snap.cfg.Telegram.StorageChatID, name, mimeType, payloadReader, size, func(uploaded, total int64) {
+	onProg := func(uploaded, total int64) {
 		s.updateTransfer(txID, func(t *TransferState) {
 			if uploaded > t.Uploaded {
 				t.Uploaded = uploaded
@@ -2113,7 +2241,15 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 				t.Status = "registering"
 			}
 		})
-	})
+	}
+	var upRes *tg.UploadResult
+	if richUp, ok := snap.media.(tg.RichMediaUploader); ok && metaInfo != nil && len(metaInfo.CoverJPEG) > 0 {
+		upRes, err = richUp.UploadStreamWithOptions(r.Context(), snap.cfg.Telegram.StorageChatID, name, mimeType, payloadReader, size, tg.UploadOptions{
+			ThumbJPEG: metaInfo.CoverJPEG,
+		}, onProg)
+	} else {
+		upRes, err = snap.media.UploadStream(r.Context(), snap.cfg.Telegram.StorageChatID, name, mimeType, payloadReader, size, onProg)
+	}
 	if err != nil {
 		markTransferErr(err.Error())
 		writeErr(w, http.StatusBadGateway, "MTProto 上传失败: "+err.Error())
@@ -2131,7 +2267,11 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			tags = append(tags, trimmed)
 		}
 	}
-	metaBytes, _ := json.Marshal(map[string]any{"sha256": upRes.SHA256})
+	metaMap := map[string]any{"sha256": upRes.SHA256}
+	if metaInfo != nil && !metaInfo.IsEmpty() {
+		metaMap["media"] = metaInfo
+	}
+	metaBytes, _ := json.Marshal(metaMap)
 	req := cloud.RegisterRequest{
 		Parent:      parentID,
 		Name:        name,
@@ -2160,6 +2300,9 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if regResp != nil {
+		cacheUploadedArtifacts(regResp.ID, regResp.SyncSeq)
+	}
 	if snap.syncer != nil {
 		_, _ = snap.syncer.SyncOnce(r.Context())
 	}
@@ -2297,6 +2440,35 @@ func (b *uploadSpillBuffer) RewindReader() (io.ReadSeeker, error) {
 	return bytes.NewReader(b.mem), nil
 }
 
+func (b *uploadSpillBuffer) EnsureLocalFile(tempDir string, tracker *cache.TempTracker) (string, error) {
+	if b.tmp != nil && b.tmpPath != "" {
+		_ = b.tmp.Sync()
+		return b.tmpPath, nil
+	}
+	if err := os.MkdirAll(tempDir, 0o755); err != nil {
+		return "", err
+	}
+	tmp, err := os.CreateTemp(tempDir, "webui-up-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(b.mem); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	_ = tmp.Sync()
+	if tracker != nil {
+		tracker.Register(tmpPath)
+	}
+	b.tmp = tmp
+	b.tmpPath = tmpPath
+	b.tracker = tracker
+	b.mem = nil
+	return tmpPath, nil
+}
+
 func (b *uploadSpillBuffer) Close() error {
 	b.mem = nil
 	if b.tmp != nil {
@@ -2313,7 +2485,7 @@ func (b *uploadSpillBuffer) Close() error {
 	return nil
 }
 
-func (s *Server) proxySmallUploadToCloud(w http.ResponseWriter, r *http.Request, snap runtimeSnapshot, payload io.Reader, size int64, contentType string, txID string, parentID *string, name string, overwrite bool) bool {
+func (s *Server) proxySmallUploadToCloud(w http.ResponseWriter, r *http.Request, snap runtimeSnapshot, payload io.Reader, size int64, contentType string, txID string, parentID *string, name string, overwrite bool, onCreated func(id string, syncSeq int64)) bool {
 	var (
 		overwriteCandidates []store.TelegramRef
 		overwriteIDs        []string
@@ -2373,6 +2545,16 @@ func (s *Server) proxySmallUploadToCloud(w http.ResponseWriter, r *http.Request,
 		}
 		if snap.syncer != nil {
 			_, _ = snap.syncer.SyncOnce(r.Context())
+		}
+		if onCreated != nil {
+			var created struct {
+				ID string `json:"id"`
+			}
+			if json.Unmarshal(rec.body.Bytes(), &created) == nil && created.ID != "" && s.store != nil {
+				if synced, gerr := s.store.GetByID(r.Context(), created.ID); gerr == nil && synced != nil {
+					onCreated(synced.ID, synced.SyncSeq)
+				}
+			}
 		}
 		if len(overwriteCandidates) > 0 && snap.media != nil && snap.cfg != nil {
 			if batches, ferr := s.store.FilterUnsharedTelegramRefs(r.Context(), overwriteCandidates, overwriteIDs, snap.cfg.Telegram.StorageChatID); ferr == nil {
@@ -2617,6 +2799,60 @@ func (s *Server) serveEntryThumb(w http.ResponseWriter, r *http.Request, snap ru
 			}
 		}
 
+		// 1.5. Embedded album art for historical audio/music files without Telegram native thumbs:
+		// read only the tag header chunks via StreamReader without downloading the full audio file.
+		effMime := entry.MimeType()
+		if effMime == "application/octet-stream" {
+			if byExt := mime.TypeByExtension(filepath.Ext(entry.Name)); byExt != "" {
+				effMime = byExt
+			}
+		}
+		if snap.media != nil && msgID > 0 && (strings.HasPrefix(effMime, "audio/") || isInspectableMediaExt(entry.Name)) {
+			if stream, streamSize, err := snap.media.OpenStream(sfCtx, chatID, msgID, entry.FileSize()); err == nil {
+				info := mediameta.Inspect(stream, streamSize, entry.Name)
+				_ = stream.Close()
+				if info != nil && !info.IsEmpty() {
+					s.persistBackfilledMetaAsync(snap, entry, info)
+					if len(info.CoverJPEG) > 0 {
+						if snap.thumbCache != nil {
+							snap.thumbCache.Put(cacheKey, info.CoverJPEG)
+						}
+						return thumbFlightResult{data: info.CoverJPEG, ct: "image/jpeg", ok: true}
+					}
+				}
+			}
+		}
+		// 1.6. Fallback video frame extraction via optional system ffmpeg for historical videos
+		// that lack a built-in Telegram PhotoSize thumbnail (e.g. legacy uploads).
+		if (strings.HasPrefix(effMime, "video/") || mediameta.IsVideoFileName(entry.Name)) &&
+			entry.FileSize() > 0 && mediameta.DetectFFmpeg() != "" {
+			knownMeta := parseEntryMediaInfo(entry.StorageMeta)
+			var knownDur float64
+			if knownMeta != nil {
+				knownDur = knownMeta.Duration
+			}
+			var extractedJPG []byte
+			var extractedHash string
+			s.withEphemeralLoopbackStream(sfCtx, entry, func(streamURL string) {
+				if jpg, th, ok := mediameta.ExtractVideoCoverFFmpeg(sfCtx, streamURL, knownDur); ok {
+					extractedJPG = jpg
+					extractedHash = th
+				}
+			})
+			if len(extractedJPG) > 0 {
+				if snap.thumbCache != nil {
+					snap.thumbCache.Put(cacheKey, extractedJPG)
+				}
+				if extractedHash != "" && (knownMeta == nil || knownMeta.ThumbHash == "") {
+					s.mergeEntryThumbHashAsync(snap, entry, knownMeta, extractedHash)
+				}
+				return thumbFlightResult{data: extractedJPG, ct: "image/jpeg", ok: true}
+			}
+		}
+		if !strings.HasPrefix(effMime, "image/") {
+			return thumbFlightResult{}
+		}
+
 		// 2. Fallback for images without Telegram native thumbnails (e.g. large PNGs):
 		// fetch full image once (<=20 MiB), store full image in LRU mediaCache, and
 		// downscale locally under concurrency semaphore into thumbCache.
@@ -2682,6 +2918,10 @@ func (s *Server) serveEntryThumb(w http.ResponseWriter, r *http.Request, snap ru
 }
 
 func (s *Server) serveEntryMedia(w http.ResponseWriter, r *http.Request, id string, inline bool) {
+	s.serveEntryMediaInternal(w, r, id, inline, false)
+}
+
+func (s *Server) serveEntryMediaInternal(w http.ResponseWriter, r *http.Request, id string, inline bool, backgroundProbe bool) {
 	snap := s.snapshot()
 	entry, err := s.store.GetByID(r.Context(), id)
 	if errors.Is(err, store.ErrNotFound) {
@@ -2697,18 +2937,24 @@ func (s *Server) serveEntryMedia(w http.ResponseWriter, r *http.Request, id stri
 		return
 	}
 
-	if inline && r.URL.Query().Get("thumb") == "1" {
-		if s.serveEntryThumb(w, r, snap, entry) {
-			return
-		}
-	}
-
 	ctype := entry.MimeType()
 	if ctype == "application/octet-stream" {
 		if byExt := mime.TypeByExtension(filepath.Ext(entry.Name)); byExt != "" {
 			ctype = byExt
 		}
 	}
+
+	if inline && r.URL.Query().Get("thumb") == "1" {
+		if s.serveEntryThumb(w, r, snap, entry) {
+			return
+		}
+		if !strings.HasPrefix(ctype, "image/") {
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+	}
+
 	cacheControl := "private, no-cache"
 	if inline && (strings.HasPrefix(ctype, "video/") || strings.HasPrefix(ctype, "audio/")) {
 		cacheControl = "private, max-age=1800"
@@ -2728,6 +2974,7 @@ func (s *Server) serveEntryMedia(w http.ResponseWriter, r *http.Request, id stri
 		disposition = "inline"
 	}
 	encodedName := url.PathEscape(entry.Name)
+	mediaMetaHdr := encodeEntryMediaMetaHeader(entry.StorageMeta)
 	setMediaHeaders := func() {
 		w.Header().Set("Content-Type", ctype)
 		w.Header().Set("X-File-Mime", ctype)
@@ -2736,6 +2983,9 @@ func (s *Server) serveEntryMedia(w http.ResponseWriter, r *http.Request, id stri
 		w.Header().Set("ETag", etag)
 		w.Header().Set("Cache-Control", cacheControl)
 		w.Header().Set("Vary", "Cookie, Authorization")
+		if mediaMetaHdr != "" {
+			w.Header().Set("X-Media-Meta", mediaMetaHdr)
+		}
 	}
 
 	// Fast path for HEAD metadata probes (html-preview.js & external players):
@@ -2816,6 +3066,11 @@ func (s *Server) serveEntryMedia(w http.ResponseWriter, r *http.Request, id stri
 		}
 	}
 	defer reader.Close()
+
+	if !backgroundProbe {
+		s.activeStreams.Add(1)
+		defer s.activeStreams.Add(-1)
+	}
 
 	setMediaHeaders()
 	http.ServeContent(w, r, entry.Name, entry.CreatedTime(), reader)
@@ -2953,4 +3208,485 @@ func writeCloudError(w http.ResponseWriter, err error) {
 		return
 	}
 	writeErr(w, http.StatusBadGateway, err.Error())
+}
+
+func decodeHeaderBase64(raw string, maxChars int) ([]byte, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > maxChars {
+		return nil, false
+	}
+	norm := strings.NewReplacer("-", "+", "_", "/").Replace(trimmed)
+	if rem := len(norm) % 4; rem != 0 {
+		norm += strings.Repeat("=", 4-rem)
+	}
+	out, err := base64.StdEncoding.DecodeString(norm)
+	if err != nil || len(out) == 0 {
+		return nil, false
+	}
+	return out, true
+}
+
+func extractAndMergeUploadMediaMeta(rs io.ReadSeeker, size int64, fileName string, hdr http.Header) *mediameta.Info {
+	var clientMeta *mediameta.Info
+	if raw, ok := decodeHeaderBase64(hdr.Get("X-Media-Meta"), 4096); ok {
+		var parsed mediameta.Info
+		if json.Unmarshal(raw, &parsed) == nil {
+			parsed.Sanitize()
+			if !parsed.IsEmpty() {
+				clientMeta = &parsed
+			}
+		}
+	}
+	var clientThumb []byte
+	if raw, ok := decodeHeaderBase64(hdr.Get("X-Media-Thumb"), 131072); ok && len(raw) >= 32 && len(raw) <= 98304 {
+		if raw[0] == 0xFF && raw[1] == 0xD8 && raw[2] == 0xFF {
+			clientThumb = raw
+		}
+	}
+
+	serverMeta := mediameta.Inspect(rs, size, fileName)
+	if serverMeta == nil {
+		if clientMeta == nil && len(clientThumb) == 0 {
+			return nil
+		}
+		serverMeta = &mediameta.Info{}
+	}
+	serverMeta.MergeClientFallback(clientMeta, clientThumb)
+	if serverMeta.IsEmpty() {
+		return nil
+	}
+	return serverMeta
+}
+
+func injectMediaHeadersForCloudProxy(hdr http.Header, info *mediameta.Info) {
+	if hdr == nil || info == nil || info.IsEmpty() {
+		return
+	}
+	if b, err := json.Marshal(info); err == nil && len(b) <= 3072 {
+		hdr.Set("X-Media-Meta", base64.StdEncoding.EncodeToString(b))
+	}
+	if hdr.Get("X-Media-Thumb") == "" && len(info.CoverJPEG) > 0 && len(info.CoverJPEG) <= 98304 {
+		hdr.Set("X-Media-Thumb", base64.StdEncoding.EncodeToString(info.CoverJPEG))
+	}
+}
+
+func encodeEntryMediaMetaHeader(raw json.RawMessage) string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	var wrapper struct {
+		Media *mediameta.Info `json:"media"`
+	}
+	if json.Unmarshal(raw, &wrapper) != nil || wrapper.Media == nil {
+		return ""
+	}
+	wrapper.Media.Sanitize()
+	if wrapper.Media.IsEmpty() {
+		return ""
+	}
+	b, err := json.Marshal(wrapper.Media)
+	if err != nil || len(b) == 0 {
+		return ""
+	}
+	return base64.StdEncoding.EncodeToString(b)
+}
+
+func isInspectableMediaExt(name string) bool {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".mp3", ".flac", ".wav", ".ogg", ".opus", ".m4a", ".mp4", ".mov", ".m4v", ".mkv", ".webm":
+		return true
+	}
+	return false
+}
+
+func entryHasMediaMeta(raw json.RawMessage) bool {
+	if len(raw) == 0 || string(raw) == "null" {
+		return false
+	}
+	var wrapper struct {
+		Media *mediameta.Info `json:"media"`
+	}
+	return json.Unmarshal(raw, &wrapper) == nil && wrapper.Media != nil && !wrapper.Media.IsEmpty()
+}
+
+func (s *Server) persistBackfilledMetaAsync(snap runtimeSnapshot, entry *store.Entry, info *mediameta.Info) {
+	if entry == nil || info == nil || info.IsEmpty() || entryHasMediaMeta(entry.StorageMeta) {
+		return
+	}
+	cp := *info
+	cp.CoverJPEG = nil
+	cp.Sanitize()
+	if cp.IsEmpty() {
+		return
+	}
+	if s.store != nil {
+		_ = s.store.MergeEntryMediaMeta(context.Background(), entry.ID, &cp)
+	}
+	if snap.cloud != nil {
+		go func(id string, meta mediameta.Info) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_ = snap.cloud.UpdateEntryMediaMeta(ctx, id, &meta)
+		}(entry.ID, cp)
+	}
+}
+
+func (s *Server) enqueueMediaBackfill(snap runtimeSnapshot, entries []store.Entry) {
+	if snap.media == nil || snap.cfg == nil || s.store == nil || len(entries) == 0 {
+		return
+	}
+	s.cmdMu.Lock()
+	closed := s.cmdClosed
+	s.cmdMu.Unlock()
+	if closed {
+		return
+	}
+
+	s.backfillMu.Lock()
+	if s.backfillSeen == nil {
+		s.backfillSeen = make(map[string]struct{})
+	}
+	added := 0
+	for i := range entries {
+		e := &entries[i]
+		if e.Kind != "file" || e.FileSize() <= 0 || e.TelegramMessageID == nil || *e.TelegramMessageID == "" {
+			continue
+		}
+		if !isInspectableMediaExt(e.Name) || entryHasMediaMeta(e.StorageMeta) {
+			continue
+		}
+		if _, seen := s.backfillSeen[e.ID]; seen {
+			continue
+		}
+		if len(s.backfillQueue) >= 64 {
+			break
+		}
+		s.backfillSeen[e.ID] = struct{}{}
+		s.backfillQueue = append(s.backfillQueue, e.ID)
+		added++
+	}
+	shouldStart := added > 0 && !s.backfillRunning
+	if shouldStart {
+		s.backfillRunning = true
+	}
+	s.backfillMu.Unlock()
+
+	if shouldStart {
+		go s.runMediaBackfillLoop()
+	}
+}
+
+func (s *Server) runMediaBackfillLoop() {
+	defer func() {
+		s.backfillMu.Lock()
+		s.backfillRunning = false
+		s.backfillMu.Unlock()
+	}()
+
+	for {
+		s.cmdMu.Lock()
+		closed := s.cmdClosed
+		s.cmdMu.Unlock()
+		if closed {
+			return
+		}
+
+		// Yield politely whenever an active video/audio stream is reading from Telegram.
+		if s.activeStreams.Load() > 0 {
+			time.Sleep(500 * time.Millisecond)
+			continue
+		}
+
+		s.backfillMu.Lock()
+		if len(s.backfillQueue) == 0 {
+			s.backfillMu.Unlock()
+			return
+		}
+		id := s.backfillQueue[0]
+		s.backfillQueue = s.backfillQueue[1:]
+		s.backfillMu.Unlock()
+
+		snap := s.snapshot()
+		if snap.media == nil || snap.cfg == nil || s.store == nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		entry, err := s.store.GetByID(ctx, id)
+		if err == nil && entry != nil && !entryHasMediaMeta(entry.StorageMeta) {
+			chatID, msgID := resolveEntryChatMsg(snap.cfg, entry)
+			if chatID < 0 && msgID > 0 {
+				if stream, streamSize, oerr := snap.media.OpenStream(ctx, chatID, msgID, entry.FileSize()); oerr == nil {
+					info := mediameta.Inspect(stream, streamSize, entry.Name)
+					_ = stream.Close()
+					if info != nil && !info.IsEmpty() {
+						if len(info.CoverJPEG) > 0 && snap.thumbCache != nil {
+							snap.thumbCache.Put(fmt.Sprintf("%s-%d", entry.ID, entry.SyncSeq), info.CoverJPEG)
+						}
+						s.persistBackfilledMetaAsync(snap, entry, info)
+					}
+				}
+			}
+		}
+		cancel()
+		time.Sleep(260 * time.Millisecond)
+	}
+}
+
+func parseEntryMediaInfo(raw json.RawMessage) *mediameta.Info {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	var wrapper struct {
+		Media *mediameta.Info `json:"media"`
+	}
+	if json.Unmarshal(raw, &wrapper) != nil || wrapper.Media == nil {
+		return nil
+	}
+	wrapper.Media.Sanitize()
+	if wrapper.Media.IsEmpty() {
+		return nil
+	}
+	return wrapper.Media
+}
+
+func (s *Server) mergeEntryThumbHashAsync(snap runtimeSnapshot, entry *store.Entry, existing *mediameta.Info, thumbHash string) {
+	if entry == nil || thumbHash == "" {
+		return
+	}
+	var next mediameta.Info
+	if existing != nil {
+		next = *existing
+	}
+	next.ThumbHash = thumbHash
+	next.CoverJPEG = nil
+	next.Sanitize()
+	if next.IsEmpty() {
+		return
+	}
+	if s.store != nil {
+		_ = s.store.MergeEntryMediaMeta(context.Background(), entry.ID, &next)
+	}
+	if snap.cloud != nil {
+		go func(id string, meta mediameta.Info) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_ = snap.cloud.UpdateEntryMediaMeta(ctx, id, &meta)
+		}(entry.ID, next)
+	}
+}
+
+func (s *Server) withEphemeralLoopbackStream(ctx context.Context, entry *store.Entry, fn func(streamURL string)) {
+	if entry == nil || fn == nil {
+		return
+	}
+	var tokBytes [16]byte
+	if _, err := rand.Read(tokBytes[:]); err != nil {
+		return
+	}
+	secretPrefix := "/probe/" + hex.EncodeToString(tokBytes[:]) + "/"
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return
+	}
+	srv := &http.Server{
+		ReadHeaderTimeout: 10 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !strings.HasPrefix(r.URL.Path, secretPrefix) {
+				http.NotFound(w, r)
+				return
+			}
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			s.serveEntryMediaInternal(w, r.WithContext(ctx), entry.ID, false, true)
+		}),
+	}
+	go func() {
+		_ = srv.Serve(ln)
+	}()
+	defer func() {
+		_ = srv.Close()
+		_ = ln.Close()
+	}()
+
+	streamURL := "http://" + ln.Addr().String() + secretPrefix + url.PathEscape(entry.Name)
+	fn(streamURL)
+}
+
+func (s *Server) handleLocalSprites(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	id := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/local/sprites/"), "/")
+	if id == "" {
+		writeErr(w, http.StatusNotFound, "missing entry id")
+		return
+	}
+
+	snap := s.snapshot()
+	if s.store == nil || snap.mediaCache == nil {
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	entry, err := s.store.GetByID(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "文件不存在")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if entry.Kind != "file" || entry.FileSize() <= 0 {
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
+	etag := fmt.Sprintf(`"sprite-%s-%d"`, entry.ID, entry.SyncSeq)
+	if etagMatches(r.Header.Get("If-None-Match"), etag) {
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Cache-Control", "private, max-age=86400")
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+
+	spriteKey := fmt.Sprintf("sprite_%s_%d", entry.ID, entry.SyncSeq)
+	if raw, ok := snap.mediaCache.Get(spriteKey); ok {
+		if sheet, hdrJSON, decOK := mediameta.DecodeSpriteCacheEntry(raw); decOK && sheet != nil {
+			w.Header().Set("Content-Type", "image/jpeg")
+			w.Header().Set("Cache-Control", "private, max-age=86400")
+			w.Header().Set("ETag", etag)
+			w.Header().Set("X-Sprite-Meta", hdrJSON)
+			w.Header().Set("Content-Length", strconv.Itoa(len(sheet.JPEG)))
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(sheet.JPEG)
+			}
+			return
+		}
+	}
+
+	effMime := entry.MimeType()
+	if effMime == "application/octet-stream" {
+		if byExt := mime.TypeByExtension(filepath.Ext(entry.Name)); byExt != "" {
+			effMime = byExt
+		}
+	}
+	if (!strings.HasPrefix(effMime, "video/") && !mediameta.IsVideoFileName(entry.Name)) || mediameta.DetectFFmpeg() == "" {
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
+	knownMeta := parseEntryMediaInfo(entry.StorageMeta)
+	if knownMeta != nil && knownMeta.Duration > 0 && knownMeta.Duration < 1.5 {
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
+	s.spriteMu.Lock()
+	if failedAt, failed := s.spriteFailed[spriteKey]; failed {
+		if time.Since(failedAt) < 10*time.Minute {
+			s.spriteMu.Unlock()
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		delete(s.spriteFailed, spriteKey)
+	}
+	s.spriteMu.Unlock()
+
+	if !s.triggerAsyncSpriteGeneration(snap, entry, spriteKey, knownMeta) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusAccepted, map[string]any{"status": "generating"})
+}
+
+func (s *Server) triggerAsyncSpriteGeneration(snap runtimeSnapshot, entry *store.Entry, spriteKey string, knownMeta *mediameta.Info) bool {
+	s.cmdMu.Lock()
+	closed := s.cmdClosed
+	s.cmdMu.Unlock()
+	if closed || snap.mediaCache == nil || entry == nil {
+		return false
+	}
+
+	s.spriteMu.Lock()
+	if _, running := s.spriteFlights[spriteKey]; running {
+		s.spriteMu.Unlock()
+		return true
+	}
+	if len(s.spriteFlights) >= 8 {
+		s.spriteMu.Unlock()
+		return false
+	}
+	workCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	s.spriteFlights[spriteKey] = cancel
+	s.spriteMu.Unlock()
+
+	entryCopy := *entry
+	var knownDur float64
+	if knownMeta != nil {
+		knownDur = knownMeta.Duration
+	}
+
+	go func() {
+		defer func() {
+			cancel()
+			s.spriteMu.Lock()
+			delete(s.spriteFlights, spriteKey)
+			s.spriteMu.Unlock()
+		}()
+
+		select {
+		case s.spriteSem <- struct{}{}:
+			defer func() { <-s.spriteSem }()
+		case <-workCtx.Done():
+			return
+		}
+
+		s.cmdMu.Lock()
+		isClosed := s.cmdClosed
+		s.cmdMu.Unlock()
+		if isClosed {
+			return
+		}
+
+		curSnap := s.snapshot()
+		if curSnap.mediaCache == nil {
+			return
+		}
+		if _, ok := curSnap.mediaCache.Get(spriteKey); ok {
+			return
+		}
+
+		var built *mediameta.SpriteSheet
+		var buildErr error
+		s.withEphemeralLoopbackStream(workCtx, &entryCopy, func(streamURL string) {
+			built, buildErr = mediameta.GenerateSpriteSheetFFmpeg(workCtx, streamURL, knownDur)
+		})
+		if buildErr != nil || built == nil {
+			if workCtx.Err() == nil {
+				s.spriteMu.Lock()
+				if len(s.spriteFailed) > 128 {
+					s.spriteFailed = make(map[string]time.Time)
+				}
+				s.spriteFailed[spriteKey] = time.Now()
+				s.spriteMu.Unlock()
+			}
+			return
+		}
+		if payload, err := mediameta.EncodeSpriteCacheEntry(built); err == nil && len(payload) > 0 {
+			curSnap.mediaCache.Put(spriteKey, payload)
+		}
+	}()
+	return true
 }

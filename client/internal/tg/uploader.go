@@ -1,6 +1,7 @@
 package tg
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -36,6 +37,23 @@ type UploadResult struct {
 	SHA256    string
 }
 
+type UploadOptions struct {
+	ThumbJPEG []byte
+}
+
+type RichMediaUploader interface {
+	UploadStreamWithOptions(
+		ctx context.Context,
+		chatID int64,
+		name string,
+		mimeType string,
+		r io.Reader,
+		size int64,
+		opts UploadOptions,
+		onProgress func(uploaded, total int64),
+	) (*UploadResult, error)
+}
+
 type uploadProgressAdapter struct {
 	total int64
 	cb    func(uploaded, total int64)
@@ -59,6 +77,19 @@ func (e *Engine) UploadStream(
 	mimeType string,
 	r io.Reader,
 	size int64,
+	onProgress func(uploaded, total int64),
+) (*UploadResult, error) {
+	return e.UploadStreamWithOptions(ctx, chatID, name, mimeType, r, size, UploadOptions{}, onProgress)
+}
+
+func (e *Engine) UploadStreamWithOptions(
+	ctx context.Context,
+	chatID int64,
+	name string,
+	mimeType string,
+	r io.Reader,
+	size int64,
+	opts UploadOptions,
 	onProgress func(uploaded, total int64),
 ) (*UploadResult, error) {
 	if size < 0 {
@@ -104,6 +135,26 @@ func (e *Engine) UploadStream(
 		return nil, fmt.Errorf("mtproto upload parts failed: %w", err)
 	}
 
+	var thumbInput tg.InputFileClass
+	if len(opts.ThumbJPEG) > 0 && len(opts.ThumbJPEG) <= 256*1024 {
+		thumbUp := uploader.NewUploader(partClient).WithThreads(1)
+		if uploadedThumb, terr := thumbUp.Upload(ctx, uploader.NewUpload("thumb.jpg", bytes.NewReader(opts.ThumbJPEG), int64(len(opts.ThumbJPEG)))); terr == nil {
+			thumbInput = uploadedThumb
+		}
+	}
+
+	mediaDoc := &tg.InputMediaUploadedDocument{
+		File:      inputFile,
+		MimeType:  mimeType,
+		ForceFile: true,
+		Attributes: []tg.DocumentAttributeClass{
+			&tg.DocumentAttributeFilename{FileName: name},
+		},
+	}
+	if thumbInput != nil {
+		mediaDoc.SetThumb(thumbInput)
+	}
+
 	// Keep RandomID fixed across retries so Telegram deduplicates retried sendMedia RPCs.
 	randomID := cryptoRandomInt64()
 	var updates tg.UpdatesClass
@@ -114,14 +165,7 @@ func (e *Engine) UploadStream(
 				ChannelID:  ch.ChannelID,
 				AccessHash: ch.AccessHash,
 			},
-			Media: &tg.InputMediaUploadedDocument{
-				File:      inputFile,
-				MimeType:  mimeType,
-				ForceFile: true,
-				Attributes: []tg.DocumentAttributeClass{
-					&tg.DocumentAttributeFilename{FileName: name},
-				},
-			},
+			Media:    mediaDoc,
 			RandomID: randomID,
 		})
 		return sendErr

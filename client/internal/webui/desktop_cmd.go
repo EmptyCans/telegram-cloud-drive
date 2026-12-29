@@ -23,7 +23,7 @@ func (s *Server) SetDesktopFocusHook(fn func()) {
 	s.cmdMu.Unlock()
 }
 
-// CloseDesktopEvents terminates any active SSE streams immediately on shutdown.
+// CloseDesktopEvents terminates any active SSE streams and background media workers immediately on shutdown.
 func (s *Server) CloseDesktopEvents() {
 	s.cmdMu.Lock()
 	if s.cmdClosed {
@@ -36,6 +36,13 @@ func (s *Server) CloseDesktopEvents() {
 		delete(s.cmdSubs, ch)
 	}
 	s.cmdMu.Unlock()
+
+	s.spriteMu.Lock()
+	for k, cancel := range s.spriteFlights {
+		cancel()
+		delete(s.spriteFlights, k)
+	}
+	s.spriteMu.Unlock()
 }
 
 // DispatchDesktopCommand delivers a desktop UI command immediately to all

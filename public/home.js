@@ -1,6 +1,13 @@
 import { fileIcon } from "./file-icons.js";
 import { isClientOnlyFile, previewType } from "./media-types.js";
 import { observeCovers } from "./media-covers.js";
+import {
+  encodeMediaMetaHeader,
+  formatCompactDuration,
+  formatEntryMediaSummary,
+  getEntryMediaMeta,
+  inferCoverMediaType
+} from "./media-meta.js";
 import { createMediaPreview } from "./media-preview.js";
 import { bindListActionsSync, createScrollLineBox, entryExtension, formatEntryDate, formatEntryKind, formatEntrySize, populateDisplayName } from "./entry-format.js";
 import { localizeDrive, localizeValue, translate } from "./drive-i18n.js";
@@ -101,7 +108,14 @@ function openInLocalClient(item) {
 const preview = createMediaPreview($("home-preview"), {
   load: async (item, _type, signal) => (await fetchSharedFile(downloadAddress(item), { signal })).blob(),
   download: downloadSharedFile,
-  address: shareAddress,
+  address: (item) => {
+    const base = shareAddress(item);
+    const mm = encodeMediaMetaHeader(getEntryMediaMeta(item));
+    if (!mm) return base;
+    const u = new URL(base);
+    u.searchParams.set("mm", mm);
+    return u.href;
+  },
   openTab: (item) => window.open(shareAddress(item), "_blank", "noopener,noreferrer"),
   openClient: openInLocalClient,
   translate
@@ -138,15 +152,37 @@ function renderShare(item) {
   const tile = document.createElement("span");
   tile.className = "file-tile" + (folder ? " folder-tile" : "");
   tile.setAttribute("aria-hidden", "true");
+  const mediaMeta = !folder ? getEntryMediaMeta(item) : null;
+  const coverType = !folder ? inferCoverMediaType(item, type) : "";
   if (folder) {
     const icon = document.createElement("span");
     icon.className = "icon icon-folder";
     tile.append(icon);
   } else {
     tile.append(fileIcon(item.name, type));
-    if (!clientOnly && (type?.startsWith("image/") || type?.startsWith("video/"))) {
-      tile.dataset.coverType = type;
-      tile.dataset.coverSource = downloadAddress(item);
+    if (mediaMeta?.thumb_hash) {
+      tile.dataset.thumbHash = mediaMeta.thumb_hash;
+      if (coverType) tile.dataset.coverType = coverType;
+    }
+    if (!clientOnly) {
+      const dlUrl = downloadAddress(item);
+      if (type?.startsWith("image/")) {
+        tile.dataset.coverType = type;
+        tile.dataset.coverSource = dlUrl;
+      } else if (coverType.startsWith("video/")) {
+        tile.dataset.coverType = coverType;
+        if (mediaMeta?.has_thumb) tile.dataset.coverSource = dlUrl + "?thumb=1";
+        else if (type?.startsWith("video/")) tile.dataset.coverSource = dlUrl;
+      } else if (coverType.startsWith("audio/") && mediaMeta?.has_thumb) {
+        tile.dataset.coverType = coverType;
+        tile.dataset.coverSource = dlUrl + "?thumb=1";
+      }
+    }
+    if (mediaMeta?.duration > 0) {
+      const durBadge = document.createElement("span");
+      durBadge.className = "tile-duration-badge";
+      durBadge.textContent = formatCompactDuration(mediaMeta.duration);
+      tile.append(durBadge);
     }
   }
 
@@ -169,6 +205,28 @@ function renderShare(item) {
   }
   titleWrap.append(open);
   name.append(titleWrap);
+  if (mediaMeta) {
+    const durText = mediaMeta.duration > 0 ? formatCompactDuration(mediaMeta.duration) : "";
+    const detailText = formatEntryMediaSummary(mediaMeta, { includeDuration: false });
+    if (durText || detailText) {
+      const mediaSub = document.createElement("div");
+      mediaSub.className = "entry-media-sub" + (!detailText ? " is-dur-only" : "");
+      if (durText) {
+        const durSpan = document.createElement("span");
+        durSpan.className = "entry-media-dur";
+        durSpan.textContent = durText;
+        mediaSub.append(durSpan);
+      }
+      if (detailText) {
+        const detailSpan = document.createElement("span");
+        detailSpan.className = "entry-media-detail";
+        detailSpan.textContent = detailText;
+        mediaSub.append(detailSpan);
+      }
+      mediaSub.title = [durText, detailText].filter(Boolean).join(" · ");
+      name.append(mediaSub);
+    }
+  }
 
   const meta = document.createElement("div");
   meta.className = "entry-meta";

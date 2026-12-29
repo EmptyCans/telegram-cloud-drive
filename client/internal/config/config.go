@@ -71,6 +71,7 @@ type DesktopConfig struct {
 	CloseToTray    *bool  `toml:"close_to_tray"`
 	StartMinimized bool   `toml:"start_minimized"`
 	ExternalPlayer string `toml:"external_player"`
+	FFmpegPath     string `toml:"ffmpeg_path"`
 }
 
 func BoolPtr(v bool) *bool {
@@ -240,6 +241,7 @@ func (c *Config) Normalize() {
 	c.Server.Listen = strings.TrimSpace(c.Server.Listen)
 	c.Server.WebDAVUsername = strings.TrimSpace(c.Server.WebDAVUsername)
 	c.Desktop.ExternalPlayer = strings.TrimSpace(c.Desktop.ExternalPlayer)
+	c.Desktop.FFmpegPath = strings.Trim(strings.TrimSpace(c.Desktop.FFmpegPath), `"'`)
 	if c.Server.Listen == "" {
 		c.Server.Listen = "127.0.0.1:8788"
 	}

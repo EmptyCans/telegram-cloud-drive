@@ -1,3 +1,5 @@
+import { thumbHashToDataURL } from "./media-meta.js";
+
 const coverBlobCache = new Map();
 const maxCachedCovers = 240;
 
@@ -71,6 +73,7 @@ async function makeVideoCoverFromUrl(url, signal, revokeAfter = false) {
 }
 
 async function makeCover(blob, type, signal) {
+  if (!blob || blob.size === 0) return null;
   const source = blob.slice(0, blob.size, type);
   if (type.startsWith("image/")) {
     const image = await createImageBitmap(source);
@@ -81,6 +84,11 @@ async function makeCover(blob, type, signal) {
     }
   }
   return makeVideoCoverFromUrl(URL.createObjectURL(source), signal, true);
+}
+
+function replaceTileVisualKeepBadges(tile, imageNode) {
+  const badges = [...tile.querySelectorAll(".tile-duration-badge")];
+  tile.replaceChildren(imageNode, ...badges);
 }
 
 export function observeCovers(grid, headers, options = {}) {
@@ -96,7 +104,24 @@ export function observeCovers(grid, headers, options = {}) {
   const keyPrefix = (hasBearer || credentials !== "omit") ? "auth:" : "pub:";
   let active = 0;
 
-  function mountCover(tile, cover, type, immediate = false) {
+  function mountThumbHash(tile) {
+    const hash = tile.dataset.thumbHash;
+    if (!hash) return false;
+    const dataUrl = thumbHashToDataURL(hash);
+    if (!dataUrl) return false;
+    const type = tile.dataset.coverType || "";
+    const image = document.createElement("img");
+    image.alt = "";
+    image.decoding = "async";
+    image.className = "is-thumbhash-img";
+    image.src = dataUrl;
+    tile.classList.add("media-cover", "media-cover-instant", "is-thumbhash");
+    tile.classList.toggle("video-cover", type.startsWith("video/"));
+    replaceTileVisualKeepBadges(tile, image);
+    return true;
+  }
+
+  function mountCover(tile, cover, type = "", immediate = false) {
     const prevUrl = tileObjectUrls.get(tile);
     if (prevUrl) {
       URL.revokeObjectURL(prevUrl);
@@ -109,15 +134,17 @@ export function observeCovers(grid, headers, options = {}) {
     image.alt = "";
     image.decoding = "async";
     image.src = url;
+    tile.classList.remove("is-thumbhash");
     tile.classList.add("media-cover");
-    if (immediate) tile.classList.add("media-cover-instant");
+    tile.classList.toggle("media-cover-instant", immediate);
     tile.classList.toggle("video-cover", type.startsWith("video/"));
-    tile.replaceChildren(image);
+    replaceTileVisualKeepBadges(tile, image);
   }
 
   async function fill(tile) {
-    const type = tile.dataset.coverType;
+    const type = tile.dataset.coverType || "";
     const sourceUrl = tile.dataset.coverSource;
+    if (!sourceUrl) return;
     const cacheKey = keyPrefix + sourceUrl;
     const cached = coverBlobCache.get(cacheKey);
     if (cached) {
@@ -126,7 +153,8 @@ export function observeCovers(grid, headers, options = {}) {
       return;
     }
     let cover;
-    if (!hasBearer && type.startsWith("video/")) {
+    const isDedicatedThumb = /[?&]thumb=1(?:&|$)/.test(sourceUrl);
+    if (!isDedicatedThumb && !hasBearer && type.startsWith("video/")) {
       const separator = sourceUrl.includes("?") ? "&" : "?";
       cover = await makeVideoCoverFromUrl(sourceUrl + separator + "preview=1", signal, false);
     } else {
@@ -136,9 +164,11 @@ export function observeCovers(grid, headers, options = {}) {
         signal,
         priority: "low"
       });
-      if (!response.ok) return;
+      if (!response.ok || response.status === 204) return;
       const responseType = response.headers.get("Content-Type")?.split(";")[0].trim() || type;
-      cover = await makeCover(await response.blob(), responseType, signal);
+      const blob = await response.blob();
+      if (!blob || blob.size === 0) return;
+      cover = await makeCover(blob, responseType, signal);
     }
     if (!cover || signal.aborted) return;
     rememberCover(cacheKey, cover);
@@ -150,7 +180,7 @@ export function observeCovers(grid, headers, options = {}) {
       active += 1;
       const next = pendingImages.shift() ?? pendingVideos.shift();
       fill(next).catch(() => {
-        // Keep the file icon if the browser cannot render a cover.
+        // Keep the ThumbHash placeholder or file icon if no sharp cover can be rendered.
       }).finally(() => {
         active -= 1;
         processQueue();
@@ -162,7 +192,10 @@ export function observeCovers(grid, headers, options = {}) {
     for (const entry of entries) {
       if (!entry.isIntersecting) continue;
       observer.unobserve(entry.target);
-      const bucket = entry.target.dataset.coverType?.startsWith("video/") ? pendingVideos : pendingImages;
+      const isLegacyVideoProbe =
+        entry.target.dataset.coverType?.startsWith("video/") &&
+        !/[?&]thumb=1(?:&|$)/.test(entry.target.dataset.coverSource || "");
+      const bucket = isLegacyVideoProbe ? pendingVideos : pendingImages;
       bucket.push(entry.target);
     }
     processQueue();
@@ -170,18 +203,27 @@ export function observeCovers(grid, headers, options = {}) {
 
   function observe(container) {
     if (!container) return;
-    const candidates = container.matches?.("[data-cover-type]")
+    const selector = "[data-cover-type], [data-thumb-hash]";
+    const candidates = container.matches?.(selector)
       ? [container]
-      : container.querySelectorAll("[data-cover-type]");
+      : container.querySelectorAll(selector);
     for (const tile of candidates) {
       if (observedTiles.has(tile)) continue;
       observedTiles.add(tile);
-      const cacheKey = keyPrefix + tile.dataset.coverSource;
-      const cached = coverBlobCache.get(cacheKey);
-      if (cached) {
-        rememberCover(cacheKey, cached);
-        mountCover(tile, cached, tile.dataset.coverType, true);
-      } else {
+      const sourceUrl = tile.dataset.coverSource;
+      if (sourceUrl) {
+        const cacheKey = keyPrefix + sourceUrl;
+        const cached = coverBlobCache.get(cacheKey);
+        if (cached) {
+          rememberCover(cacheKey, cached);
+          mountCover(tile, cached, tile.dataset.coverType || "", true);
+          continue;
+        }
+      }
+      if (tile.dataset.thumbHash) {
+        mountThumbHash(tile);
+      }
+      if (sourceUrl) {
         observer.observe(tile);
       }
     }

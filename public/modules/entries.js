@@ -1,6 +1,13 @@
 import { createMediaPreview } from "../media-preview.js";
 import { isClientOnlyFile, previewType } from "../media-types.js";
 import { observeCovers } from "../media-covers.js";
+import {
+  encodeMediaMetaHeader,
+  formatCompactDuration,
+  formatEntryMediaSummary,
+  getEntryMediaMeta,
+  inferCoverMediaType
+} from "../media-meta.js";
 import { fileIcon } from "../file-icons.js";
 import { localizeValue, translate } from "../drive-i18n.js";
 import {
@@ -807,21 +814,30 @@ export function initEntriesModule(ctx) {
 
   function previewAddress(item) {
     const ver = item.sync_seq ?? item.size ?? "";
+    const mm = encodeMediaMetaHeader(getEntryMediaMeta(item));
+    const withMetaHint = (rawHref) => {
+      if (!mm) return rawHref;
+      const u = new URL(rawHref, location.origin);
+      u.searchParams.set("mm", mm);
+      return u.href;
+    };
     if (state.isLocalClient) {
       const url = new URL("/html-preview", location.origin);
       url.searchParams.set("id", item.id);
       url.searchParams.set("local", "1");
       if (ver !== "") url.searchParams.set("v", String(ver));
+      if (mm) url.searchParams.set("mm", mm);
       return url.href;
     }
     if (item.share_code && !commands.shareExpired(item)) {
-      return commands.shareAddress(item);
+      return withMetaHint(commands.shareAddress(item));
     }
     if (item.folder_file_code) {
-      return commands.shareAddress({ share_code: item.folder_file_code });
+      return withMetaHint(commands.shareAddress({ share_code: item.folder_file_code }));
     }
     const url = new URL("/html-preview", location.origin);
     url.searchParams.set("id", item.id);
+    if (mm) url.searchParams.set("mm", mm);
     if (!state.token) {
       const type = previewType(item);
       if (type?.startsWith("video/")) {
@@ -1040,12 +1056,28 @@ export function initEntriesModule(ctx) {
     const tile = document.createElement("span");
     tile.className = "file-tile" + (folder ? " folder-tile" : "");
     tile.setAttribute("aria-hidden", "true");
-    if (!folder && !webRestricted && !(state.isLocalClient && Number(item.size ?? 0) > 20 * MiB && type?.startsWith("video/")) && (type?.startsWith("image/") || type?.startsWith("video/"))) {
-      tile.dataset.coverType = type;
-      if (state.isLocalClient && type.startsWith("image/")) {
+    const mediaMeta = !folder ? getEntryMediaMeta(item) : null;
+    const coverType = !folder ? inferCoverMediaType(item, type) : "";
+    if (!folder) {
+      if (mediaMeta?.thumb_hash) {
+        tile.dataset.thumbHash = mediaMeta.thumb_hash;
+        if (coverType) tile.dataset.coverType = coverType;
+      }
+      if (state.isLocalClient && (coverType.startsWith("image/") || coverType.startsWith("video/") || coverType.startsWith("audio/"))) {
+        tile.dataset.coverType = coverType;
         tile.dataset.coverSource = itemPath(item) + "/preview?thumb=1";
-      } else {
-        tile.dataset.coverSource = itemPath(item) + (type.startsWith("image/") ? "/preview" : "/download");
+      } else if (!webRestricted) {
+        if (type?.startsWith("image/")) {
+          tile.dataset.coverType = type;
+          tile.dataset.coverSource = itemPath(item) + "/preview";
+        } else if (coverType.startsWith("video/")) {
+          tile.dataset.coverType = coverType;
+          if (mediaMeta?.has_thumb) tile.dataset.coverSource = itemPath(item) + "/preview?thumb=1";
+          else if (type?.startsWith("video/")) tile.dataset.coverSource = itemPath(item) + "/download";
+        } else if (coverType.startsWith("audio/") && mediaMeta?.has_thumb) {
+          tile.dataset.coverType = coverType;
+          tile.dataset.coverSource = itemPath(item) + "/preview?thumb=1";
+        }
       }
     }
     if (folder) {
@@ -1054,6 +1086,12 @@ export function initEntriesModule(ctx) {
       tile.append(icon);
     } else {
       tile.append(fileIcon(item.name, type));
+      if (mediaMeta?.duration > 0) {
+        const durBadge = document.createElement("span");
+        durBadge.className = "tile-duration-badge";
+        durBadge.textContent = formatCompactDuration(mediaMeta.duration);
+        tile.append(durBadge);
+      }
     }
     const name = document.createElement("div");
     name.className = "entry-name";
@@ -1086,6 +1124,28 @@ export function initEntriesModule(ctx) {
       clientBadge.className = "sharing-badge is-inherited";
       clientBadge.textContent = "MTProto";
       statusRow.append(clientBadge);
+    }
+    if (mediaMeta) {
+      const durText = mediaMeta.duration > 0 ? formatCompactDuration(mediaMeta.duration) : "";
+      const detailText = formatEntryMediaSummary(mediaMeta, { includeDuration: false });
+      if (durText || detailText) {
+        const mediaChip = document.createElement("small");
+        mediaChip.className = "entry-media-chip" + (!detailText ? " is-dur-only" : "");
+        if (durText) {
+          const durSpan = document.createElement("span");
+          durSpan.className = "entry-media-dur";
+          durSpan.textContent = durText;
+          mediaChip.append(durSpan);
+        }
+        if (detailText) {
+          const detailSpan = document.createElement("span");
+          detailSpan.className = "entry-media-detail";
+          detailSpan.textContent = detailText;
+          mediaChip.append(detailSpan);
+        }
+        mediaChip.title = [durText, detailText].filter(Boolean).join(" · ");
+        statusRow.append(mediaChip);
+      }
     }
     const tagsRow = document.createElement("div");
     tagsRow.className = "entry-info-line entry-tags-row scroll-fade-line";
