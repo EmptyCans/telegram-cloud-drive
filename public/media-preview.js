@@ -265,7 +265,10 @@ export function createMediaPreview(dialog, { load, download, address, openTab, o
         status.textContent = error.message;
       }
     } finally {
-      downloadButton.disabled = false;
+      if (current === request) {
+        const cur = items[index];
+        downloadButton.disabled = Boolean(!isLocalMode() && cur && isClientOnlyFile(cur.item));
+      }
     }
   });
   hints?.addEventListener("click", (event) => {
@@ -290,10 +293,10 @@ export function createMediaPreview(dialog, { load, download, address, openTab, o
     if (targetIndex >= 0 && targetIndex < items.length) {
       show(targetIndex);
       pulseNavButton(navBtn);
+      recordShortcutUse();
     }
     if (!navBtn.disabled) navBtn.focus({ preventScroll: true });
     else dialog.focus({ preventScroll: true });
-    recordShortcutUse();
   }
 
   document.addEventListener("keydown", (event) => {

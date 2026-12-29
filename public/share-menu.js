@@ -1,7 +1,7 @@
 import { localizeValue, translate } from "./drive-i18n.js";
 import { copyTextSafely } from "./ui-feedback.js";
 
-export function bindShareMenu(panel, copyShare, status) {
+export function bindShareMenu(panel, copyShare, statusOrNotify) {
   let shareLink;
 
   function closeShareMenu(restoreFocus = false) {
@@ -12,9 +12,9 @@ export function bindShareMenu(panel, copyShare, status) {
   }
 
   panel.addEventListener("contextmenu", event => {
-    const link = event.target.closest("a[data-folder-link]") ??
-      event.target.closest(".inbox-grid > li")?.querySelector(".inbox-tile") ??
-      event.target.closest(":is(#public-shares, #inbox-entries) > li")?.querySelector("a.entry-title");
+    if (event.defaultPrevented) return;
+    if (event.target.closest(":is(#public-shares, #inbox-entries) > li, .tree-row")) return;
+    const link = event.target.closest("a[data-folder-link]");
     if (!link || link.dataset.noShareMenu === "1") return;
     event.preventDefault();
     shareLink = link;
@@ -33,7 +33,10 @@ export function bindShareMenu(panel, copyShare, status) {
     const url = shareLink?.href;
     closeShareMenu(true);
     if (!url) return;
-    await copyTextSafely(url, () => localizeValue(status, () => translate("已复制公开链接")), "已复制公开链接", translate);
+    const onCopied = typeof statusOrNotify === "function"
+      ? statusOrNotify
+      : (statusOrNotify ? () => localizeValue(statusOrNotify, () => translate("已复制公开链接")) : null);
+    await copyTextSafely(url, onCopied, "已复制公开链接", translate);
   });
   copyShare.addEventListener("blur", () => closeShareMenu());
   copyShare.addEventListener("keydown", event => {

@@ -302,6 +302,7 @@ export function createAdminContext() {
   function updateUploadLimitText() {
     const limit = effectiveUploadLimitMiB(isImageHostFolder(currentFolder()));
     localizeValue($("admin-upload-limit"), () => translate("单文件上限 {limit} MiB", { limit }));
+    commands.setAddDockMaxUploadMiB?.(limit);
   }
 
   function syncLoginFormMode(value) {
@@ -366,7 +367,6 @@ export function createAdminContext() {
       ));
     }
     updateUploadLimitText();
-    commands.setAddDockMaxUploadMiB?.(state.config.maxUploadMiB);
   }
 
   async function api(path, options = {}, responseType = "json") {

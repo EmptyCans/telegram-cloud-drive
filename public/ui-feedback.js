@@ -1737,9 +1737,10 @@ export function createContextMenuController({ onBeforeOpen } = {}) {
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && menuEl) {
       event.preventDefault();
+      event.stopImmediatePropagation();
       close(true);
     }
-  });
+  }, { capture: true });
   window.addEventListener("resize", () => { if (menuEl) close(false); });
   window.addEventListener("scroll", (event) => {
     if (menuEl && !menuEl.contains(event.target)) close(false);

@@ -7,25 +7,25 @@
   <meta name="referrer" content="same-origin">
   <title>云盘</title>
   <link rel="icon" type="image/svg+xml" href="/logo.svg">
-  <link rel="stylesheet" href="/style.css?v=20261229-3">
-  <script type="importmap">{"imports":{"/drive-i18n.js":"/drive-i18n.js?v=20261229-4","/ui-feedback.js":"/ui-feedback.js?v=20261227-4","/entry-format.js":"/entry-format.js?v=20261226-33","/media-preview.js":"/media-preview.js?v=20261227-17","/media-covers.js":"/media-covers.js?v=20261229-1","/image-bed.js":"/image-bed.js?v=20261226-6","/uploads.js":"/uploads.js?v=20261229-1","/modules/admin-context.js":"/modules/admin-context.js?v=20261229-4","/modules/links.js":"/modules/links.js?v=20261228-2","/modules/tokens.js":"/modules/tokens.js?v=20261229-3","/modules/local-settings.js":"/modules/local-settings.js?v=20261229-3","/modules/transfer-queue.js":"/modules/transfer-queue.js?v=20261229-1","/modules/deep-link.js":"/modules/deep-link.js?v=20261229-1","/modules/entries.js":"/modules/entries.js?v=20261229-4"}}</script>
-  <link rel="modulepreload" href="/drive-i18n.js?v=20261229-4">
-  <link rel="modulepreload" href="/media-preview.js?v=20261227-17">
+  <link rel="stylesheet" href="/style.css?v=20261229-5">
+  <script type="importmap">{"imports":{"/drive-i18n.js":"/drive-i18n.js?v=20261229-5","/ui-feedback.js":"/ui-feedback.js?v=20261229-5","/entry-format.js":"/entry-format.js?v=20261229-5","/media-preview.js":"/media-preview.js?v=20261229-5","/media-covers.js":"/media-covers.js?v=20261229-1","/image-bed.js":"/image-bed.js?v=20261226-6","/uploads.js":"/uploads.js?v=20261229-5","/modules/admin-context.js":"/modules/admin-context.js?v=20261229-5","/modules/links.js":"/modules/links.js?v=20261229-5","/modules/tokens.js":"/modules/tokens.js?v=20261229-3","/modules/local-settings.js":"/modules/local-settings.js?v=20261229-5","/modules/transfer-queue.js":"/modules/transfer-queue.js?v=20261229-5","/modules/deep-link.js":"/modules/deep-link.js?v=20261229-5","/modules/entries.js":"/modules/entries.js?v=20261229-5"}}</script>
+  <link rel="modulepreload" href="/drive-i18n.js?v=20261229-5">
+  <link rel="modulepreload" href="/media-preview.js?v=20261229-5">
   <link rel="modulepreload" href="/media-types.js">
   <link rel="modulepreload" href="/media-covers.js?v=20261229-1">
   <link rel="modulepreload" href="/file-icons.js">
-  <link rel="modulepreload" href="/entry-format.js?v=20261226-33">
+  <link rel="modulepreload" href="/entry-format.js?v=20261229-5">
   <link rel="modulepreload" href="/view-switch.js">
-  <link rel="modulepreload" href="/uploads.js?v=20261229-1">
+  <link rel="modulepreload" href="/uploads.js?v=20261229-5">
   <link rel="modulepreload" href="/image-bed.js?v=20261226-6">
-  <link rel="modulepreload" href="/ui-feedback.js?v=20261227-4">
-  <link rel="modulepreload" href="/modules/admin-context.js?v=20261229-4">
-  <link rel="modulepreload" href="/modules/links.js?v=20261228-2">
+  <link rel="modulepreload" href="/ui-feedback.js?v=20261229-5">
+  <link rel="modulepreload" href="/modules/admin-context.js?v=20261229-5">
+  <link rel="modulepreload" href="/modules/links.js?v=20261229-5">
   <link rel="modulepreload" href="/modules/tokens.js?v=20261229-3">
-  <link rel="modulepreload" href="/modules/local-settings.js?v=20261229-3">
-  <link rel="modulepreload" href="/modules/transfer-queue.js?v=20261229-1">
-  <link rel="modulepreload" href="/modules/deep-link.js?v=20261229-1">
-  <link rel="modulepreload" href="/modules/entries.js?v=20261229-4">
+  <link rel="modulepreload" href="/modules/local-settings.js?v=20261229-5">
+  <link rel="modulepreload" href="/modules/transfer-queue.js?v=20261229-5">
+  <link rel="modulepreload" href="/modules/deep-link.js?v=20261229-5">
+  <link rel="modulepreload" href="/modules/entries.js?v=20261229-5">
   <script type="module" src="/app.js?v=20261229-2"></script>
 </head>
 <body class="admin-page">
@@ -529,6 +529,15 @@
                       <button type="button" id="local-full-resync" class="settings-btn">全量重建镜像</button>
                     </div>
                   </div>
+                  <div class="settings-item">
+                    <div class="settings-item-copy">
+                      <span class="settings-item-title">云端站点设置</span>
+                      <p class="settings-item-desc">修改云端站点名称、站点描述与网页端单文件上传上限</p>
+                    </div>
+                    <div class="settings-item-control">
+                      <button type="button" id="local-open-cloud-site-settings" class="settings-btn">站点设置</button>
+                    </div>
+                  </div>
                 </div>
               </div>
             </section>
@@ -881,17 +890,17 @@
     <div class="dialog-body">
       <dl class="help-topics">
         <dt>上传文件和文件夹</dt>
-        <dd>可以选择、拖放文件或文件夹，也可以粘贴文件。上传文件夹会保留目录结构。</dd>
+        <dd>可以选择、拖放文件或文件夹，也可以粘贴文件。上传文件夹会保留目录结构；桌面客户端直连 MTProto 时单文件支持至 2000 MiB。</dd>
         <dt>管理和预览</dt>
-        <dd>点击文件夹进入目录，点击支持的文件在线预览。用「批量操作」多选、移动或删除。</dd>
+        <dd>点击文件夹进入目录，点击支持的文件在线预览或流式播放。用「批量操作」多选、移动或删除。</dd>
         <dt>分享和收集文件</dt>
-        <dd>在文件或文件夹的更多菜单中创建分享短链。公开文件夹的访客可以浏览、下载、上传和新建目录。</dd>
+        <dd>在文件或文件夹的更多菜单中创建分享短链。公开文件夹默认仅只读浏览与下载，勾选「访客上传」后访客方可上传文件和新建子目录。</dd>
         <dt>图床与防盗链</dt>
-        <dd>在目录工具栏开启「设为图床」后可通过「图床配置」调整 WebP 压缩、子目录/标签、API 地址与 Referer 白名单；上传入口与普通目录保持一致。</dd>
+        <dd>在目录工具栏开启「设为图床」后可自动生成 /i/ 短链，并通过「图床配置」调整 WebP 压缩、子目录/标签、API 地址与 Referer 白名单。</dd>
         <dt>API 凭证与 WebDAV</dt>
-        <dd>在侧栏「凭证」创建分权密钥供 PicGo/ShareX 上传或 Rclone/播放器挂载 /dav；快捷键：/ 搜索、F2 重命名、Esc 退出批量。</dd>
+        <dd>在顶部「凭证」创建分权密钥供桌面客户端接入、PicGo/ShareX 上传或 Rclone/播放器挂载 /dav；快捷键：/ 搜索、F2 重命名、Esc 退出批量。</dd>
         <dt>链接管理和设置</dt>
-        <dd>用侧栏的链条图标查看、复制或撤销分享。用齿轮图标修改站点名称和单文件上传上限。</dd>
+        <dd>在顶部「链接」搜索、筛选或一键清理过期分享；在右上角「设置」修改站点信息、管理登录会话或配置本地客户端。</dd>
       </dl>
     </div>
     <div class="dialog-foot">

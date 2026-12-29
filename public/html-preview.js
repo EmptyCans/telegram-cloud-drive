@@ -27,7 +27,15 @@ if (new URLSearchParams(location.search).get("local") === "1") {
     if (!event.defaultPrevented) event.preventDefault();
   });
 }
-const downloadTimeout = AbortSignal.timeout(30000);
+let timedOut = false;
+function fetchWithHeaderTimeout(resource, init = {}, headerTimeoutMs = 30000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new DOMException("Preview header timeout", "TimeoutError"));
+  }, headerTimeoutMs);
+  return fetch(resource, { ...init, signal: controller.signal }).finally(() => clearTimeout(timer));
+}
 document.body.classList.add(embedded ? "embedded-preview" : "preview-standalone");
 localizeValue(status, () => translate("正在加载预览…"));
 
@@ -75,7 +83,7 @@ function downloadFallback(messageKey, url, name) {
 function showPreviewError(error) {
   status.classList.add("is-error");
   if (statusIcon) statusIcon.hidden = false;
-  localizeValue(status, () => downloadTimeout.aborted && ["TimeoutError", "AbortError"].includes(error.name)
+  localizeValue(status, () => timedOut && ["TimeoutError", "AbortError"].includes(error?.name)
     ? translate("预览请求超时，请重新打开或下载原文件。")
     : translate(error.message));
   if (!embedded) {
@@ -113,7 +121,7 @@ async function loadPreview() {
       : { credentials: "same-origin", headers: { Authorization: "Bearer " + legacyToken } });
 
   if (localMode && !publicAccess) {
-    const headResp = await fetch(path, { ...options, method: "HEAD", priority: "high", signal: downloadTimeout });
+    const headResp = await fetchWithHeaderTimeout(path, { ...options, method: "HEAD", priority: "high" });
     if (headResp.status === 401) {
       throw Object.assign(new Error("请登录云盘后重新打开该文件。"), { adminLink: true, homeLink: true });
     }
@@ -188,7 +196,7 @@ async function loadPreview() {
     return;
   }
 
-  const response = await fetch(path, { ...options, priority: "high", signal: downloadTimeout });
+  const response = await fetchWithHeaderTimeout(path, { ...options, priority: "high" });
   if (!response.ok) {
     if (!publicAccess && response.status === 401) {
       throw Object.assign(new Error("请登录云盘后重新打开该文件。"), { adminLink: true, homeLink: true });
@@ -230,7 +238,6 @@ async function loadPreview() {
     return;
   }
   const blob = await response.blob();
-  const previewObjectUrl = URL.createObjectURL(blob.slice(0, blob.size, type));
   if (type === "text/plain") {
     const text = document.createElement("pre");
     text.className = "plain-text-preview";
@@ -239,13 +246,18 @@ async function loadPreview() {
     showStatusContainer(false);
     return;
   }
+  const createTrackedObjectUrl = () => {
+    const objUrl = URL.createObjectURL(blob.slice(0, blob.size, type));
+    window.addEventListener("pagehide", () => URL.revokeObjectURL(objUrl), { once: true });
+    return objUrl;
+  };
   if (isWorkbookPreview(type)) {
     try {
       const { renderWorkbook } = await import("/document-renderers.js");
       document.body.append(await renderWorkbook(blob));
       showStatusContainer(false);
     } catch {
-      downloadFallback("无法预览此工作簿。", previewObjectUrl, name);
+      downloadFallback("无法预览此工作簿。", createTrackedObjectUrl(), name);
     }
     return;
   }
@@ -259,12 +271,13 @@ async function loadPreview() {
       frame.hidden = false;
       showStatusContainer(false);
     } catch {
-      downloadFallback("无法预览此文档。", previewObjectUrl, name);
+      downloadFallback("无法预览此文档。", createTrackedObjectUrl(), name);
     }
     return;
   }
   const pdf = type === "application/pdf";
   if (pdf && await blob.slice(0, 5).text() !== "%PDF-") throw Object.assign(new Error("文件内容不是有效的 PDF，请下载后检查。"), { homeLink: true });
+  const previewObjectUrl = createTrackedObjectUrl();
   if (kind === "video" || kind === "audio") {
     const player = document.createElement(kind);
     player.className = "shared-media-player";

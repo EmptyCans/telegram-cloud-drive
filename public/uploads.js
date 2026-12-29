@@ -1,9 +1,24 @@
 import { clearLocalizedValue, localizeValue } from "./drive-i18n.js";
 import { dismissWithMotion, getToastStack } from "./ui-feedback.js";
 
+function stampDefaultClipboardName(file, seq = 0) {
+  const match = /^image\.(png|jpe?g|webp|gif|bmp)$/i.exec(file.name || "");
+  if (!match) return file;
+  const now = new Date();
+  const pad = (n, len = 2) => String(n).padStart(len, "0");
+  const ts = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}-${pad(now.getMilliseconds(), 3)}`;
+  const suffix = seq > 0 ? `-${seq + 1}` : "";
+  const nextName = `image-${ts}${suffix}.${match[1].toLowerCase()}`;
+  try {
+    return new File([file], nextName, { type: file.type, lastModified: file.lastModified });
+  } catch {
+    return file;
+  }
+}
+
 export function pastedFiles(event) {
   if (event.target.closest?.("input, textarea, select, [contenteditable]:not([contenteditable='false'])")) return [];
-  return Array.from(event.clipboardData?.files ?? []);
+  return Array.from(event.clipboardData?.files ?? []).map((file, idx) => stampDefaultClipboardName(file, idx));
 }
 
 export async function droppedItems(transfer) {
@@ -23,13 +38,16 @@ export async function droppedItems(transfer) {
     }
   }
 
-  const items = Array.from(transfer.items).filter(item => item.kind === "file");
-  const files = Array.from(transfer.files);
-  if (!items.length) return files.map(file => ({ file, path: [] }));
-  const tasks = items.map((item, index) => {
+  const rawItems = transfer.items ? Array.from(transfer.items) : [];
+  if (!rawItems.length) {
+    return Array.from(transfer.files ?? []).map(file => ({ file, path: [] }));
+  }
+  const fileItems = rawItems.filter(item => item.kind === "file");
+  if (!fileItems.length) return [];
+  const tasks = fileItems.map((item) => {
     const entry = item.webkitGetAsEntry?.();
     if (entry) return read(entry, []);
-    const file = item.getAsFile() ?? files[index];
+    const file = item.getAsFile?.();
     return file ? [{ file, path: [] }] : [];
   });
   return (await Promise.all(tasks)).flat();
@@ -39,13 +57,27 @@ export function selectedDirectoryItems(files) {
   return Array.from(files, file => ({ file, path: file.webkitRelativePath.split("/").slice(0, -1) }));
 }
 
-export function uploadDirectories(parent, createFolder) {
+export function uploadDirectories(parent, createFolder, resolveExisting = null) {
   const directories = new Map();
   return async function ensurePath(path) {
     let target = parent;
     for (const [depth, name] of path.entries()) {
       const key = JSON.stringify(path.slice(0, depth + 1));
-      if (!directories.has(key)) directories.set(key, await createFolder(name, target));
+      if (!directories.has(key)) {
+        try {
+          directories.set(key, await createFolder(name, target));
+        } catch (error) {
+          if (error?.status === 409 && typeof resolveExisting === "function") {
+            const existing = await resolveExisting(name, target);
+            if (existing) {
+              directories.set(key, existing);
+              target = existing;
+              continue;
+            }
+          }
+          throw error;
+        }
+      }
       target = directories.get(key);
     }
     return target;
@@ -79,6 +111,24 @@ export function uploadFile(path, file, headers, update, translate = null, signal
     let lastSampleTime = 0;
     let lastSampleBytes = 0;
     let smoothedBps = 0;
+    let receivingPercent = 0;
+    let receivingLoaded = 0;
+    let receivingTotal = Number(file.size || 0);
+    let mtprotoPhaseStarted = false;
+
+    const currentPollInterval = () => (typeof document !== "undefined" && document.visibilityState === "hidden" ? 1000 : 250);
+
+    const onVisibilityChange = () => {
+      if (pollStopped || !transferPollUrl) return;
+      if (document.visibilityState !== "hidden" && pollTimer) {
+        clearTimeout(pollTimer);
+        pollTimer = 0;
+        schedulePoll(60);
+      }
+    };
+    if (transferPollUrl && typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
 
     const stopPolling = () => {
       pollStopped = true;
@@ -88,6 +138,9 @@ export function uploadFile(path, file, headers, update, translate = null, signal
       }
       pollController?.abort();
       pollController = null;
+      if (transferPollUrl && typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
     };
 
     const onAbort = () => {
@@ -100,7 +153,7 @@ export function uploadFile(path, file, headers, update, translate = null, signal
       signal?.removeEventListener("abort", onAbort);
     };
 
-    const schedulePoll = (delay = 250) => {
+    const schedulePoll = (delay = currentPollInterval()) => {
       if (!transferPollUrl || pollStopped) return;
       pollTimer = setTimeout(async () => {
         if (pollStopped) return;
@@ -116,32 +169,43 @@ export function uploadFile(path, file, headers, update, translate = null, signal
             const data = await resp.json().catch(() => null);
             const tx = data?.transfer;
             if (!tx || tx.status === "receiving") {
-              update({ phase: "preparing", percent: 0 });
+              update({
+                phase: "preparing",
+                percent: receivingPercent,
+                uploaded: receivingLoaded,
+                totalBytes: receivingTotal,
+                 determinate: receivingPercent > 0
+              });
             } else if (tx.status === "uploading") {
+              mtprotoPhaseStarted = true;
               const totalBytes = Number(tx.size || file.size || 0);
               const uploaded = Math.max(0, Math.min(totalBytes || Infinity, Number(tx.uploaded || 0)));
               const now = performance.now();
-              if (lastSampleTime > 0 && uploaded > lastSampleBytes) {
+              if (lastSampleTime > 0) {
                 const dt = (now - lastSampleTime) / 1000;
-                if (dt > 0.05) {
+                if (uploaded > lastSampleBytes && dt > 0.05) {
                   const inst = (uploaded - lastSampleBytes) / dt;
                   smoothedBps = smoothedBps > 0 ? (smoothedBps * 0.65 + inst * 0.35) : inst;
                   lastSampleTime = now;
                   lastSampleBytes = uploaded;
+                } else if (uploaded === lastSampleBytes && dt >= 1.5) {
+                  smoothedBps = dt >= 3 || smoothedBps < 1024 ? 0 : smoothedBps * 0.35;
+                  lastSampleTime = now;
                 }
-              } else if (lastSampleTime === 0 && uploaded > 0) {
+              } else if (uploaded > 0) {
                 lastSampleTime = now;
                 lastSampleBytes = uploaded;
               }
               const percent = totalBytes > 0 ? Math.min(99, Math.floor((uploaded / totalBytes) * 100)) : 0;
               update({ phase: "uploading", percent, uploaded, totalBytes, speedBps: smoothedBps });
             } else if (tx.status === "registering" || tx.status === "done") {
+              mtprotoPhaseStarted = true;
               const totalBytes = Number(tx.size || file.size || 0);
               update({ phase: "saving", percent: 100, uploaded: totalBytes, totalBytes, speedBps: 0 });
             }
           }
         } catch {}
-        if (!pollStopped) schedulePoll(250);
+        if (!pollStopped) schedulePoll(currentPollInterval());
       }, delay);
     };
 
@@ -152,6 +216,19 @@ export function uploadFile(path, file, headers, update, translate = null, signal
     }
     request.setRequestHeader("Content-Type", file.type || "application/octet-stream");
     if (transferPollUrl) {
+      request.upload.addEventListener("progress", (event) => {
+        if (!event.lengthComputable || mtprotoPhaseStarted || pollStopped) return;
+        receivingLoaded = event.loaded;
+        receivingTotal = event.total || Number(file.size || 0);
+        receivingPercent = Math.min(99, Math.floor((event.loaded / event.total) * 100));
+        update({
+          phase: "preparing",
+          percent: receivingPercent,
+          uploaded: receivingLoaded,
+          totalBytes: receivingTotal,
+          determinate: true
+        });
+      });
       update({ phase: "preparing", percent: 0 });
       schedulePoll(120);
     } else {
@@ -198,8 +275,13 @@ function showUploadProgress(panel, file, index, total, translate) {
     const overall = total > 0 ? Math.min(100, Math.round(((index + percent / 100) / total) * 100)) : percent;
     bar.hidden = false;
     if (state.phase === "preparing") {
-      if (total <= 1) bar.removeAttribute("value");
-      else bar.value = Math.min(100, Math.round((index / total) * 100));
+      if (state.determinate) {
+        bar.value = overall;
+      } else if (total <= 1) {
+        bar.removeAttribute("value");
+      } else {
+        bar.value = Math.min(100, Math.round((index / total) * 100));
+      }
       const msgKey = total > 1 ? "正在准备上传（总进度 {overall}%）· {name}" : "正在准备上传 · {name}";
       localizeValue(label, () => translate(msgKey, { name, overall }));
       return;
@@ -275,10 +357,19 @@ export function createUploadFeedback(panel, translate, { onCancel = null } = {})
         updateToast(percent);
       };
     },
-    finish() {
+    finish(message = "", isError = false) {
       finished = true;
       if (panel) panel.hidden = true;
       bar.hidden = true;
+      if (cancelBtn) cancelBtn.hidden = true;
+      if (isError && message) {
+        clearLocalizedValue(label);
+        label.textContent = message;
+        toast.classList.remove("is-info");
+        toast.classList.add("is-error");
+        setTimeout(() => dismissWithMotion(toast), 3600);
+        return;
+      }
       dismissWithMotion(toast);
     },
     close() {

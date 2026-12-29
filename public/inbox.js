@@ -17,6 +17,7 @@ const toasts = createToastManager(translate);
 let contextMenu;
 const actionMenus = createFloatingActionMenuController({ onBeforeOpen: () => contextMenu?.close(false) });
 let folderCode = folderCodeFromPath(location.pathname);
+let currentFolderId = "";
 let rootFolderCode = folderCode;
 let rootFolderName = "";
 let isAtSharedRoot = true;
@@ -188,7 +189,7 @@ async function downloadFile(item) {
     link.download = item.name;
     link.click();
   } finally {
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
   }
 }
 
@@ -196,11 +197,25 @@ function previewAddress(item) {
   return new URL("/s/" + item.folder_file_code, location.origin).href;
 }
 
+function openInLocalClient(item) {
+  const params = new URLSearchParams({ id: item.id, origin: location.origin });
+  if (currentFolderId) params.set("folder", currentFolderId);
+  const deepLink = "tcd://open?" + params.toString();
+  const anchor = document.createElement("a");
+  anchor.href = deepLink;
+  anchor.style.display = "none";
+  document.body.append(anchor);
+  anchor.click();
+  anchor.remove();
+  toasts.show(translate("正在唤起本地客户端… 若未弹出，请先启动一次桌面客户端以注册 tcd:// 协议。"), { level: "info" });
+}
+
 const preview = createMediaPreview($("inbox-preview"), {
   load: async (item, _type, signal) => (await request(fileAddress(item), { signal })).blob(),
   download: downloadFile,
   address: previewAddress,
   openTab: item => window.open(previewAddress(item), "_blank", "noopener,noreferrer"),
+  openClient: openInLocalClient,
   translate
 });
 
@@ -343,18 +358,27 @@ function renderEntry(item) {
   menu.className = "action-panel";
   details.append(summary, menu);
 
-  if (!isFolder) {
+  if (isFolder) {
     menu.append(
-      localizedButton("预览", () => preview(item, visibleEntries)),
+      localizedButton("打开", () => { if (!addTrigger.disabled) void navigateFolder(item.folder_code, "push"); }),
       localizedButton("在新标签页打开", () => window.open(fullUrl, "_blank", "noopener,noreferrer"))
+    );
+    if (!isImageHost) {
+      menu.append(localizedButton("复制链接", () => void copyShareUrl()));
+    }
+  } else if (clientOnly) {
+    menu.append(
+      localizedButton("查看说明", () => preview(item, visibleEntries)),
+      localizedButton("在客户端中打开", () => openInLocalClient(item))
     );
     if (!isImageHost) {
       menu.append(localizedButton("复制链接", () => void copyShareUrl()));
     }
   } else {
     menu.append(
-      localizedButton("打开", () => { if (!addTrigger.disabled) void navigateFolder(item.folder_code, "push"); }),
-      localizedButton("在新标签页打开", () => window.open(fullUrl, "_blank", "noopener,noreferrer"))
+      localizedButton("预览", () => preview(item, visibleEntries)),
+      localizedButton("在新标签页打开", () => window.open(fullUrl, "_blank", "noopener,noreferrer")),
+      localizedButton("下载", () => void triggerDownload())
     );
     if (!isImageHost) {
       menu.append(localizedButton("复制链接", () => void copyShareUrl()));
@@ -382,7 +406,10 @@ function renderEntry(item) {
           localizedButton("在新标签页打开", () => window.open(fullUrl, "_blank", "noopener,noreferrer"))
         ]
       : clientOnly
-        ? [localizedButton("查看说明", () => preview(item, visibleEntries))]
+        ? [
+            localizedButton("查看说明", () => preview(item, visibleEntries)),
+            localizedButton("在客户端中打开", () => openInLocalClient(item))
+          ]
         : [
             localizedButton("预览", () => preview(item, visibleEntries)),
             localizedButton("在新标签页打开", () => window.open(fullUrl, "_blank", "noopener,noreferrer")),
@@ -590,6 +617,7 @@ async function loadFolder(target = folderCode, offsetPage = 0, historyMode, filt
   }
   syncInboxScopeUi();
   folderCode = target;
+  currentFolderId = data.id ?? "";
   isAtSharedRoot = Boolean(data.root);
   if (data.root) {
     rootFolderCode = target;
@@ -707,7 +735,7 @@ panel.addEventListener("click", event => {
   event.preventDefault();
   if (addTrigger.disabled) return;
   const target = folderCodeFromPath(new URL(link.href).pathname);
-  if (target && (target !== folderCode || navigating)) void navigateFolder(target, "push");
+  if (target && target !== folderCode) void navigateFolder(target, "push");
 });
 window.addEventListener("popstate", () => {
   closeShareMenu();
@@ -716,7 +744,7 @@ window.addEventListener("popstate", () => {
   if (target) void navigateFolder(target, "pop");
 });
 
-const closeShareMenu = bindShareMenu(panel, $("inbox-copy-share"), status);
+const closeShareMenu = bindShareMenu(panel, $("inbox-copy-share"), (msg) => toasts.show(msg));
 contextMenu = createContextMenuController({
   onBeforeOpen: () => {
     actionMenus.close();
@@ -766,7 +794,9 @@ function canAcceptUploads() {
 }
 
 async function uploadItems(items, targetCode = folderCode) {
-  if (!canAcceptUploads()) return;
+  if (!canAcceptUploads()) return 0;
+  const resolvedItems = await items;
+  if (!resolvedItems?.length) return 0;
   const uploadFolder = targetCode || folderCode;
   setUploadBusy(true);
   uploadAbort = new AbortController();
@@ -778,15 +808,29 @@ async function uploadItems(items, targetCode = folderCode) {
   let index = 0;
   let created = 0;
   const failures = [];
-  const ensurePath = uploadDirectories(uploadFolder, async (name, target) => {
-    const code = await createFolder(name, target);
-    created += 1;
-    return code;
-  });
+  const resolveExistingInboxFolder = async (name, target) => {
+    try {
+      const resp = await request(folderQuery({}, target || folderCode));
+      const info = await resp.json();
+      const parentId = info.id;
+      const match = (info.folders ?? []).find((f) => f.parent_id === parentId && f.name === name);
+      return match?.folder_code ?? null;
+    } catch {
+      return null;
+    }
+  };
+  const ensurePath = uploadDirectories(
+    uploadFolder,
+    async (name, target) => {
+      const code = await createFolder(name, target);
+      created += 1;
+      return code;
+    },
+    resolveExistingInboxFolder
+  );
   try {
-    items = await items;
-    const total = items.filter(item => item.file).length;
-    for (let { file, path } of items) {
+    const total = resolvedItems.filter(item => item.file).length;
+    for (let { file, path } of resolvedItems) {
       if (uploadAbort.signal.aborted) break;
       try {
         if (!file) {
@@ -1020,7 +1064,14 @@ async function loadMore() {
   } catch (error) {
     clearLocalizedValue(more);
     more.textContent = "";
-    folderError(error);
+    if (error.status === 404) {
+      folderError(error);
+    } else {
+      setInboxStatus(error.message, {
+        error: true,
+        onRetry: () => { void loadMore(); }
+      });
+    }
   } finally {
     loadingMore = false;
   }

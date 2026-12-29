@@ -39,6 +39,8 @@ export function initLinksModule(ctx) {
   let linksPage = 0;
   let linksListing = 0;
   let allLoadedLinks = [];
+  let totalExpiredLinks = 0;
+  let linksSearchTimer = 0;
 
   function shareExpired(item) {
     return !!item.share_expires_at && Date.parse(item.share_expires_at) <= Date.now();
@@ -174,12 +176,14 @@ export function initLinksModule(ctx) {
     const hasFilter = Boolean(($("links-search")?.value ?? "").trim() || ($("links-status-filter")?.value ?? "all") !== "all");
     if (hasFilter) {
       mainGroup.push(localizedButton("清除筛选", () => {
+        clearTimeout(linksSearchTimer);
         if ($("links-search")) $("links-search").value = "";
         if ($("links-status-filter")) $("links-status-filter").value = "all";
-        renderFilteredLinks();
+        linksPage = 0;
+        void action(() => refreshLinks())();
       }));
     }
-    const expiredCount = allLoadedLinks.filter((item) => shareExpired(item)).length;
+    const expiredCount = totalExpiredLinks || allLoadedLinks.filter((item) => shareExpired(item)).length;
     const dangerGroup = [];
     if (expiredCount > 0) {
       const purgeBtn = localizedButton("清理已过期", () => purgeExpiredLinks());
@@ -195,26 +199,14 @@ export function initLinksModule(ctx) {
     closeActiveActionMenu();
     contextMenu.close(false);
     const q = ($("links-search")?.value ?? "").trim().toLowerCase();
-    const statusFilter = $("links-status-filter")?.value ?? "all";
-    const expiredCount = allLoadedLinks.filter((item) => shareExpired(item)).length;
+    const expiredCount = totalExpiredLinks || allLoadedLinks.filter((item) => shareExpired(item)).length;
     const purgeBtn = $("links-purge-expired");
     if (purgeBtn) {
       purgeBtn.hidden = expiredCount === 0;
       localizeValue(purgeBtn, () => translate("清理已过期") + (expiredCount ? ` (${expiredCount})` : ""));
     }
-    const filtered = allLoadedLinks.filter((item) => {
-      const expired = shareExpired(item);
-      if (statusFilter === "active" && expired) return false;
-      if (statusFilter === "expired" && !expired) return false;
-      if (statusFilter === "image" && !(item.kind === "folder" && item.image_host)) return false;
-      if (q) {
-        const fullPath = "/" + [...folderPath(item.parent_id).map(({ name }) => name), item.name].join("/");
-        if (!fullPath.toLowerCase().includes(q)) return false;
-      }
-      return true;
-    });
 
-    $("links-list").replaceChildren(...filtered.map((item) => {
+    $("links-list").replaceChildren(...allLoadedLinks.map((item) => {
       const row = document.createElement("li");
       const text = document.createElement("div");
       const fullPath = "/" + [...folderPath(item.parent_id).map(({ name }) => name), item.name].join("/");
@@ -266,14 +258,19 @@ export function initLinksModule(ctx) {
       });
       return row;
     }));
-    $("links-empty").hidden = filtered.length > 0;
+    $("links-empty").hidden = allLoadedLinks.length > 0;
     syncLinkPaths();
   }
 
   async function refreshLinks(folderTree = null) {
     const sequence = ++linksListing;
-    const [{ links, hasMore }] = await Promise.all([
-      api("/api/links?offset=" + linksPage * pageSize),
+    const q = ($("links-search")?.value ?? "").trim();
+    const statusFilter = $("links-status-filter")?.value ?? "all";
+    const params = new URLSearchParams({ offset: String(linksPage * pageSize) });
+    if (q) params.set("q", q);
+    if (statusFilter && statusFilter !== "all") params.set("status", statusFilter);
+    const [{ links, hasMore, expiredCount }] = await Promise.all([
+      api("/api/links?" + params.toString()),
       folderTree
     ]);
     if (sequence !== linksListing) return;
@@ -282,6 +279,7 @@ export function initLinksModule(ctx) {
       return refreshLinks();
     }
     allLoadedLinks = links;
+    totalExpiredLinks = Number.isFinite(expiredCount) ? expiredCount : links.filter((item) => shareExpired(item)).length;
     renderFilteredLinks();
     $("links-pagination").hidden = !linksPage && !hasMore;
     $("links-previous").disabled = linksPage === 0;
@@ -292,11 +290,11 @@ export function initLinksModule(ctx) {
   async function purgeExpiredLinks() {
     const purgeBtn = $("links-purge-expired");
     if (purgeBtn?.disabled) return;
-    const expired = allLoadedLinks.filter((item) => shareExpired(item));
-    if (!expired.length) return;
+    const expiredCount = totalExpiredLinks || allLoadedLinks.filter((item) => shareExpired(item)).length;
+    if (!expiredCount) return;
     const ok = await confirmAction({
       title: "清理已过期",
-      message: translate("确定清理 {count} 条已过期链接？", { count: expired.length }),
+      message: translate("确定清理 {count} 条已过期链接？", { count: expiredCount }),
       confirmLabel: translate("清理已过期"),
       danger: true
     }, translate);
@@ -304,10 +302,8 @@ export function initLinksModule(ctx) {
     if (purgeBtn) purgeBtn.disabled = true;
     let cleared = 0;
     try {
-      for (const item of expired) {
-        await api(itemPath(item), { method: "PATCH", json: { share: false } });
-        cleared += 1;
-      }
+      const res = await api("/api/links?expired=1", { method: "DELETE" });
+      cleared = Number(res?.cleared ?? 0);
     } finally {
       if (purgeBtn) purgeBtn.disabled = false;
     }
@@ -315,8 +311,26 @@ export function initLinksModule(ctx) {
     await refreshLinks(commands.loadFolderTree());
   }
 
-  $("links-search")?.addEventListener("input", renderFilteredLinks);
-  $("links-status-filter")?.addEventListener("change", renderFilteredLinks);
+  $("links-search")?.addEventListener("input", (event) => {
+    if (event.isComposing) return;
+    clearTimeout(linksSearchTimer);
+    linksSearchTimer = setTimeout(() => {
+      linksPage = 0;
+      void action(() => refreshLinks())();
+    }, 220);
+  });
+  $("links-search")?.addEventListener("compositionend", () => {
+    clearTimeout(linksSearchTimer);
+    linksSearchTimer = setTimeout(() => {
+      linksPage = 0;
+      void action(() => refreshLinks())();
+    }, 220);
+  });
+  $("links-status-filter")?.addEventListener("change", () => {
+    clearTimeout(linksSearchTimer);
+    linksPage = 0;
+    void action(() => refreshLinks())();
+  });
   $("links-purge-expired")?.addEventListener("click", action(purgeExpiredLinks));
   $("links-view")?.addEventListener("contextmenu", (event) => {
     if (event.target.closest("#links-filter-bar, #links-list > li, .links-heading, #links-pagination, button, a, input, textarea, select")) return;

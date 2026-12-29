@@ -23,6 +23,7 @@ const status = $("public-shares-status");
 const countBadge = $("public-shares-count");
 const more = $("public-shares-more");
 let offset = 0;
+let totalShares = 0;
 let loadedEntries = [];
 let covers = null;
 
@@ -85,11 +86,24 @@ async function downloadSharedFile(item) {
   }
 }
 
+function openInLocalClient(item) {
+  const params = new URLSearchParams({ id: item.id, origin: location.origin });
+  const deepLink = "tcd://open?" + params.toString();
+  const anchor = document.createElement("a");
+  anchor.href = deepLink;
+  anchor.style.display = "none";
+  document.body.append(anchor);
+  anchor.click();
+  anchor.remove();
+  toasts.show(translate("正在唤起本地客户端… 若未弹出，请先启动一次桌面客户端以注册 tcd:// 协议。"), { level: "info" });
+}
+
 const preview = createMediaPreview($("home-preview"), {
   load: async (item, _type, signal) => (await fetchSharedFile(downloadAddress(item), { signal })).blob(),
   download: downloadSharedFile,
   address: shareAddress,
   openTab: (item) => window.open(shareAddress(item), "_blank", "noopener,noreferrer"),
+  openClient: openInLocalClient,
   translate
 });
 
@@ -103,8 +117,9 @@ function localizedButton(key, onClick) {
 
 function updateCountBadge() {
   if (!countBadge) return;
-  countBadge.hidden = offset === 0;
-  if (offset > 0) localizeValue(countBadge, () => translate("共 {count} 项", { count: offset }));
+  const count = totalShares > 0 ? totalShares : offset;
+  countBadge.hidden = count === 0;
+  if (count > 0) localizeValue(countBadge, () => translate("共 {count} 项", { count }));
 }
 
 function renderShare(item) {
@@ -215,16 +230,23 @@ function renderShare(item) {
   menu.className = "action-panel";
   details.append(summary, menu);
 
-  if (!folder) {
+  if (folder) {
     menu.append(
-      localizedButton("预览", () => preview(item, loadedEntries)),
+      localizedButton("打开", () => { location.href = href; }),
       localizedButton("在新标签页打开", () => window.open(shareAddress(item), "_blank", "noopener,noreferrer")),
+      localizedButton("复制链接", () => void copyShareUrl())
+    );
+  } else if (clientOnly) {
+    menu.append(
+      localizedButton("查看说明", () => preview(item, loadedEntries)),
+      localizedButton("在客户端中打开", () => openInLocalClient(item)),
       localizedButton("复制链接", () => void copyShareUrl())
     );
   } else {
     menu.append(
-      localizedButton("打开", () => { location.href = href; }),
+      localizedButton("预览", () => preview(item, loadedEntries)),
       localizedButton("在新标签页打开", () => window.open(shareAddress(item), "_blank", "noopener,noreferrer")),
+      localizedButton("下载", () => void downloadSharedFile(item)),
       localizedButton("复制链接", () => void copyShareUrl())
     );
   }
@@ -249,7 +271,10 @@ function renderShare(item) {
           localizedButton("在新标签页打开", () => window.open(shareAddress(item), "_blank", "noopener,noreferrer"))
         ]
       : clientOnly
-        ? [localizedButton("查看说明", () => preview(item, loadedEntries))]
+        ? [
+            localizedButton("查看说明", () => preview(item, loadedEntries)),
+            localizedButton("在客户端中打开", () => openInLocalClient(item))
+          ]
         : [
             localizedButton("预览", () => preview(item, loadedEntries)),
             localizedButton("在新标签页打开", () => window.open(shareAddress(item), "_blank", "noopener,noreferrer")),
@@ -287,7 +312,8 @@ async function loadShares() {
   try {
     const response = await fetch("/api/public-shares?offset=" + offset, { credentials: "omit" });
     if (!response.ok) throw new Error();
-    const { entries, hasMore } = await response.json();
+    const { entries, hasMore, total } = await response.json();
+    if (Number.isFinite(total)) totalShares = total;
     clearSkeletons();
     const normalized = entries.map((entry) => ({ ...entry, id: entry.id ?? entry.share_code }));
     loadedEntries.push(...normalized);
@@ -338,7 +364,8 @@ async function reloadShares() {
       task: async () => {
         const response = await fetch("/api/public-shares?offset=0", { credentials: "omit" });
         if (!response.ok) throw new Error();
-        const { entries, hasMore } = await response.json();
+        const { entries, hasMore, total } = await response.json();
+        if (Number.isFinite(total)) totalShares = total;
         clearSkeletons();
         actionMenus.close();
         contextMenu.close(false);

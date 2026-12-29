@@ -777,7 +777,7 @@ export function initEntriesModule(ctx) {
 
   async function download(item) {
     if (isWebRestricted(item)) {
-      notice("该文件由本地客户端上传，请使用本地客户端下载或打开。", true);
+      notice(translate("该文件由本地客户端上传，请使用本地客户端下载或打开。"), true);
       return;
     }
     if (state.isLocalClient) {

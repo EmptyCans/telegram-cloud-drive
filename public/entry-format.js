@@ -1,6 +1,7 @@
 import { language, localizeValue, translate } from "./drive-i18n.js";
 
 const MiB = 1024 * 1024;
+const GiB = 1024 * MiB;
 const dateFormats = new Map();
 export function formatEntryDate(value) {
   if (!value) return "";
@@ -14,6 +15,7 @@ export function formatEntryDate(value) {
 
 export function formatEntrySize(bytes) {
   if (!Number.isFinite(bytes) || bytes < 0) return "0 KiB";
+  if (bytes >= GiB) return (bytes / GiB).toFixed(2) + " GiB";
   return bytes >= MiB ? (bytes / MiB).toFixed(1) + " MiB" : Math.ceil(bytes / 1024) + " KiB";
 }
 

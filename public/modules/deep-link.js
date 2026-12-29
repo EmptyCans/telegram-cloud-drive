@@ -21,6 +21,16 @@ export function initWorkspaceRouter(ctx) {
   } = ctx;
 
   let desktopEventSource = null;
+  let lastHandledLocation = "";
+  let restoringSettingsHistory = false;
+
+  const currentLocationKey = () => location.pathname + location.search + location.hash;
+
+  async function ensureCanLeaveSettings() {
+    if (!document.body.classList.contains("is-settings-mode")) return true;
+    if (typeof commands.confirmLeaveLocalSettings !== "function") return true;
+    return commands.confirmLeaveLocalSettings();
+  }
 
   async function openWithSystemApp(item) {
     const controller = new AbortController();
@@ -87,6 +97,7 @@ export function initWorkspaceRouter(ctx) {
 
   async function handleLocalDeepLink(entryId, origin = "", fallbackFolder = "") {
     if (!state.isLocalClient || !entryId) return;
+    if (!(await ensureCanLeaveSettings())) return;
     if (origin && state.config.cloudOrigin) {
       const normOrigin = origin.replace(/\/+$/, "");
       const normCloud = String(state.config.cloudOrigin).replace(/\/+$/, "");
@@ -120,6 +131,7 @@ export function initWorkspaceRouter(ctx) {
       state.selectedBatchMap.clear();
       commands.resetFilters();
       syncWorkspaceLocation(folderHash(currentFolder()), { replace: true });
+      lastHandledLocation = currentLocationKey();
       await commands.refreshFiles(entry.id);
       if (entry.kind === "folder") {
         await commands.openFolder(entry);
@@ -130,6 +142,7 @@ export function initWorkspaceRouter(ctx) {
       void commands.openEntryPreview(matched, listForPreview);
     } catch (error) {
       syncWorkspaceLocation(folderHash(currentFolder()), { replace: true });
+      lastHandledLocation = currentLocationKey();
       if (!state.filesLoaded) {
         await commands.loadFolderTree().catch(() => {});
         await commands.refreshFiles().catch(() => {});
@@ -158,7 +171,7 @@ export function initWorkspaceRouter(ctx) {
         void action(() => handleLocalDeepLink(cmd.id, cmd.origin || "", cmd.folder || ""))();
       } else if (cmd.action === "settings") {
         if (!document.body.classList.contains("is-settings-mode")) {
-          navigateWorkspace("settings");
+          void navigateWorkspace("settings");
         }
       } else if (cmd.action === "sync") {
         void commands.refreshFilesWithFeedback();
@@ -170,10 +183,32 @@ export function initWorkspaceRouter(ctx) {
   async function showWorkspaceView({ fromHistory = false, forceRefresh = false } = {}) {
     const inAppShell = !$("manager").hidden || ($("settings-view") && !$("settings-view").hidden);
     if (!inAppShell) return;
-    closeActiveActionMenu();
-    contextMenu.close(false);
+    const locKey = currentLocationKey();
+    if (fromHistory) {
+      if (restoringSettingsHistory) {
+        restoringSettingsHistory = false;
+        lastHandledLocation = locKey;
+        return;
+      }
+      if (locKey === lastHandledLocation) return;
+    }
     const route = parseWorkspaceHash();
     const view = route.view;
+    if (view !== "settings" && document.body.classList.contains("is-settings-mode")) {
+      const allowed = await ensureCanLeaveSettings();
+      if (!allowed) {
+        if (fromHistory) {
+          restoringSettingsHistory = true;
+          history.pushState(null, "", location.pathname + location.search + "#settings");
+          restoringSettingsHistory = false;
+          lastHandledLocation = currentLocationKey();
+        }
+        return;
+      }
+    }
+    lastHandledLocation = locKey;
+    closeActiveActionMenu();
+    contextMenu.close(false);
     if (view === "open" && route.entryId) {
       await handleLocalDeepLink(route.entryId, route.origin, route.folder);
       return;
@@ -202,6 +237,7 @@ export function initWorkspaceRouter(ctx) {
         if (route.folderId && !restored.length) {
           state.folders = [];
           syncWorkspaceLocation("", { replace: true });
+          lastHandledLocation = currentLocationKey();
         } else {
           state.folders = restored;
         }
@@ -215,13 +251,15 @@ export function initWorkspaceRouter(ctx) {
     }
   }
 
-  function navigateWorkspace(view) {
+  async function navigateWorkspace(view) {
+    if (view !== "settings" && !(await ensureCanLeaveSettings())) return;
     const hash = view === "links" ? "#links" : view === "tokens" ? "#tokens" : view === "settings" ? "#settings" : folderHash(currentFolder());
     syncWorkspaceLocation(hash);
-    void action(() => showWorkspaceView())();
+    await action(() => showWorkspaceView())();
   }
 
   async function goRoot() {
+    if (!(await ensureCanLeaveSettings())) return;
     state.folders = [];
     state.selectedBatchMap.clear();
     commands.resetFilters();
@@ -230,11 +268,11 @@ export function initWorkspaceRouter(ctx) {
     await showWorkspaceView({ forceRefresh: true });
   }
 
-  $("manage-files").addEventListener("click", () => navigateWorkspace("files"));
-  $("manage-links").addEventListener("click", () => navigateWorkspace("links"));
-  $("manage-tokens").addEventListener("click", () => navigateWorkspace("tokens"));
-  $("back-to-files").addEventListener("click", () => navigateWorkspace("files"));
-  $("back-from-tokens").addEventListener("click", () => navigateWorkspace("files"));
+  $("manage-files").addEventListener("click", () => void navigateWorkspace("files"));
+  $("manage-links").addEventListener("click", () => void navigateWorkspace("links"));
+  $("manage-tokens").addEventListener("click", () => void navigateWorkspace("tokens"));
+  $("back-to-files").addEventListener("click", () => void navigateWorkspace("files"));
+  $("back-from-tokens").addEventListener("click", () => void navigateWorkspace("files"));
   window.addEventListener("popstate", action(() => showWorkspaceView({ fromHistory: true })));
   window.addEventListener("hashchange", action(() => showWorkspaceView({ fromHistory: true })));
   document.querySelector(".brand-link")?.addEventListener("click", (event) => {

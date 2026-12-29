@@ -35,7 +35,7 @@ export function initTransferQueue(ctx) {
   const shouldCompressWebp = bindWebpToggle($("admin-webp"));
   const addDock = bindAddDock($("admin-add-wrap"), $("admin-add-trigger"), $("admin-add-menu"), {
     translate,
-    maxUploadMiB: state.config.maxUploadMiB,
+    maxUploadMiB: effectiveUploadLimitMiB(isImageHostFolder(currentFolder())),
     onPickFiles: () => pickUpload("files"),
     onPickDirectory: () => pickUpload("directory"),
     onSaveNote: async (file) => (await upload([file])) > 0
@@ -87,11 +87,13 @@ export function initTransferQueue(ctx) {
   }
 
   async function uploadItems(items, parent = currentFolder()) {
-    if (!state.authenticated) return;
+    if (!state.authenticated) return 0;
     if (state.uploading) {
       notice(translate("正在上传其他文件，请等待当前批次完成。"), "warning");
-      return;
+      return 0;
     }
+    const resolvedItems = await items;
+    if (!resolvedItems?.length) return 0;
     const inImageHost = isImageHostFolder(parent);
     const subpath = inImageHost && parent === currentFolder() ? $("admin-image-subpath").value.trim() : "";
     const uploadTags = inImageHost && parent === currentFolder() ? $("admin-image-tags").value.trim() : "";
@@ -105,16 +107,31 @@ export function initTransferQueue(ctx) {
     const feedback = createUploadFeedback(null, translate, {
       onCancel: () => state.uploadAbort?.abort()
     });
-    const ensurePath = uploadDirectories(parent, async (name, target) => {
-      const { id } = await api("/api/folders", { method: "POST", json: { name, parent: target || null } });
-      created += 1;
-      return id;
-    });
+    const findExistingChildFolder = async (name, target) => {
+      const wantParent = target || null;
+      const matchInIndex = () => {
+        for (const folder of state.folderIndex.values()) {
+          if ((folder.parent_id ?? null) === wantParent && folder.name === name) return folder.id;
+        }
+        return null;
+      };
+      const cached = matchInIndex();
+      if (cached) return cached;
+      await commands.loadFolderTree();
+      return matchInIndex();
+    };
+    const ensurePath = uploadDirectories(
+      parent,
+      async (name, target) => {
+        const { id } = await api("/api/folders", { method: "POST", json: { name, parent: target || null } });
+        created += 1;
+        return id;
+      },
+      findExistingChildFolder
+    );
     try {
-      items = await items;
-      if (!items.length) return;
-      const total = items.filter((item) => item.file).length;
-      for (let { file, path } of items) {
+      const total = resolvedItems.filter((item) => item.file).length;
+      for (let { file, path } of resolvedItems) {
         if (state.uploadAbort.signal.aborted) break;
         try {
           if (!file) {

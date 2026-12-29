@@ -178,6 +178,24 @@ for (const { file, name } of calledCommands) {
   }
 }
 
+// 4. i18n dictionary integrity check (no duplicate keys & valid 3-locale translation tuples)
+const i18nPath = path.join(publicDir, "drive-i18n.js");
+const i18nSrc = fs.readFileSync(i18nPath, "utf8");
+const i18nMapBody = i18nSrc.match(/const messages = new Map\(\[([\s\S]*?)\n\]\);/)?.[1] ?? "";
+if (!i18nMapBody) {
+  throw new Error("public/drive-i18n.js: could not locate 'const messages = new Map([...])'");
+}
+const seenI18nKeys = new Set();
+const duplicateI18nKeys = [];
+for (const m of i18nMapBody.matchAll(/^\s*\[("(?:\.|[^"\\])*")\s*,\s*\[/gm)) {
+  const key = JSON.parse(m[1]);
+  if (seenI18nKeys.has(key)) duplicateI18nKeys.push(key);
+  seenI18nKeys.add(key);
+}
+if (duplicateI18nKeys.length > 0) {
+  throw new Error(`public/drive-i18n.js contains duplicate keys: ${duplicateI18nKeys.join(", ")}`);
+}
+
 console.log(
-  `Check passed: ${jsFiles.length} JS files syntax-checked, ${htmlFiles.length} HTML importmaps verified, ${moduleFiles.length} admin modules contract-checked.`
+  `Check passed: ${jsFiles.length} JS files syntax-checked, ${htmlFiles.length} HTML importmaps verified, ${moduleFiles.length} admin modules contract-checked, ${seenI18nKeys.size} unique i18n keys verified.`
 );

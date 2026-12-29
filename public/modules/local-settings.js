@@ -113,17 +113,19 @@ export function initSettingsModule(ctx) {
     if (cloudProxyRow) cloudProxyRow.hidden = localProxyMode === "direct";
     const effEl = $("local-proxy-effective");
     if (effEl) {
-      if (localProxyMode === "direct") {
-        effEl.textContent = translate("已设为强制直连，不经过任何代理");
-      } else if (localProxyMode === "manual") {
-        effEl.textContent = translate("支持 http:// 与 socks5:// 代理地址");
-      } else {
+      localizeValue(effEl, () => {
+        if (localProxyMode === "direct") {
+          return translate("已设为强制直连，不经过任何代理");
+        }
+        if (localProxyMode === "manual") {
+          return translate("支持 http:// 与 socks5:// 代理地址");
+        }
         const eff = localConfigData?.status?.effective_proxy;
         const src = localConfigData?.status?.proxy_source;
-        effEl.textContent = eff
+        return eff
           ? translate("当前自动生效：{proxy}（{source}）", { proxy: eff, source: src || "auto" })
           : translate("当前未检测到系统或环境变量代理，将直连 Telegram");
-      }
+      });
     }
   }
 
@@ -170,11 +172,19 @@ export function initSettingsModule(ctx) {
     $("local-onboarding-callout").hidden = cloudReady;
     const backBtn = $("back-from-settings");
     if (backBtn) backBtn.disabled = !cloudReady;
+    const cloudSiteSettingsBtn = $("local-open-cloud-site-settings");
+    if (cloudSiteSettingsBtn) cloudSiteSettingsBtn.disabled = !cloudReady;
 
     const fullPath = data.config_path || "";
     $("local-config-path").textContent = formatShortConfigPath(fullPath);
     const copyPathBtn = $("local-copy-config-path");
-    if (copyPathBtn) copyPathBtn.title = fullPath ? `${fullPath} — ${translate("复制配置文件路径")}` : translate("复制配置文件路径");
+    if (copyPathBtn) {
+      localizeValue(
+        copyPathBtn,
+        () => (fullPath ? `${fullPath} — ${translate("复制配置文件路径")}` : translate("复制配置文件路径")),
+        "title"
+      );
+    }
 
     const mtBadge = $("local-status-mtproto");
     const mtState = data.status?.mtproto_state || "unconfigured";
@@ -185,21 +195,21 @@ export function initSettingsModule(ctx) {
       error: "异常",
       unconfigured: "未配置"
     };
-    mtBadge.textContent = translate(mtLabels[mtState] || "未配置");
+    localizeValue(mtBadge, () => translate(mtLabels[mtState] || "未配置"));
     mtBadge.className = "settings-telemetry-state " + (mtState === "ready" ? "is-ok" : mtState === "connecting" ? "is-warn" : mtState === "error" ? "is-error" : "is-muted");
     if ($("settings-nav-dot-tg")) $("settings-nav-dot-tg").hidden = mtState !== "error";
 
     const chBadge = $("local-status-channel");
     const bound = Boolean(data.status?.channel_bound);
-    chBadge.textContent = translate(bound ? "已绑定" : "未绑定");
+    localizeValue(chBadge, () => translate(bound ? "已绑定" : "未绑定"));
     chBadge.className = "settings-telemetry-state " + (bound ? "is-ok" : "is-muted");
 
     const extBadge = $("local-status-external");
     const extOn = Boolean(data.status?.external_listening);
     const extErr = data.status?.external_error || "";
-    extBadge.textContent = extErr
+    localizeValue(extBadge, () => (extErr
       ? translate("监听失败")
-      : (extOn ? translate("运行中") : translate("已关闭"));
+      : (extOn ? translate("运行中") : translate("已关闭"))));
     extBadge.className = "settings-telemetry-state " + (extErr ? "is-error" : extOn ? "is-ok" : "is-muted");
     if ($("settings-nav-dot-ext")) $("settings-nav-dot-ext").hidden = !extErr;
 
@@ -214,24 +224,36 @@ export function initSettingsModule(ctx) {
     const adminTokenInput = form.elements.namedItem("cloud_admin_token");
     adminTokenInput.value = "";
     adminTokenInput.type = "password";
-    adminTokenInput.placeholder = data.cloud?.has_admin_token
-      ? translate("已配置（{masked}，留空保持不变）", { masked: data.cloud.admin_token_masked || "••••••" })
-      : translate("填入云端签发的设备专用凭证（推荐）或 ADMIN_TOKEN");
+    localizeValue(
+      adminTokenInput,
+      () => (data.cloud?.has_admin_token
+        ? translate("已配置（{masked}，留空保持不变）", { masked: data.cloud.admin_token_masked || "••••••" })
+        : translate("填入云端签发的设备专用凭证（推荐）或 ADMIN_TOKEN")),
+      "placeholder"
+    );
 
     form.elements.namedItem("tg_api_id").value = data.telegram?.api_id > 0 ? String(data.telegram.api_id) : "";
     const apiHashInput = form.elements.namedItem("tg_api_hash");
     apiHashInput.value = "";
     apiHashInput.type = "password";
-    apiHashInput.placeholder = data.telegram?.has_api_hash
-      ? translate("已配置（{masked}，留空保持不变）", { masked: data.telegram.api_hash_masked || "••••••" })
-      : translate("从 my.telegram.org 获取");
+    localizeValue(
+      apiHashInput,
+      () => (data.telegram?.has_api_hash
+        ? translate("已配置（{masked}，留空保持不变）", { masked: data.telegram.api_hash_masked || "••••••" })
+        : translate("从 my.telegram.org 获取")),
+      "placeholder"
+    );
 
     const botTokenInput = form.elements.namedItem("tg_bot_token");
     botTokenInput.value = "";
     botTokenInput.type = "password";
-    botTokenInput.placeholder = data.telegram?.has_bot_token
-      ? translate("已配置（{masked}，留空保持不变）", { masked: data.telegram.bot_token_masked || "••••••" })
-      : translate("建议使用独立 Bot B（与云端 Bot A 分开）");
+    localizeValue(
+      botTokenInput,
+      () => (data.telegram?.has_bot_token
+        ? translate("已配置（{masked}，留空保持不变）", { masked: data.telegram.bot_token_masked || "••••••" })
+        : translate("建议使用独立 Bot B（与云端 Bot A 分开）")),
+      "placeholder"
+    );
 
     form.elements.namedItem("tg_storage_chat_id").value = data.telegram?.storage_chat_id || "";
     form.elements.namedItem("tg_upload_threads").value = String(data.telegram?.upload_threads ?? 4);
@@ -249,18 +271,22 @@ export function initSettingsModule(ctx) {
     if (cacheUsageEl) {
       const cBytes = Number(data.status?.cache_bytes ?? 0);
       const cFiles = Number(data.status?.cache_files ?? 0);
-      cacheUsageEl.textContent = cFiles > 0
+      localizeValue(cacheUsageEl, () => (cFiles > 0
         ? translate("已缓存 {size}（{count} 项）", { size: formatEntrySize(cBytes), count: cFiles })
-        : translate("暂无本地缓存");
+        : translate("暂无本地缓存")));
     }
     form.elements.namedItem("server_listen").value = data.server?.listen || "127.0.0.1:8788";
     const webuiPassInput = form.elements.namedItem("server_web_ui_password");
     if (webuiPassInput) {
       webuiPassInput.value = "";
       webuiPassInput.type = "password";
-      webuiPassInput.placeholder = data.server?.has_web_ui_password
-        ? translate("已设置访问口令（留空保持不变）")
-        : translate("口令（至少 8 位；本机 127.0.0.1 留空免密）");
+      localizeValue(
+        webuiPassInput,
+        () => (data.server?.has_web_ui_password
+          ? translate("已设置访问口令（留空保持不变）")
+          : translate("口令（至少 8 位；本机 127.0.0.1 留空免密）")),
+        "placeholder"
+      );
     }
     const clearWebuiRow = $("local-webui-clear-row");
     if (clearWebuiRow) clearWebuiRow.hidden = !data.server?.has_web_ui_password;
@@ -270,9 +296,13 @@ export function initSettingsModule(ctx) {
     const davPassInput = form.elements.namedItem("server_webdav_password");
     davPassInput.value = "";
     davPassInput.type = "password";
-    davPassInput.placeholder = data.server?.has_webdav_password
-      ? translate("已设置密码（留空保持不变）")
-      : translate("密码（留空免密）");
+    localizeValue(
+      davPassInput,
+      () => (data.server?.has_webdav_password
+        ? translate("已设置密码（留空保持不变）")
+        : translate("密码（留空免密）")),
+      "placeholder"
+    );
     const clearRow = $("local-webdav-clear-row");
     clearRow.hidden = !data.server?.has_webdav_password;
     form.elements.namedItem("server_clear_webdav_password").checked = false;
@@ -310,19 +340,26 @@ export function initSettingsModule(ctx) {
     }
   }
 
-  async function exitLocalSettings() {
-    if (!localConfigData?.configured?.cloud && state.config.configured?.cloud === false) return;
-    if (isLocalSettingsDirty()) {
-      const ok = await confirmAction({
-        title: "放弃未保存的更改？",
-        message: translate("你有尚未保存的客户端设置更改，离开后这些修改将丢失。"),
-        confirmLabel: translate("放弃并返回"),
-        danger: true
-      }, translate);
-      if (!ok) return;
-      populateLocalConfigForm(localConfigData);
+  async function confirmLeaveLocalSettings() {
+    if (!localConfigData?.configured?.cloud && state.config.configured?.cloud === false) {
+      notice(translate("请先在「本地客户端」中配置并保存云端地址与管理员密钥。"), "info");
+      return false;
     }
-    commands.navigateWorkspace(state.lastWorkspaceView || "files");
+    if (!isLocalSettingsDirty()) return true;
+    const ok = await confirmAction({
+      title: "放弃未保存的更改？",
+      message: translate("你有尚未保存的客户端设置更改，离开后这些修改将丢失。"),
+      confirmLabel: translate("放弃并返回"),
+      danger: true
+    }, translate);
+    if (!ok) return false;
+    populateLocalConfigForm(localConfigData);
+    return true;
+  }
+
+  async function exitLocalSettings() {
+    if (!(await confirmLeaveLocalSettings())) return;
+    await commands.navigateWorkspace(state.lastWorkspaceView || "files");
   }
 
   function collectLocalConfigPayload() {
@@ -352,13 +389,33 @@ export function initSettingsModule(ctx) {
       return null;
     };
 
+    if (baseURL) {
+      let parsedBase = null;
+      try {
+        parsedBase = new URL(baseURL);
+      } catch {}
+      if (!parsedBase || (parsedBase.protocol !== "http:" && parsedBase.protocol !== "https:")) {
+        return failField(form.elements.namedItem("cloud_base_url"), translate("云端地址须为有效的 http:// 或 https:// URL"));
+      }
+    } else if (adminToken) {
+      return failField(form.elements.namedItem("cloud_base_url"), translate("请填写云端地址（以 http:// 或 https:// 开头）"));
+    }
     if (localProxyMode === "manual" && !proxyURL) {
       return failField(form.elements.namedItem("proxy_url"), translate("手动代理模式请填写代理地址（如 http://127.0.0.1:7897 或 socks5://127.0.0.1:1080）"));
     }
     if (!Number.isInteger(interval) || interval < 5 || interval > 3600) {
       return failField(form.elements.namedItem("sync_interval_seconds"), translate("后台同步间隔须为 5–3600 秒的整数"));
     }
-    if (apiIDRaw !== "" && (!Number.isInteger(apiID) || apiID < 0)) {
+    if (!Number.isInteger(pageSizeVal) || pageSizeVal < 50 || pageSizeVal > 1000) {
+      return failField(form.elements.namedItem("sync_page_size"), translate("单页同步条数须为 50–1000 的整数"));
+    }
+    if (!Number.isInteger(uploadThreads) || uploadThreads < 1 || uploadThreads > 8) {
+      return failField(form.elements.namedItem("tg_upload_threads"), translate("上传并发线程须为 1–8 的整数"));
+    }
+    if (!Number.isInteger(prefetchMiB) || prefetchMiB < 1 || prefetchMiB > 32) {
+      return failField(form.elements.namedItem("tg_download_prefetch_mib"), translate("下载预读窗口须为 1–32 MiB 的整数"));
+    }
+    if (apiIDRaw !== "" && (!Number.isInteger(apiID) || apiID <= 0)) {
       return failField(form.elements.namedItem("tg_api_id"), translate("API ID 必须为正整数"));
     }
     if (chatIDStr && !/^-?\d+$/.test(chatIDStr)) {
@@ -371,8 +428,8 @@ export function initSettingsModule(ctx) {
     const tgPayload = {
       api_id: apiID,
       storage_chat_id: chatIDStr,
-      upload_threads: Number.isInteger(uploadThreads) ? uploadThreads : 4,
-      download_prefetch_mib: Number.isInteger(prefetchMiB) ? prefetchMiB : 4
+      upload_threads: uploadThreads,
+      download_prefetch_mib: prefetchMiB
     };
     if (apiHash) tgPayload.api_hash = apiHash;
     if (botToken) tgPayload.bot_token = botToken;
@@ -462,7 +519,24 @@ export function initSettingsModule(ctx) {
     }
   }
 
+  function openCloudSiteSettingsDialog() {
+    const form = $("settings-form");
+    clearFormValidation(form, $("settings-form-error"));
+    for (const name of ["title", "description", "maxUploadMiB"]) form.elements.namedItem(name).value = state.config[name];
+    if ($("settings-session-row")) {
+      $("settings-session-row").hidden = state.isLocalClient || state.config.cookieAuth === false;
+    }
+    $("settings-dialog").showModal();
+  }
+
   $("back-from-settings")?.addEventListener("click", () => void exitLocalSettings());
+  $("local-open-cloud-site-settings")?.addEventListener("click", () => {
+    if (!localConfigData?.configured?.cloud && state.config.configured?.cloud === false) {
+      notice(translate("请先在「本地客户端」中配置并保存云端地址与管理员密钥。"), "info");
+      return;
+    }
+    openCloudSiteSettingsDialog();
+  });
   $("settings").addEventListener("click", () => {
     if (state.isLocalClient) {
       if (state.config.canManageLocalConfig === false) {
@@ -470,17 +544,11 @@ export function initSettingsModule(ctx) {
         return;
       }
       if (!document.body.classList.contains("is-settings-mode")) {
-        commands.navigateWorkspace("settings");
+        void commands.navigateWorkspace("settings");
       }
       return;
     }
-    const form = $("settings-form");
-    clearFormValidation(form, $("settings-form-error"));
-    for (const name of ["title", "description", "maxUploadMiB"]) form.elements.namedItem(name).value = state.config[name];
-    if ($("settings-session-row")) {
-      $("settings-session-row").hidden = state.config.cookieAuth === false;
-    }
-    $("settings-dialog").showModal();
+    openCloudSiteSettingsDialog();
   });
 
   $("revoke-all-sessions")?.addEventListener("click", async () => {
@@ -678,7 +746,7 @@ export function initSettingsModule(ctx) {
       await api("/api/local/clear-cache", { method: "POST" });
       clearCoverCache();
       const cacheUsageEl = $("local-cache-usage");
-      if (cacheUsageEl) cacheUsageEl.textContent = translate("暂无本地缓存");
+      if (cacheUsageEl) localizeValue(cacheUsageEl, () => translate("暂无本地缓存"));
       notice(translate("已清理本地缩略图与媒体预览缓存。"));
     } catch (error) {
       setAlertBox($("local-settings-error"), error.message, { error: true });
@@ -747,6 +815,7 @@ export function initSettingsModule(ctx) {
 
   Object.assign(commands, {
     refreshLocalSettingsPage,
+    confirmLeaveLocalSettings,
     exitLocalSettings,
     isLocalSettingsDirty
   });
