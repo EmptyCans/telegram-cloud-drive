@@ -793,6 +793,10 @@ const messages = new Map([
   ["设备凭证 / 管理员密钥",["Device token / Administrator key","기기 토큰 / 관리자 키","端末トークン / 管理者キー"]],
   ["填入云端签发的设备专用凭证（推荐）或 ADMIN_TOKEN",["Enter a cloud-issued device token (recommended) or ADMIN_TOKEN","클라우드에서 발급한 기기 전용 토큰(권장) 또는 ADMIN_TOKEN 입력","クラウドで発行した端末専用トークン（推奨）または ADMIN_TOKEN を入力"]],
   ["可在云端后台「凭证 → 新建凭证」勾选客户端权限签发独立设备密钥，支持按设备查看活跃时间与随时单机吊销",["Issue a dedicated device token under Tokens → New token (check Desktop/CLI access) in the cloud console for per-device activity tracking and instant revocation","클라우드 콘솔의 ‘토큰 → 새 토큰’에서 클라이언트 권한을 체크해 기기별 활성 시간 확인 및 개별 폐기가 가능한 전용 키를 발급할 수 있습니다","クラウド管理画面の「トークン → 新規作成」でクライアント権限を有効にすると、端末ごとの最終利用確認や個別失効が可能な専用キーを発行できます"]],
+  ["复制临时流地址",["Copy temporary stream URL","임시 스트리밍 주소 복사","一時ストリーミング URL をコピー"]],
+  ["已复制临时流媒体地址（1 小时内有效）",["Temporary stream URL copied (valid for 1 hour)","임시 스트리밍 주소를 복사했습니다 (1시간 유효)","一時ストリーミング URL をコピーしました（1時間有効）"]],
+  ["临时流媒体链接无效或已过期",["This temporary stream link is invalid or has expired.","임시 스트리밍 링크가 유효하지 않거나 만료되었습니다.","この一時ストリーミングリンクは無効か期限切れです。"]],
+  ["流链接有效期须为 60–86400 秒",["Stream link TTL must be between 60 and 86,400 seconds.","스트리밍 링크 유효 시간은 60~86400초여야 합니다.","ストリーミングリンクの有効期間は 60〜86400 秒で指定してください。"]],
 ]);
 
 function preferredLanguage() {

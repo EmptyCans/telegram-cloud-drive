@@ -47,6 +47,7 @@ export function initEntriesModule(ctx) {
     isWebRestricted,
     localStreamAddress,
     copyLocalStreamAddress,
+    copyCloudStreamAddress,
     entryDirectImageUrl,
     currentFolder,
     folderPath,
@@ -414,8 +415,12 @@ export function initEntriesModule(ctx) {
       if (openPreview) primaryGroup.push(localizedButton("预览", openPreview));
       if (type) primaryGroup.push(localizedButton("在新标签页查看", () => commands.openPreviewTab(item)));
       primaryGroup.push(localizedButton("下载", () => download(item)));
-      if (state.isLocalClient && /^(video|audio)\//.test(type ?? "")) {
-        primaryGroup.push(localizedButton("复制流地址", () => copyLocalStreamAddress(item)));
+      if (/^(video|audio)\//.test(type ?? "")) {
+        if (state.isLocalClient) {
+          primaryGroup.push(localizedButton("复制流地址", () => copyLocalStreamAddress(item)));
+        } else {
+          primaryGroup.push(localizedButton("复制临时流地址", () => copyCloudStreamAddress(item)));
+        }
       }
     }
     if (directUrl) {
@@ -1161,8 +1166,12 @@ export function initEntriesModule(ctx) {
       }
       if (!webRestricted) menu.append(localizedButton("预览", openPreview));
       else menu.append(localizedButton("查看说明", openPreview));
-      if (state.isLocalClient && !webRestricted && /^(video|audio)\//.test(type ?? "")) {
-        menu.append(localizedButton("复制流地址", () => copyLocalStreamAddress(item)));
+      if (!webRestricted && /^(video|audio)\//.test(type ?? "")) {
+        if (state.isLocalClient) {
+          menu.append(localizedButton("复制流地址", () => copyLocalStreamAddress(item)));
+        } else {
+          menu.append(localizedButton("复制临时流地址", () => copyCloudStreamAddress(item)));
+        }
       }
       if (directUrl) {
         menu.append(localizedButton("下载", () => download(item)));

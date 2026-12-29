@@ -1,6 +1,8 @@
 import { SELF, env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import {
+  TEST_ADMIN_TOKEN,
+  TEST_ORIGIN,
   TINY_PNG_BYTES,
   adminHeaders,
   readResponseText,
@@ -406,6 +408,113 @@ describe("Public Shares, Image Host Referer Guard & Streaming Edge Cases", () =>
     });
     expect(rangedHead.status).toBe(206);
     expect(rangedHead.headers.get("Content-Range")).toBe(`bytes 0-3/${TINY_PNG_BYTES.byteLength}`);
+  });
+
+  it("mints stateless HMAC single-file stream URLs for external players and invalidates them on revoke-all", async () => {
+    const videoA = await seedFile(env.DB, {
+      name: "episode 01.mp4",
+      mime: "video/mp4",
+      content: "0123456789ABCDEF-CLOUD-STREAM"
+    });
+    const videoB = await seedFile(env.DB, {
+      name: "episode 02.mp4",
+      mime: "video/mp4",
+      content: "OTHER-SECRET-VIDEO"
+    });
+    const mtprotoOnly = await seedFile(env.DB, {
+      name: "huge-local.mkv",
+      mime: "video/x-matroska",
+      size: 100 * 1024 * 1024,
+      fileId: null,
+      messageId: 8801,
+      storageMode: "mtproto"
+    });
+
+    // 1. Unauthenticated mint request -> 401; invalid TTL -> 400; MTProto client-only file -> 422
+    expect((await SELF.fetch(testUrl(`/api/entries/${videoA.id}/stream-url`), { method: "POST" })).status).toBe(401);
+
+    const badTtl = await SELF.fetch(testUrl(`/api/entries/${videoA.id}/stream-url`), {
+      method: "POST",
+      headers: adminHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ ttl: 10 })
+    });
+    expect(badTtl.status).toBe(400);
+
+    const mtprotoMint = await SELF.fetch(testUrl(`/api/entries/${mtprotoOnly.id}/stream-url`), {
+      method: "POST",
+      headers: adminHeaders()
+    });
+    expect(mtprotoMint.status).toBe(422);
+
+    // 2. Mint via Cookie-authenticated web session (1-hour default TTL)
+    const loginRes = await SELF.fetch(testUrl("/api/session"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: TEST_ORIGIN },
+      body: JSON.stringify({ token: TEST_ADMIN_TOKEN })
+    });
+    expect(loginRes.status).toBe(200);
+    const cookiePair = loginRes.headers.get("Set-Cookie").split(";")[0];
+
+    const mintRes = await SELF.fetch(testUrl(`/api/entries/${videoA.id}/stream-url`), {
+      method: "POST",
+      headers: {
+        Cookie: cookiePair,
+        Origin: TEST_ORIGIN,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ ttl: 3600 })
+    });
+    expect(mintRes.status).toBe(200);
+    const minted = await mintRes.json();
+    expect(minted.expires_in).toBe(3600);
+    const parsedUrl = new URL(minted.url);
+    expect(parsedUrl.pathname).toBe(`/api/entries/${videoA.id}/download/episode%2001.mp4`);
+    expect(parsedUrl.searchParams.get("exp")).toMatch(/^\d+$/);
+    expect(parsedUrl.searchParams.get("sig")).toBeTruthy();
+
+    // 3. External player (no Cookie, no Authorization) can HEAD probe and Range stream both with and without filename suffix
+    const headRes = await SELF.fetch(minted.url, { method: "HEAD" });
+    expect(headRes.status).toBe(200);
+    expect(headRes.headers.get("Content-Type")).toBe("video/mp4");
+    expect(headRes.headers.get("Content-Disposition")).toContain("inline;");
+    expect(headRes.headers.get("Accept-Ranges")).toBe("bytes");
+
+    const rangeRes = await SELF.fetch(minted.url, {
+      headers: { Range: "bytes=10-15" }
+    });
+    expect(rangeRes.status).toBe(206);
+    expect(rangeRes.headers.get("Content-Range")).toBe("bytes 10-15/29");
+    expect(await readResponseText(rangeRes)).toBe("ABCDEF");
+
+    const bareDownloadUrl = testUrl(`/api/entries/${videoA.id}/download${parsedUrl.search}`);
+    const bareRes = await SELF.fetch(bareDownloadUrl, {
+      headers: { Range: "bytes=0-3" }
+    });
+    expect(bareRes.status).toBe(206);
+    expect(await readResponseText(bareRes)).toBe("0123");
+
+    // 4. Strictly bound to entryId, exp, and GET/HEAD methods
+    const crossEntryUrl = testUrl(`/api/entries/${videoB.id}/download${parsedUrl.search}`);
+    expect((await SELF.fetch(crossEntryUrl)).status).toBe(401);
+
+    const tamperedExp = new URL(minted.url);
+    tamperedExp.searchParams.set("exp", String(Number(parsedUrl.searchParams.get("exp")) + 1));
+    expect((await SELF.fetch(tamperedExp.href)).status).toBe(401);
+
+    const deleteWithSig = await SELF.fetch(testUrl(`/api/entries/${videoA.id}${parsedUrl.search}`), {
+      method: "DELETE"
+    });
+    expect(deleteWithSig.status).toBe(401);
+
+    // 5. Global revoke-all bumps session_version and immediately invalidates previously minted stream URLs
+    const revokeAllRes = await SELF.fetch(testUrl("/api/session/revoke-all"), {
+      method: "POST",
+      headers: adminHeaders()
+    });
+    expect(revokeAllRes.status).toBe(200);
+
+    const afterRevokeRes = await SELF.fetch(minted.url);
+    expect(afterRevokeRes.status).toBe(401);
   });
 
   // Known Audit Defect [02-audit §1.4]: 0-byte direct file (telegram_file_id = NULL) returns 404 on /api/entries/:id/download

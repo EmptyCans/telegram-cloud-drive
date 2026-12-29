@@ -175,6 +175,15 @@ export function createAdminContext() {
     }
     return copyLinkText(localStreamAddress(item), (msg) => notice(msg), "已复制流媒体地址");
   };
+  const copyCloudStreamAddress = async (item) => {
+    const res = await api(`/api/entries/${encodeURIComponent(item.id)}/stream-url`, {
+      method: "POST",
+      json: { ttl: 3600 }
+    });
+    if (res?.url) {
+      return copyLinkText(res.url, (msg) => notice(msg), "已复制临时流媒体地址（1 小时内有效）");
+    }
+  };
   const entryDirectImageUrl = (item) => directImageAddress(item, publicOrigin());
   const effectiveUploadLimitMiB = (inImageHost = false) =>
     (state.isLocalClient && !inImageHost ? (state.config.maxLocalUploadMiB || 2000) : state.config.maxUploadMiB);
@@ -555,6 +564,7 @@ export function createAdminContext() {
     isWebRestricted,
     localStreamAddress,
     copyLocalStreamAddress,
+    copyCloudStreamAddress,
     entryDirectImageUrl,
     effectiveUploadLimitMiB,
     currentFolder,

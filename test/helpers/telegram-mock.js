@@ -85,7 +85,8 @@ export class TelegramMockController {
     const seq = this.nextFileNumber++;
     const resolvedMsgId = messageId !== null ? Number(messageId) : ++this.nextMessageNumber;
     const resolvedFileId = fileId ?? `tg_file_${this.generation}_${seq}`;
-    const resolvedPath = filePath ?? `documents/gen_${this.generation}_file_${seq}_${fileName}`;
+    const safeMockLeaf = String(fileName || "seeded.bin").replace(/[^A-Za-z0-9._-]/g, "_");
+    const resolvedPath = filePath ?? `documents/gen_${this.generation}_file_${seq}_${safeMockLeaf}`;
     const bytes = toUint8Array(content);
     const record = {
       fileId: resolvedFileId,

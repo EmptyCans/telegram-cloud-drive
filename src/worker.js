@@ -41,6 +41,9 @@ const configCacheMs = 20_000;
 const sessionCookieName = "tcd_session";
 const sessionDefaultTtlSec = 24 * 3600;
 const sessionRememberTtlSec = 30 * 24 * 3600;
+const fileStreamDefaultTtlSec = 3600;
+const fileStreamMinTtlSec = 60;
+const fileStreamMaxTtlSec = 24 * 3600;
 const sessionVersionCacheMs = 15_000;
 let cachedSessionVersion = null;
 let cachedSessionVersionUntil = 0;
@@ -445,6 +448,69 @@ async function verifySessionToken(rawCookie, secret, db) {
   const currentVer = await getSessionVersion(db);
   if (ver !== currentVer) return null;
   return { version: ver, expSec };
+}
+
+async function signFileStreamSignature(secret, entryId, sessionVersion, expSec) {
+  const signingInput = `tcd-file-stream-v1.${entryId}.${sessionVersion}.${expSec}`;
+  const key = await getAdminHmacKey(secret);
+  const sigBuf = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(signingInput));
+  return toBase64Url(new Uint8Array(sigBuf));
+}
+
+async function verifyFileStreamSignature(url, entryId, secret, db) {
+  const expRaw = url.searchParams.get("exp");
+  const sigRaw = url.searchParams.get("sig");
+  if (!expRaw || !sigRaw || !/^\d+$/.test(expRaw)) return false;
+  const expSec = Number(expRaw);
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (!Number.isSafeInteger(expSec) || expSec <= nowSec || expSec > nowSec + fileStreamMaxTtlSec + 60) {
+    return false;
+  }
+  const sigBytes = fromBase64Url(sigRaw);
+  if (!sigBytes || sigBytes.byteLength !== 32) return false;
+  const currentVer = await getSessionVersion(db);
+  const key = await getAdminHmacKey(secret);
+  const signingInput = `tcd-file-stream-v1.${entryId}.${currentVer}.${expSec}`;
+  return crypto.subtle.verify("HMAC", key, sigBytes, new TextEncoder().encode(signingInput));
+}
+
+async function mintEntryStreamUrl(request, db, env, entryId, url) {
+  const item = await db
+    .prepare("SELECT id, name, mime, size, telegram_file_id, storage_mode FROM entries WHERE id = ?1 AND kind = 'file' AND deleted_at IS NULL LIMIT 1")
+    .bind(entryId)
+    .first();
+  if (!item) throw new HttpError(404, "文件不存在或已被删除");
+  if (isClientOnlyEntry(item)) {
+    throw new HttpError(422, "该文件由本地客户端上传，请使用本地客户端下载或打开");
+  }
+  if (!item.telegram_file_id) throw new HttpError(404, "文件不存在或内容暂不可用");
+  if (item.size > downloadLimit) throw new HttpError(413, "文件超过下载大小限制");
+
+  let ttlSec = fileStreamDefaultTtlSec;
+  const contentLength = Number(request.headers.get("Content-Length") ?? "0");
+  if (contentLength > 0 || request.headers.get("Content-Type")?.includes("application/json")) {
+    const body = await bodyJson(request).catch(() => ({}));
+    if (body?.ttl !== undefined && body?.ttl !== null) {
+      if (!Number.isInteger(body.ttl) || body.ttl < fileStreamMinTtlSec || body.ttl > fileStreamMaxTtlSec) {
+        throw new HttpError(400, "流链接有效期须为 60–86400 秒");
+      }
+      ttlSec = body.ttl;
+    }
+  }
+  const expSec = Math.floor(Date.now() / 1000) + ttlSec;
+  const version = await getSessionVersion(db);
+  const sig = await signFileStreamSignature(env.ADMIN_TOKEN, item.id, version, expSec);
+  const encodedFileName = encodeURIComponent(item.name.toWellFormed()).replace(/['()*]/g, (ch) =>
+    "%" + ch.charCodeAt(0).toString(16).toUpperCase()
+  );
+  const streamUrl = new URL(`/api/entries/${item.id}/download/${encodedFileName}`, url.origin);
+  streamUrl.searchParams.set("exp", String(expSec));
+  streamUrl.searchParams.set("sig", sig);
+  return json({
+    url: streamUrl.href,
+    expires_at: new Date(expSec * 1000).toISOString(),
+    expires_in: ttlSec
+  });
 }
 
 async function createAdminSession(request, env, url) {
@@ -2838,6 +2904,20 @@ async function handle(request, env, ctx) {
   if (!pathname.startsWith("/api/")) throw new HttpError(404, "地址不存在");
   if (pathname === "/api/session" && method === "POST") return createAdminSession(request, env, url);
   if (pathname === "/api/session" && method === "DELETE") return clearAdminSession(request, url);
+  const signedStreamMatch = (method === "GET" || method === "HEAD") &&
+    (url.searchParams.has("sig") || url.searchParams.has("exp")) &&
+    pathname.match(/^\/api\/entries\/([a-f0-9-]{36})\/download(?:\/[^/]+)?$/);
+  if (signedStreamMatch) {
+    if (!env.ADMIN_TOKEN || env.ADMIN_TOKEN.length < 8) {
+      throw new HttpError(503, "登录暂不可用，请联系管理员");
+    }
+    const streamDb = await database(env);
+    const entryId = signedStreamMatch[1];
+    if (!await verifyFileStreamSignature(url, entryId, env.ADMIN_TOKEN, streamDb)) {
+      throw new HttpError(401, "临时流媒体链接无效或已过期");
+    }
+    return content(request, streamDb, env, "id", entryId, false, null, true);
+  }
   const db = await database(env);
   const adminAuth = await requireAdmin(request, env, db, url, ctx);
   if (pathname === "/api/session" && method === "GET") {
@@ -2942,9 +3022,12 @@ async function handle(request, env, ctx) {
       origin: url.origin
     });
   }
-  const entry = pathname.match(/^\/api\/entries\/([a-f0-9-]{36})(\/(?:preview|download))?$/);
+  const entry = pathname.match(/^\/api\/entries\/([a-f0-9-]{36})(\/(?:preview|download(?:\/[^/]+)?|stream-url))?$/);
   if (entry) {
-    if (entry[2] && (method === "GET" || method === "HEAD")) {
+    if (entry[2] === "/stream-url" && method === "POST") {
+      return mintEntryStreamUrl(request, db, env, entry[1], url);
+    }
+    if (entry[2] && entry[2] !== "/stream-url" && (method === "GET" || method === "HEAD")) {
       const isPreview = entry[2] === "/preview";
       return content(request, db, env, "id", entry[1], isPreview, null, isPreview || url.searchParams.get("preview") === "1");
     }
