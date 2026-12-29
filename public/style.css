@@ -3810,7 +3810,7 @@ dialog.media-preview[open] {
 
 /* Custom Cinema Video Player */
 @keyframes tcd-spin {
-  to { transform: translate(-50%, -50%) rotate(360deg); }
+  to { transform: rotate(360deg); }
 }
 .tcd-video-player {
   position: relative;
@@ -3877,9 +3877,8 @@ dialog.media-preview[open] {
 }
 .tcd-video-center-play {
   position: absolute;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
+  inset: 0;
+  margin: auto;
   z-index: 3;
   display: grid;
   place-items: center;
@@ -3893,21 +3892,23 @@ dialog.media-preview[open] {
   -webkit-backdrop-filter: blur(8px);
   color: #ffffff;
   box-shadow: 0 12px 30px rgba(0, 0, 0, 0.42);
+  transform: none;
   transition: transform 160ms cubic-bezier(0.16, 1, 0.3, 1), background-color 160ms ease, border-color 160ms ease;
 }
-.tcd-video-center-play:hover {
-  transform: translate(-50%, -50%) scale(1.07);
+.tcd-video-center-play:hover:not(:disabled) {
+  transform: scale(1.07);
   background: rgba(36, 76, 200, 0.9);
   border-color: rgba(255, 255, 255, 0.36);
 }
-.tcd-video-center-play:active {
-  transform: translate(-50%, -50%) scale(0.97);
+.tcd-video-center-play:active:not(:disabled) {
+  transform: scale(0.95);
+  background: rgba(36, 76, 200, 0.96);
+  border-color: rgba(255, 255, 255, 0.42);
 }
 .tcd-video-spinner {
   position: absolute;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
+  inset: 0;
+  margin: auto;
   z-index: 3;
   width: 42px;
   height: 42px;
@@ -3916,6 +3917,50 @@ dialog.media-preview[open] {
   border-top-color: #6b93ff;
   pointer-events: none;
   animation: tcd-spin 760ms linear infinite;
+}
+.tcd-video-resume-pill {
+  position: absolute;
+  left: 14px;
+  bottom: 68px;
+  z-index: 5;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100% - 28px);
+  padding: 5px 7px 5px 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(15, 23, 42, 0.88);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  color: #f8fafc;
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.36);
+  animation: pop-in 160ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.tcd-video-resume-pill .tcd-resume-text {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tcd-video-resume-pill .tcd-resume-btn {
+  flex: none;
+  min-height: 22px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.2;
+}
+.tcd-video-resume-pill .tcd-resume-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.24);
+  border-color: rgba(255, 255, 255, 0.36);
+  color: #ffffff;
 }
 .tcd-video-chrome {
   position: absolute;
@@ -4105,11 +4150,12 @@ dialog.media-preview[open] {
   font-variant-numeric: tabular-nums;
   text-align: center;
 }
-.tcd-speed-menu button:hover {
+.tcd-speed-menu button:hover:not(:disabled) {
   background: rgba(255, 255, 255, 0.12);
   color: #ffffff;
 }
-.tcd-speed-menu button.is-active {
+.tcd-speed-menu button.is-active,
+.tcd-speed-menu button.is-active:hover:not(:disabled) {
   background: rgba(59, 102, 245, 0.28);
   color: #93b4ff;
   font-weight: 700;
@@ -4223,9 +4269,49 @@ dialog.media-preview[open] {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
+  min-height: 22px;
   font-family: ui-monospace, "Cascadia Mono", SFMono-Regular, Consolas, monospace;
   font-size: 12px;
   font-variant-numeric: tabular-nums;
+}
+.tcd-audio-resume-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 1px 3px 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--notice-border);
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  animation: pop-in 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.tcd-audio-resume-pill .tcd-resume-text {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tcd-audio-resume-pill .tcd-resume-btn {
+  flex: none;
+  min-height: 18px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--notice-border);
+  background: var(--surface);
+  color: var(--accent-strong);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.2;
+}
+.tcd-audio-resume-pill .tcd-resume-btn:hover:not(:disabled) {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #ffffff;
 }
 .tcd-audio-cur {
   color: var(--text);
@@ -4296,6 +4382,9 @@ dialog.media-preview[open] {
   background: var(--primary-hover);
   border-color: var(--primary-hover);
   color: #ffffff;
+}
+.tcd-abtn-play:active:not(:disabled) {
+  transform: scale(0.95);
 }
 .tcd-abtn-ghost {
   width: 32px;

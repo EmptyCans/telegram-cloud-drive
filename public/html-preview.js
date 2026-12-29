@@ -82,7 +82,20 @@ function setBodyMediaClass(kind = "") {
   if (kind) document.body.classList.add(`is-${kind}-preview`);
 }
 
-function mountRichMedia(kind, src, { name, downloadUrl, onFail }) {
+function withQueryParams(rawUrl, extra = {}) {
+  const u = new URL(rawUrl, location.origin);
+  for (const [k, v] of Object.entries(extra)) {
+    if (v !== undefined && v !== null && v !== "") u.searchParams.set(k, String(v));
+  }
+  return u.origin === location.origin ? u.pathname + u.search + u.hash : u.href;
+}
+
+function cleanEtagVersion(headers, fallback = "") {
+  const raw = (headers?.get?.("ETag") || "").replace(/^(?:W\/)?["']|["']$/g, "").trim();
+  return raw || fallback;
+}
+
+function mountRichMedia(kind, src, { name, mediaKey = "", downloadUrl, onFail }) {
   setBodyMediaClass(kind);
   let instance = null;
   const handleFail = () => {
@@ -94,6 +107,7 @@ function mountRichMedia(kind, src, { name, downloadUrl, onFail }) {
   if (kind === "video") {
     instance = createVideoPlayer(src, {
       name,
+      mediaKey,
       translate,
       embedded,
       onHotkey: emitParentHotkey,
@@ -102,6 +116,7 @@ function mountRichMedia(kind, src, { name, downloadUrl, onFail }) {
   } else {
     instance = createAudioPlayer(src, {
       name,
+      mediaKey,
       downloadUrl,
       translate,
       embedded,
@@ -144,8 +159,10 @@ function showPreviewError(error) {
 async function loadPreview() {
   const params = new URLSearchParams(location.search);
   const id = params.get("id");
+  const hintedVer = (params.get("v") || "").trim();
   const localMode = params.get("local") === "1";
   const code = location.pathname.match(/^\/s\/([a-zA-Z0-9_-]{12}|[a-f0-9]{18})$/)?.[1];
+  const mediaKey = code ? `share:${code}` : (id ? `entry:${id}` : "");
   if (!code && location.hash) throw Object.assign(new Error("分享链接已失效，请索取新的短链接。"), { homeLink: true });
   if (!code && !/^[a-f0-9-]{36}$/.test(id ?? "")) throw Object.assign(new Error("文件地址无效。"), { homeLink: true });
   const publicAccess = Boolean(code);
@@ -179,22 +196,26 @@ async function loadPreview() {
     document.title = headName;
     const headType = previewType({ name: headName, mime: headResp.headers.get("X-File-Mime") });
     const streamPath = headResp.headers.get("X-Local-Stream") || path;
+    const streamVer = cleanEtagVersion(headResp.headers, hintedVer);
+    const streamSrc = streamVer ? withQueryParams(streamPath, { v: streamVer }) : streamPath;
+    const streamDl = withQueryParams(streamPath, { download: "1" });
     const headLen = Number(headResp.headers.get("Content-Length")) || 0;
     if (!headType) {
-      downloadFallback("此格式无法在线预览，请返回网盘下载。", streamPath + "?download=1", headName);
+      downloadFallback("此格式无法在线预览，请返回网盘下载。", streamDl, headName);
       return;
     }
     const headKind = headType.split("/")[0];
     if (headKind === "video" || headKind === "audio") {
-      mountRichMedia(headKind, streamPath, {
+      mountRichMedia(headKind, streamSrc, {
         name: headName,
-        downloadUrl: streamPath + "?download=1",
-        onFail: () => downloadFallback("浏览器无法播放此文件。", streamPath + "?download=1", headName)
+        mediaKey,
+        downloadUrl: streamDl,
+        onFail: () => downloadFallback("浏览器无法播放此文件。", streamDl, headName)
       });
       return;
     }
     if (headLen > 20 * 1024 * 1024) {
-      downloadFallback("文件超过 20 MiB，请下载后用本地软件打开。", streamPath + "?download=1", headName);
+      downloadFallback("文件超过 20 MiB，请下载后用本地软件打开。", streamDl, headName);
       return;
     }
   }
@@ -203,8 +224,10 @@ async function loadPreview() {
   if (mediaHint === "video" || mediaHint === "audio") {
     const hintedName = (params.get("name") || "").trim() || translate("文件");
     if (params.get("name")) document.title = hintedName;
-    mountRichMedia(mediaHint, path + "?preview=1", {
+    const hintedSrc = withQueryParams(path, { preview: "1", v: hintedVer });
+    mountRichMedia(mediaHint, hintedSrc, {
       name: hintedName,
+      mediaKey,
       downloadUrl: path,
       onFail: async () => {
         try {
@@ -252,9 +275,11 @@ async function loadPreview() {
   const kind = type.split("/")[0];
   const byteLength = Number(response.headers.get("Content-Length")) || 0;
   if ((publicAccess || useCookieAuth) && (kind === "video" || kind === "audio") && byteLength > 256 * 1024) {
+    const streamVer = cleanEtagVersion(response.headers, String(byteLength));
     await response.body?.cancel();
-    mountRichMedia(kind, path + "?preview=1", {
+    mountRichMedia(kind, withQueryParams(path, { preview: "1", v: streamVer }), {
       name,
+      mediaKey,
       downloadUrl: path,
       onFail: () => downloadFallback("浏览器无法播放此文件。", path, name)
     });
@@ -304,6 +329,7 @@ async function loadPreview() {
   if (kind === "video" || kind === "audio") {
     mountRichMedia(kind, previewObjectUrl, {
       name,
+      mediaKey,
       downloadUrl: previewObjectUrl,
       onFail: () => downloadFallback("浏览器无法播放此文件。", previewObjectUrl, name)
     });

@@ -35,13 +35,32 @@ type chunkCacheEntry struct {
 	data []byte
 }
 
-// ChunkCache is a bounded, thread-safe O(1) in-memory LRU cache shared across
-// independent HTTP Range StreamReaders on the same Engine.
+// PersistentChunkStore persists aligned media chunks on local disk (e.g. *cache.DiskCache)
+// so watched or seeked segments survive preview dialog close and client restarts.
+type PersistentChunkStore interface {
+	Get(key string) ([]byte, bool)
+	Put(key string, data []byte)
+	DeletePrefix(prefix string) int
+}
+
+func chunkDiskKey(chatID int64, messageID int, offset int64) string {
+	return fmt.Sprintf("chunk_%d_%d_%d", chatID, messageID, offset)
+}
+
+func chunkDiskPrefix(chatID int64, messageID int) string {
+	return fmt.Sprintf("chunk_%d_%d_", chatID, messageID)
+}
+
+// ChunkCache is a bounded, thread-safe O(1) in-memory LRU cache (with optional
+// L2 disk persistence) shared across independent HTTP Range StreamReaders on the same Engine.
 type ChunkCache struct {
 	mu       sync.Mutex
 	maxItems int
 	ll       *list.List
 	items    map[chunkCacheKey]*list.Element
+
+	diskMu sync.RWMutex
+	disk   PersistentChunkStore
 }
 
 func NewChunkCache(maxItems int) *ChunkCache {
@@ -55,7 +74,67 @@ func NewChunkCache(maxItems int) *ChunkCache {
 	}
 }
 
-func (c *ChunkCache) Get(chatID int64, messageID int, offset int64) ([]byte, bool) {
+func (c *ChunkCache) SetDiskStore(store PersistentChunkStore) {
+	if c == nil {
+		return
+	}
+	c.diskMu.Lock()
+	c.disk = store
+	c.diskMu.Unlock()
+}
+
+func (c *ChunkCache) getDiskStore() PersistentChunkStore {
+	if c == nil {
+		return nil
+	}
+	c.diskMu.RLock()
+	d := c.disk
+	c.diskMu.RUnlock()
+	return d
+}
+
+func (c *ChunkCache) ClearMemory() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.ll.Init()
+	c.items = make(map[chunkCacheKey]*list.Element, c.maxItems)
+	c.mu.Unlock()
+}
+
+func (c *ChunkCache) PurgeMessages(chatID int64, messageIDs []int) {
+	if c == nil || len(messageIDs) == 0 {
+		return
+	}
+	idSet := make(map[int]struct{}, len(messageIDs))
+	for _, mid := range messageIDs {
+		if mid > 0 {
+			idSet[mid] = struct{}{}
+		}
+	}
+	if len(idSet) == 0 {
+		return
+	}
+	c.mu.Lock()
+	for k, el := range c.items {
+		if k.chatID == chatID {
+			if _, match := idSet[k.messageID]; match {
+				c.ll.Remove(el)
+				delete(c.items, k)
+			}
+		}
+	}
+	c.mu.Unlock()
+
+	if disk := c.getDiskStore(); disk != nil {
+		for mid := range idSet {
+			disk.DeletePrefix(chunkDiskPrefix(chatID, mid))
+		}
+	}
+}
+
+func (c *ChunkCache) GetMemory(chatID int64, messageID int, offset int64) ([]byte, bool) {
 	if c == nil {
 		return nil, false
 	}
@@ -69,7 +148,26 @@ func (c *ChunkCache) Get(chatID int64, messageID int, offset int64) ([]byte, boo
 	return nil, false
 }
 
-func (c *ChunkCache) Put(chatID int64, messageID int, offset int64, data []byte) {
+func (c *ChunkCache) GetDisk(chatID int64, messageID int, offset int64) ([]byte, bool) {
+	disk := c.getDiskStore()
+	if disk == nil || messageID <= 0 {
+		return nil, false
+	}
+	return disk.Get(chunkDiskKey(chatID, messageID, offset))
+}
+
+func (c *ChunkCache) Get(chatID int64, messageID int, offset int64) ([]byte, bool) {
+	if data, ok := c.GetMemory(chatID, messageID, offset); ok {
+		return data, true
+	}
+	if data, ok := c.GetDisk(chatID, messageID, offset); ok && len(data) > 0 {
+		c.PutMemory(chatID, messageID, offset, data)
+		return data, true
+	}
+	return nil, false
+}
+
+func (c *ChunkCache) PutMemory(chatID int64, messageID int, offset int64, data []byte) {
 	if c == nil || len(data) == 0 {
 		return
 	}
@@ -91,6 +189,19 @@ func (c *ChunkCache) Put(chatID int64, messageID int, offset int64, data []byte)
 		c.ll.Remove(back)
 		delete(c.items, back.Value.(*chunkCacheEntry).key)
 	}
+}
+
+func (c *ChunkCache) PutDisk(chatID int64, messageID int, offset int64, data []byte) {
+	disk := c.getDiskStore()
+	if disk == nil || messageID <= 0 || len(data) == 0 {
+		return
+	}
+	disk.Put(chunkDiskKey(chatID, messageID, offset), data)
+}
+
+func (c *ChunkCache) Put(chatID int64, messageID int, offset int64, data []byte) {
+	c.PutMemory(chatID, messageID, offset, data)
+	c.PutDisk(chatID, messageID, offset, data)
 }
 
 type inflightChunk struct {
@@ -296,6 +407,7 @@ func (r *StreamReader) Read(p []byte) (int, error) {
 
 func (r *StreamReader) getChunk(idx int64) ([]byte, error) {
 	offset := idx * r.chunkSize
+	expected := r.expectedChunkLen(idx)
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
@@ -307,7 +419,7 @@ func (r *StreamReader) getChunk(idx int64) ([]byte, error) {
 		return data, nil
 	}
 	if r.shared != nil && r.sharedMsgID > 0 {
-		if data, ok := r.shared.Get(r.sharedChatID, r.sharedMsgID, offset); ok {
+		if data, ok := r.shared.GetMemory(r.sharedChatID, r.sharedMsgID, offset); ok && len(data) == expected {
 			r.storeLocalLocked(idx, data)
 			r.mu.Unlock()
 			return data, nil
@@ -331,6 +443,7 @@ func (r *StreamReader) getChunk(idx int64) ([]byte, error) {
 
 func (r *StreamReader) maybePrefetch(idx int64) {
 	offset := idx * r.chunkSize
+	expected := r.expectedChunkLen(idx)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
@@ -343,7 +456,7 @@ func (r *StreamReader) maybePrefetch(idx int64) {
 		return
 	}
 	if r.shared != nil && r.sharedMsgID > 0 {
-		if data, ok := r.shared.Get(r.sharedChatID, r.sharedMsgID, offset); ok {
+		if data, ok := r.shared.GetMemory(r.sharedChatID, r.sharedMsgID, offset); ok && len(data) == expected {
 			r.storeLocalLocked(idx, data)
 			return
 		}
@@ -381,16 +494,29 @@ func (r *StreamReader) startFetchLocked(idx int64, initialWaiters int) *inflight
 	expected := r.expectedChunkLen(idx)
 	go func() {
 		defer cancel()
-		data, err := r.fetch(fctx, offset, limit)
-		if err == nil {
-			if len(data) < expected {
-				err = io.ErrUnexpectedEOF
-			} else if len(data) > expected {
-				data = data[:expected]
+		var (
+			data     []byte
+			err      error
+			fromDisk bool
+		)
+		if r.shared != nil && r.sharedMsgID > 0 && expected > 0 {
+			if cached, ok := r.shared.GetDisk(r.sharedChatID, r.sharedMsgID, offset); ok && len(cached) == expected {
+				data = cached
+				fromDisk = true
+			}
+		}
+		if !fromDisk {
+			data, err = r.fetch(fctx, offset, limit)
+			if err == nil {
+				if len(data) < expected {
+					err = io.ErrUnexpectedEOF
+				} else if len(data) > expected {
+					data = data[:expected]
+				}
 			}
 		}
 		if err == nil && r.shared != nil && r.sharedMsgID > 0 {
-			r.shared.Put(r.sharedChatID, r.sharedMsgID, offset, data)
+			r.shared.PutMemory(r.sharedChatID, r.sharedMsgID, offset, data)
 		}
 		r.mu.Lock()
 		if r.prefetch[idx] == inf {
@@ -402,6 +528,9 @@ func (r *StreamReader) startFetchLocked(idx int64, initialWaiters int) *inflight
 		r.mu.Unlock()
 		inf.ch <- prefetchResult{data: data, err: err}
 		close(inf.ch)
+		if err == nil && !fromDisk && r.shared != nil && r.sharedMsgID > 0 {
+			r.shared.PutDisk(r.sharedChatID, r.sharedMsgID, offset, data)
+		}
 	}()
 
 	return inf

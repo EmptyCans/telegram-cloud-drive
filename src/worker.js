@@ -1503,12 +1503,14 @@ async function streamTelegramItem(request, env, item, { inlineType = null, publi
   if (item.size > downloadLimit) throw new HttpError(413, "文件超过下载大小限制");
   const encodedName = encodeURIComponent(item.name.toWellFormed()).replace(/[!'()*]/g, (character) =>
     "%" + character.charCodeAt(0).toString(16).toUpperCase());
-  const etag = `"${item.id}-${inlineType ? "i" : "a"}-${encodedName}"`;
+  const versionTag = item.sync_seq !== undefined && item.sync_seq !== null ? String(item.sync_seq) : String(item.size ?? 0);
+  const etag = `"${item.id}-${versionTag}-${inlineType ? "i" : "a"}-${encodedName}"`;
+  const isInlineAV = Boolean(inlineType && inlineMediaPrefix.test(inlineType));
   const baseHeaders = {
     "Content-Type": inlineType || "application/octet-stream",
     "X-File-Mime": imageTypes.has(item.mime) ? item.mime : "application/octet-stream",
     "Content-Disposition": `${inlineType ? "inline" : "attachment"}; filename*=UTF-8''${encodedName}`,
-    "Cache-Control": "private, no-cache",
+    "Cache-Control": isInlineAV ? "private, max-age=1800" : "private, no-cache",
     "ETag": etag,
     ...(publicCache ? {
       "Cross-Origin-Resource-Policy": "cross-origin",
@@ -1653,7 +1655,7 @@ async function content(request, db, env, column, id, preview, inboxCode = null, 
   const expiry = column === "share_code" ? `AND ${activeShare}` : "";
   const scope = inboxCode ? `AND ${hasSharedAncestor("item.parent_id", "?2")}` : "";
   const item = await db.prepare(
-    `SELECT id, name, mime, size, telegram_file_id, storage_mode FROM entries AS item
+    `SELECT id, name, mime, size, telegram_file_id, sync_seq, storage_mode FROM entries AS item
      WHERE ${column} = ?1 AND kind = 'file' AND deleted_at IS NULL ${expiry} ${scope}`
   ).bind(...(inboxCode ? [id, inboxCode] : [id])).first();
   if (!item) throw new HttpError(404, "文件不存在或链接已失效");
@@ -1664,7 +1666,7 @@ async function content(request, db, env, column, id, preview, inboxCode = null, 
 
 async function directImage(request, db, env, ctx, code, url) {
   const item = await db.prepare(
-    "SELECT id, parent_id, name, mime, size, telegram_file_id, image_blocked, storage_mode FROM entries WHERE image_code = ?1 AND kind = 'file' AND deleted_at IS NULL LIMIT 1"
+    "SELECT id, parent_id, name, mime, size, telegram_file_id, image_blocked, sync_seq, storage_mode FROM entries WHERE image_code = ?1 AND kind = 'file' AND deleted_at IS NULL LIMIT 1"
   ).bind(code).first();
   if (!item || !item.parent_id || isClientOnlyEntry(item)) throw new HttpError(404, "图片不存在或外链已失效");
   const type = imageTypes.has(item.mime) ? item.mime : previewType(item);

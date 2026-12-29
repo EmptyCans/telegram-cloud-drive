@@ -806,10 +806,12 @@ export function initEntriesModule(ctx) {
   }
 
   function previewAddress(item) {
+    const ver = item.sync_seq ?? item.size ?? "";
     if (state.isLocalClient) {
       const url = new URL("/html-preview", location.origin);
       url.searchParams.set("id", item.id);
       url.searchParams.set("local", "1");
+      if (ver !== "") url.searchParams.set("v", String(ver));
       return url.href;
     }
     if (item.share_code && !commands.shareExpired(item)) {
@@ -825,9 +827,11 @@ export function initEntriesModule(ctx) {
       if (type?.startsWith("video/")) {
         url.searchParams.set("media", "video");
         url.searchParams.set("name", item.name);
+        if (ver !== "") url.searchParams.set("v", String(ver));
       } else if (type?.startsWith("audio/")) {
         url.searchParams.set("media", "audio");
         url.searchParams.set("name", item.name);
+        if (ver !== "") url.searchParams.set("v", String(ver));
       }
     }
     return url.href;

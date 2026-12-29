@@ -848,6 +848,8 @@ const messages = new Map([
   ["循环播放",["Loop playback","반복 재생","リピート再生"]],
   ["语音与录音",["Voice & recording","음성 및 녹음","音声・録音"]],
   ["音频回放",["Audio playback","오디오 재생","オーディオ再生"]],
+  ["已恢复至 {time}",["Resumed at {time}","{time}부터 이어서 재생","{time} から再開"]],
+  ["从头播放",["Start over","처음부터","最初から再生"]],
 ]);
 
 function preferredLanguage() {

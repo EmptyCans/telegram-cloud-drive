@@ -1,5 +1,6 @@
 import { isClientOnlyFile } from "../media-types.js";
 import { clearCoverCache } from "../media-covers.js";
+import { clearSavedMediaProgress } from "../media-controls.js";
 import { localizeValue, translate } from "../drive-i18n.js";
 import { copyLinkText, directImageAddress } from "../image-bed.js";
 import {
@@ -447,6 +448,7 @@ export function createAdminContext() {
       sessionStorage.removeItem("cloud-drive-token");
     } catch {}
     clearCoverCache();
+    clearSavedMediaProgress();
     state.folders = [];
     state.folderIndex.clear();
     state.expandedFolders.clear();

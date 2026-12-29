@@ -245,6 +245,9 @@ func (s *Server) UpdateRuntime(cfg *config.Config, cl *cloud.Client, sy *syncer.
 			mediaC = cache.NewDiskCache(mediaDir, mediaMax)
 		}
 	}
+	if binder, ok := media.(PersistentChunkCacheBinder); ok {
+		binder.SetPersistentChunkStore(mediaC)
+	}
 	s.rt = runtimeSnapshot{
 		cfg:        cfgCopy,
 		cloud:      cl,
@@ -1764,6 +1767,9 @@ func (s *Server) handleClearCache(mode HandlerMode) http.HandlerFunc {
 		if snap.mediaCache != nil {
 			_ = snap.mediaCache.Clear()
 		}
+		if binder, ok := snap.media.(PersistentChunkCacheBinder); ok {
+			binder.ClearChunkCache()
+		}
 		if snap.cfg != nil && snap.cfg.DataDir != "" && s.tempTracker != nil {
 			s.tempTracker.CleanOrphans(filepath.Join(snap.cfg.DataDir, "tmp"))
 		}
@@ -2442,6 +2448,11 @@ type DocumentPrefetcher interface {
 	PrefetchDocuments(ctx context.Context, chatID int64, messageIDs []int)
 }
 
+type PersistentChunkCacheBinder interface {
+	SetPersistentChunkStore(store tg.PersistentChunkStore)
+	ClearChunkCache()
+}
+
 func (s *Server) prefetchEntryDocsAsync(snap runtimeSnapshot, entries []store.Entry) {
 	if snap.media == nil || snap.cfg == nil || len(entries) == 0 {
 		return
@@ -2692,20 +2703,26 @@ func (s *Server) serveEntryMedia(w http.ResponseWriter, r *http.Request, id stri
 		}
 	}
 
-	etag := fmt.Sprintf(`"%s-%d"`, entry.ID, entry.SyncSeq)
-	if r.Header.Get("Range") == "" && etagMatches(r.Header.Get("If-None-Match"), etag) {
-		w.Header().Set("ETag", etag)
-		w.Header().Set("Cache-Control", "private, no-cache")
-		w.WriteHeader(http.StatusNotModified)
-		return
-	}
-
 	ctype := entry.MimeType()
 	if ctype == "application/octet-stream" {
 		if byExt := mime.TypeByExtension(filepath.Ext(entry.Name)); byExt != "" {
 			ctype = byExt
 		}
 	}
+	cacheControl := "private, no-cache"
+	if inline && (strings.HasPrefix(ctype, "video/") || strings.HasPrefix(ctype, "audio/")) {
+		cacheControl = "private, max-age=1800"
+	}
+
+	etag := fmt.Sprintf(`"%s-%d"`, entry.ID, entry.SyncSeq)
+	if r.Header.Get("Range") == "" && etagMatches(r.Header.Get("If-None-Match"), etag) {
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Cache-Control", cacheControl)
+		w.Header().Set("Vary", "Cookie, Authorization")
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+
 	disposition := "attachment"
 	if inline {
 		disposition = "inline"
@@ -2717,7 +2734,8 @@ func (s *Server) serveEntryMedia(w http.ResponseWriter, r *http.Request, id stri
 		w.Header().Set("X-Local-Stream", fmt.Sprintf("/stream/%s/%s", url.PathEscape(entry.ID), encodedName))
 		w.Header().Set("Content-Disposition", fmt.Sprintf("%s; filename*=UTF-8''%s", disposition, encodedName))
 		w.Header().Set("ETag", etag)
-		w.Header().Set("Cache-Control", "private, no-cache")
+		w.Header().Set("Cache-Control", cacheControl)
+		w.Header().Set("Vary", "Cookie, Authorization")
 	}
 
 	// Fast path for HEAD metadata probes (html-preview.js & external players):

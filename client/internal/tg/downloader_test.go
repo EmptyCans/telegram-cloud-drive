@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/gotd/td/tgerr"
+
+	"github.com/innboom/telegram-cloud-drive/client/internal/cache"
 )
 
 func TestStreamReaderReadSeekAndCache(t *testing.T) {
@@ -322,5 +324,85 @@ func TestWithRPCRetryTransientAndBoundedFloodWait(t *testing.T) {
 	})
 	if err == nil || time.Since(start) > 2*time.Second {
 		t.Fatalf("expected huge FLOOD_WAIT to fail fast, took=%s err=%v", time.Since(start), err)
+	}
+}
+
+func TestStreamReaderPersistentDiskChunkCacheSurvivesRestartAndPurgesOnDelete(t *testing.T) {
+	const totalSize = 4096
+	const chunkSize = 512
+	payload := make([]byte, totalSize)
+	for i := range payload {
+		payload[i] = byte((i*29 + 11) % 251)
+	}
+
+	var networkFetches atomic.Int32
+	fetch := func(_ context.Context, offset int64, limit int) ([]byte, error) {
+		networkFetches.Add(1)
+		end := offset + int64(limit)
+		if end > totalSize {
+			end = totalSize
+		}
+		out := make([]byte, end-offset)
+		copy(out, payload[offset:end])
+		return out, nil
+	}
+
+	diskDir := t.TempDir()
+	diskStore := cache.NewDiskCache(diskDir, 1024*1024)
+
+	// Session 1: watch tail chunk (offset 3584..4096, no forward prefetch) and close dialog
+	shared1 := NewChunkCache(8)
+	shared1.SetDiskStore(diskStore)
+	sr1 := NewStreamReaderWithSharedCache(context.Background(), totalSize, chunkSize, 2, fetch, shared1, -100777, 88)
+	if _, err := sr1.Seek(totalSize-chunkSize, io.SeekStart); err != nil {
+		t.Fatalf("seek tail: %v", err)
+	}
+	got1 := make([]byte, chunkSize)
+	if _, err := io.ReadFull(sr1, got1); err != nil {
+		t.Fatalf("read tail: %v", err)
+	}
+	if !bytes.Equal(got1, payload[totalSize-chunkSize:]) {
+		t.Fatalf("tail payload mismatch")
+	}
+	_ = sr1.Close()
+
+	// Wait briefly for post-delivery disk flush to complete
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if cnt, _ := diskStore.Stats(); cnt >= 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if cnt, _ := diskStore.Stats(); cnt < 1 {
+		t.Fatalf("expected watched chunk to be persisted to DiskCache")
+	}
+
+	// Session 2: brand-new ChunkCache & DiskCache over the same directory (simulating client restart)
+	fetchesBeforeRestart := networkFetches.Load()
+	restartedDisk := cache.NewDiskCache(diskDir, 1024*1024)
+	shared2 := NewChunkCache(8)
+	shared2.SetDiskStore(restartedDisk)
+
+	sr2 := NewStreamReaderWithSharedCache(context.Background(), totalSize, chunkSize, 2, fetch, shared2, -100777, 88)
+	defer sr2.Close()
+	if _, err := sr2.Seek(totalSize-chunkSize, io.SeekStart); err != nil {
+		t.Fatalf("sr2 seek tail: %v", err)
+	}
+	got2 := make([]byte, chunkSize)
+	if _, err := io.ReadFull(sr2, got2); err != nil {
+		t.Fatalf("sr2 read tail from persistent cache: %v", err)
+	}
+	if !bytes.Equal(got2, payload[totalSize-chunkSize:]) {
+		t.Fatalf("restarted tail payload mismatch")
+	}
+	if networkFetches.Load() != fetchesBeforeRestart {
+		t.Fatalf("expected 0 network fetches after restart on cached chunk, got %d -> %d", fetchesBeforeRestart, networkFetches.Load())
+	}
+
+	// Deleting/overwriting message 88 must purge both memory and disk chunks
+	shared2.PurgeMessages(-100777, []int{88})
+	if cnt, bytesLeft := restartedDisk.Stats(); cnt != 0 || bytesLeft != 0 {
+		t.Fatalf("expected disk chunks purged after PurgeMessages, got count=%d bytes=%d", cnt, bytesLeft)
 	}
 }

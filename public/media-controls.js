@@ -2,7 +2,89 @@ import { localizeValue } from "./drive-i18n.js";
 
 const VOLUME_STORAGE_KEY = "tcd-media-volume";
 const MUTED_STORAGE_KEY = "tcd-media-muted";
+const PROGRESS_STORAGE_KEY = "tcd-media-progress-v1";
+const PROGRESS_MAX_ITEMS = 200;
+const PROGRESS_MIN_DURATION_SEC = 15;
+const PROGRESS_MIN_POSITION_SEC = 3;
+const PROGRESS_END_MARGIN_SEC = 3;
+const PROGRESS_SAVE_THROTTLE_MS = 3000;
 const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2];
+
+function readProgressStore() {
+  try {
+    const raw = localStorage.getItem(PROGRESS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+  } catch {}
+  return {};
+}
+
+function writeProgressStore(store) {
+  try {
+    const keys = Object.keys(store);
+    let out = store;
+    if (keys.length > PROGRESS_MAX_ITEMS) {
+      const sorted = keys
+        .map((k) => [k, Number(store[k]?.u) || 0])
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, PROGRESS_MAX_ITEMS);
+      out = {};
+      for (const [k] of sorted) out[k] = store[k];
+    }
+    localStorage.setItem(PROGRESS_STORAGE_KEY, JSON.stringify(out));
+  } catch {}
+}
+
+export function removeMediaProgress(mediaKey) {
+  if (!mediaKey) return;
+  const store = readProgressStore();
+  if (!(mediaKey in store)) return;
+  delete store[mediaKey];
+  writeProgressStore(store);
+}
+
+export function readMediaProgress(mediaKey, duration = 0) {
+  if (!mediaKey) return null;
+  const entry = readProgressStore()[mediaKey];
+  if (!entry || !Number.isFinite(entry.t)) return null;
+  if (Number.isFinite(duration) && duration > 0) {
+    if (duration < PROGRESS_MIN_DURATION_SEC) return null;
+    if (entry.t < PROGRESS_MIN_POSITION_SEC) return null;
+    if (entry.t >= duration - PROGRESS_END_MARGIN_SEC || entry.t / duration >= 0.98) {
+      removeMediaProgress(mediaKey);
+      return null;
+    }
+    if (Number.isFinite(entry.d) && entry.d > 0 && Math.abs(entry.d - duration) > Math.max(2, duration * 0.02)) {
+      removeMediaProgress(mediaKey);
+      return null;
+    }
+  }
+  return entry.t;
+}
+
+export function saveMediaProgress(mediaKey, currentTime, duration) {
+  if (!mediaKey || !Number.isFinite(duration) || duration < PROGRESS_MIN_DURATION_SEC || !Number.isFinite(currentTime)) {
+    return;
+  }
+  if (currentTime < PROGRESS_MIN_POSITION_SEC || currentTime >= duration - PROGRESS_END_MARGIN_SEC || currentTime / duration >= 0.98) {
+    removeMediaProgress(mediaKey);
+    return;
+  }
+  const store = readProgressStore();
+  store[mediaKey] = {
+    t: Math.round(currentTime * 10) / 10,
+    d: Math.round(duration * 10) / 10,
+    u: Math.floor(Date.now() / 1000)
+  };
+  writeProgressStore(store);
+}
+
+export function clearSavedMediaProgress() {
+  try {
+    localStorage.removeItem(PROGRESS_STORAGE_KEY);
+  } catch {}
+}
 
 function readSavedVolume() {
   try {
@@ -615,6 +697,7 @@ export function createImageViewer(src, {
  */
 export function createVideoPlayer(src, {
   name = "",
+  mediaKey = "",
   translate = (s) => s,
   embedded = false,
   onError = null,
@@ -841,10 +924,69 @@ export function createVideoPlayer(src, {
   rightControls.append(rotateBtn, speedWrap, pipBtn, fsBtn);
   bar.append(leftControls, rightControls);
   chrome.append(timeline, bar);
-  root.append(stage, badges, centerPlay, bufferSpinner, chrome);
+
+  const resumePill = document.createElement("div");
+  resumePill.className = "tcd-video-resume-pill";
+  resumePill.hidden = true;
+  const resumeLabel = document.createElement("span");
+  resumeLabel.className = "tcd-resume-text";
+  const resumeResetBtn = document.createElement("button");
+  resumeResetBtn.type = "button";
+  resumeResetBtn.className = "tcd-resume-btn";
+  localizeValue(resumeResetBtn, () => translate("从头播放"));
+  resumePill.append(resumeLabel, resumeResetBtn);
+
+  root.append(stage, badges, centerPlay, bufferSpinner, resumePill, chrome);
 
   let hideTimer = 0;
+  let resumeTimer = 0;
+  let resumeChecked = false;
+  let suppressSaveUntil = 0;
+  let lastProgressSavedAt = 0;
   let scrubbing = false;
+
+  function hideResumePill() {
+    clearTimeout(resumeTimer);
+    resumePill.hidden = true;
+  }
+
+  function scheduleResumeHide(delay = 4800) {
+    clearTimeout(resumeTimer);
+    resumeTimer = setTimeout(() => {
+      if (resumePill.matches(":hover, :focus-within")) {
+        scheduleResumeHide(2400);
+        return;
+      }
+      resumePill.hidden = true;
+    }, delay);
+  }
+
+  function showResumePill(sec) {
+    const timeText = formatMediaDuration(sec);
+    localizeValue(resumeLabel, () => translate("已恢复至 {time}", { time: timeText }));
+    resumePill.hidden = false;
+    scheduleResumeHide(4800);
+  }
+
+  function persistProgressNow() {
+    if (!mediaKey || !resumeChecked || performance.now() < suppressSaveUntil) return;
+    if (video.ended) {
+      removeMediaProgress(mediaKey);
+      return;
+    }
+    saveMediaProgress(mediaKey, video.currentTime || 0, video.duration);
+    lastProgressSavedAt = performance.now();
+  }
+
+  resumeResetBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    hideResumePill();
+    suppressSaveUntil = performance.now() + 250;
+    removeMediaProgress(mediaKey);
+    video.currentTime = 0;
+    syncTimeAndProgress();
+    showChromeTemporarily();
+  });
 
   function showChromeTemporarily() {
     root.classList.remove("is-idle");
@@ -958,15 +1100,36 @@ export function createVideoPlayer(src, {
   }
 
   video.addEventListener("play", syncPlayState);
-  video.addEventListener("pause", syncPlayState);
-  video.addEventListener("ended", syncPlayState);
+  video.addEventListener("pause", () => {
+    syncPlayState();
+    if (!video.ended) persistProgressNow();
+  });
+  video.addEventListener("ended", () => {
+    removeMediaProgress(mediaKey);
+    hideResumePill();
+    syncPlayState();
+  });
   video.addEventListener("loadedmetadata", () => {
+    if (!resumeChecked) {
+      resumeChecked = true;
+      const savedSec = readMediaProgress(mediaKey, video.duration);
+      if (savedSec !== null) {
+        suppressSaveUntil = performance.now() + 450;
+        try { video.currentTime = savedSec; } catch {}
+        showResumePill(savedSec);
+      }
+    }
     syncTimeAndProgress();
     applyVideoRotation();
   });
   video.addEventListener("durationchange", syncTimeAndProgress);
   video.addEventListener("timeupdate", () => {
-    if (!scrubbing) syncTimeAndProgress();
+    if (!scrubbing) {
+      syncTimeAndProgress();
+      if (performance.now() - lastProgressSavedAt >= PROGRESS_SAVE_THROTTLE_MS) {
+        persistProgressNow();
+      }
+    }
   });
   video.addEventListener("progress", syncTimeAndProgress);
   video.addEventListener("volumechange", syncVolumeUI);
@@ -974,7 +1137,10 @@ export function createVideoPlayer(src, {
   video.addEventListener("playing", () => { bufferSpinner.hidden = true; });
   video.addEventListener("canplay", () => { bufferSpinner.hidden = true; });
   video.addEventListener("seeking", () => { bufferSpinner.hidden = false; });
-  video.addEventListener("seeked", () => { bufferSpinner.hidden = true; });
+  video.addEventListener("seeked", () => {
+    bufferSpinner.hidden = true;
+    persistProgressNow();
+  });
   video.addEventListener("error", () => {
     bufferSpinner.hidden = true;
     onError?.();
@@ -991,6 +1157,15 @@ export function createVideoPlayer(src, {
       return;
     }
     togglePlay();
+  });
+  root.addEventListener("click", (e) => {
+    if (e.target === root) {
+      if (!speedMenu.hidden) {
+        closeSpeedMenu();
+        return;
+      }
+      togglePlay();
+    }
   });
   stage.addEventListener("dblclick", (e) => {
     e.preventDefault();
@@ -1143,14 +1318,24 @@ export function createVideoPlayer(src, {
     : null;
   ro?.observe(stage);
 
+  const onVisibilityHide = () => {
+    if (document.visibilityState === "hidden") persistProgressNow();
+  };
+  window.addEventListener("pagehide", persistProgressNow);
+  document.addEventListener("visibilitychange", onVisibilityHide);
+
   video.src = src;
 
   return {
     element: root,
     video,
     destroy() {
+      persistProgressNow();
       clearTimeout(hideTimer);
+      clearTimeout(resumeTimer);
       ro?.disconnect();
+      window.removeEventListener("pagehide", persistProgressNow);
+      document.removeEventListener("visibilitychange", onVisibilityHide);
       document.removeEventListener("pointerdown", onDocClick);
       document.removeEventListener("fullscreenchange", onFullscreenChange);
       document.removeEventListener("keydown", onKeydown, true);
@@ -1192,6 +1377,7 @@ function isVoiceRecordingName(name = "") {
  */
 export function createAudioPlayer(src, {
   name = "",
+  mediaKey = "",
   downloadUrl = "",
   translate = (s) => s,
   embedded = false,
@@ -1268,10 +1454,22 @@ export function createAudioPlayer(src, {
   const curTimeEl = document.createElement("span");
   curTimeEl.className = "tcd-audio-cur";
   curTimeEl.textContent = "00:00";
+
+  const resumePill = document.createElement("div");
+  resumePill.className = "tcd-audio-resume-pill";
+  resumePill.hidden = true;
+  const resumeLabel = document.createElement("span");
+  resumeLabel.className = "tcd-resume-text";
+  const resumeResetBtn = document.createElement("button");
+  resumeResetBtn.type = "button";
+  resumeResetBtn.className = "tcd-resume-btn";
+  localizeValue(resumeResetBtn, () => translate("从头播放"));
+  resumePill.append(resumeLabel, resumeResetBtn);
+
   const totalTimeEl = document.createElement("span");
   totalTimeEl.className = "tcd-audio-dur";
   totalTimeEl.textContent = "--:--";
-  timeRow.append(curTimeEl, totalTimeEl);
+  timeRow.append(curTimeEl, resumePill, totalTimeEl);
   waveWell.append(waveStage, timeRow);
 
   // Transport Row
@@ -1392,10 +1590,57 @@ export function createAudioPlayer(src, {
   let scrubbing = false;
   let scrubRatio = 0;
   let rafId = 0;
+  let resumeTimer = 0;
+  let resumeChecked = false;
+  let suppressSaveUntil = 0;
+  let lastProgressSavedAt = 0;
   let audioCtx = null;
   let analyser = null;
   let freqBins = null;
   let webAudioTried = false;
+
+  function hideResumePill() {
+    clearTimeout(resumeTimer);
+    resumePill.hidden = true;
+  }
+
+  function scheduleResumeHide(delay = 4800) {
+    clearTimeout(resumeTimer);
+    resumeTimer = setTimeout(() => {
+      if (resumePill.matches(":hover, :focus-within")) {
+        scheduleResumeHide(2400);
+        return;
+      }
+      resumePill.hidden = true;
+    }, delay);
+  }
+
+  function showResumePill(sec) {
+    const timeText = formatMediaDuration(sec);
+    localizeValue(resumeLabel, () => translate("已恢复至 {time}", { time: timeText }));
+    resumePill.hidden = false;
+    scheduleResumeHide(4800);
+  }
+
+  function persistProgressNow() {
+    if (!mediaKey || !resumeChecked || performance.now() < suppressSaveUntil) return;
+    if (audio.ended && !audio.loop) {
+      removeMediaProgress(mediaKey);
+      return;
+    }
+    saveMediaProgress(mediaKey, audio.currentTime || 0, audio.duration);
+    lastProgressSavedAt = performance.now();
+  }
+
+  resumeResetBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    hideResumePill();
+    suppressSaveUntil = performance.now() + 250;
+    removeMediaProgress(mediaKey);
+    audio.currentTime = 0;
+    syncTimeUI();
+    drawWaveform();
+  });
 
   function ensureWebAudio() {
     if (webAudioTried) return;
@@ -1555,9 +1800,27 @@ export function createAudioPlayer(src, {
   }
 
   audio.addEventListener("play", syncPlayUI);
-  audio.addEventListener("pause", syncPlayUI);
-  audio.addEventListener("ended", syncPlayUI);
+  audio.addEventListener("pause", () => {
+    syncPlayUI();
+    if (!audio.ended) persistProgressNow();
+  });
+  audio.addEventListener("ended", () => {
+    if (!audio.loop) {
+      removeMediaProgress(mediaKey);
+      hideResumePill();
+    }
+    syncPlayUI();
+  });
   audio.addEventListener("loadedmetadata", () => {
+    if (!resumeChecked) {
+      resumeChecked = true;
+      const savedSec = readMediaProgress(mediaKey, audio.duration);
+      if (savedSec !== null) {
+        suppressSaveUntil = performance.now() + 450;
+        try { audio.currentTime = savedSec; } catch {}
+        showResumePill(savedSec);
+      }
+    }
     syncTimeUI();
     drawWaveform();
   });
@@ -1566,12 +1829,18 @@ export function createAudioPlayer(src, {
     if (!scrubbing) {
       syncTimeUI();
       if (!rafId) drawWaveform();
+      if (performance.now() - lastProgressSavedAt >= PROGRESS_SAVE_THROTTLE_MS) {
+        persistProgressNow();
+      }
     }
   });
   audio.addEventListener("progress", () => {
     if (!rafId) drawWaveform();
   });
   audio.addEventListener("volumechange", syncVolumeUI);
+  audio.addEventListener("seeked", () => {
+    persistProgressNow();
+  });
   audio.addEventListener("error", () => {
     onError?.();
   });
@@ -1683,14 +1952,24 @@ export function createAudioPlayer(src, {
   ro?.observe(waveStage);
   queueMicrotask(() => drawWaveform());
 
+  const onVisibilityHide = () => {
+    if (document.visibilityState === "hidden") persistProgressNow();
+  };
+  window.addEventListener("pagehide", persistProgressNow);
+  document.addEventListener("visibilitychange", onVisibilityHide);
+
   audio.src = src;
 
   return {
     element: root,
     audio,
     destroy() {
+      persistProgressNow();
       cancelAnimationFrame(rafId);
+      clearTimeout(resumeTimer);
       ro?.disconnect();
+      window.removeEventListener("pagehide", persistProgressNow);
+      document.removeEventListener("visibilitychange", onVisibilityHide);
       document.removeEventListener("keydown", onKeydown, true);
       audio.pause();
       audio.removeAttribute("src");

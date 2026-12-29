@@ -169,3 +169,34 @@ func TestTempTrackerCleanOrphansPreservesActiveUploads(t *testing.T) {
 		t.Fatalf("expected unregistered temp file to be cleaned, got %d", removedAfter)
 	}
 }
+
+func TestDiskCacheDeletePrefixUpdatesAccountingAndPreservesOtherKeys(t *testing.T) {
+	dir := t.TempDir()
+	dc := NewDiskCache(dir, 1024*1024)
+
+	dc.Put("chunk_-100123_42_0", bytes.Repeat([]byte("A"), 512))
+	dc.Put("chunk_-100123_42_512", bytes.Repeat([]byte("B"), 512))
+	dc.Put("chunk_-100123_420_0", bytes.Repeat([]byte("C"), 256))
+	dc.Put("entry-uuid-7", bytes.Repeat([]byte("D"), 128))
+
+	removed := dc.DeletePrefix("chunk_-100123_42_")
+	if removed != 2 {
+		t.Fatalf("expected 2 prefix-matched chunks removed, got %d", removed)
+	}
+	if _, ok := dc.Get("chunk_-100123_42_0"); ok {
+		t.Fatalf("expected chunk_-100123_42_0 to be deleted")
+	}
+	if _, ok := dc.Get("chunk_-100123_42_512"); ok {
+		t.Fatalf("expected chunk_-100123_42_512 to be deleted")
+	}
+	if _, ok := dc.Get("chunk_-100123_420_0"); !ok {
+		t.Fatalf("expected sibling message 420 chunk to remain intact")
+	}
+	if _, ok := dc.Get("entry-uuid-7"); !ok {
+		t.Fatalf("expected unrelated media entry to remain intact")
+	}
+	cnt, total := dc.Stats()
+	if cnt != 2 || total != 384 {
+		t.Fatalf("expected 2 surviving files totaling 384 bytes, got count=%d bytes=%d", cnt, total)
+	}
+}

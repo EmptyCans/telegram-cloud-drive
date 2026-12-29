@@ -370,6 +370,35 @@ func (c *DiskCache) Clear() error {
 	return nil
 }
 
+func (c *DiskCache) DeletePrefix(prefix string) int {
+	if prefix == "" {
+		return 0
+	}
+	safePrefix := sanitizeKey(prefix)
+	c.evictMu.Lock()
+	defer c.evictMu.Unlock()
+
+	c.mu.Lock()
+	c.ensureLoadedLocked()
+	var targets []string
+	for name, ent := range c.entries {
+		if strings.HasPrefix(name, safePrefix) {
+			targets = append(targets, name)
+			c.totalBytes -= ent.size
+			delete(c.entries, name)
+		}
+	}
+	if c.totalBytes < 0 {
+		c.totalBytes = 0
+	}
+	c.mu.Unlock()
+
+	for _, name := range targets {
+		_ = os.Remove(filepath.Join(c.dir, name))
+	}
+	return len(targets)
+}
+
 // TempTracker tracks currently active upload/WebDAV temporary file paths so
 // startup and cache-clear sweeps can safely reclaim orphaned .tmp files without
 // disturbing in-flight transfers.

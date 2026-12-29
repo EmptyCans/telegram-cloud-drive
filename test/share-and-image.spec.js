@@ -669,4 +669,63 @@ describe("Public Shares, Image Host Referer Guard & Streaming Edge Cases", () =>
     });
     expect((await afterPurge.json()).links).toEqual([]);
   });
+
+  it("enables private Byte-Range browser caching for inline audio/video streams while keeping attachment downloads no-cache", async () => {
+    const mediaItem = await seedFile(env.DB, {
+      name: "episode-01.mp4",
+      mime: "video/mp4",
+      content: "0123456789abcdef0123456789abcdef",
+      shareCode: "VidShare1234"
+    });
+
+    // 1. Inline media preview (?preview=1) returns private, max-age=1800 and 206 Partial Content
+    const inlineRangeRes = await SELF.fetch(
+      testUrl(`/api/entries/${mediaItem.id}/download?preview=1`),
+      {
+        headers: adminHeaders({ Range: "bytes=0-15" })
+      }
+    );
+    expect(inlineRangeRes.status).toBe(206);
+    expect(inlineRangeRes.headers.get("Cache-Control")).toBe("private, max-age=1800");
+    expect(inlineRangeRes.headers.get("Vary")).toContain("Cookie");
+    const etagV1 = inlineRangeRes.headers.get("ETag");
+    expect(etagV1).toBeTruthy();
+    expect(await readResponseText(inlineRangeRes)).toBe("0123456789abcdef");
+
+    // 2. Public share inline media preview also uses private, max-age=1800 (not public edge cache)
+    const shareInlineRes = await SELF.fetch(
+      testUrl("/api/share/VidShare1234/download?preview=1"),
+      {
+        headers: { "Sec-Fetch-Site": "same-origin", Range: "bytes=4-11" }
+      }
+    );
+    expect(shareInlineRes.status).toBe(206);
+    expect(shareInlineRes.headers.get("Cache-Control")).toBe("private, max-age=1800");
+    expect(await readResponseText(shareInlineRes)).toBe("456789ab");
+
+    // 3. Explicit attachment download (no ?preview=1) stays private, no-cache
+    const attachRes = await SELF.fetch(
+      testUrl(`/api/entries/${mediaItem.id}/download`),
+      {
+        headers: adminHeaders()
+      }
+    );
+    expect(attachRes.status).toBe(200);
+    expect(attachRes.headers.get("Cache-Control")).toBe("private, no-cache");
+    await attachRes.body?.cancel();
+
+    // 4. Overwriting/bumping sync_seq invalidates ETag so stale slices are never mixed
+    await env.DB.prepare("UPDATE entries SET sync_seq = sync_seq + 1 WHERE id = ?1")
+      .bind(mediaItem.id)
+      .run();
+    const afterUpdateRes = await SELF.fetch(
+      testUrl(`/api/entries/${mediaItem.id}/download?preview=1`),
+      {
+        headers: adminHeaders({ Range: "bytes=0-7" })
+      }
+    );
+    expect(afterUpdateRes.status).toBe(206);
+    expect(afterUpdateRes.headers.get("ETag")).not.toBe(etagV1);
+    await afterUpdateRes.body?.cancel();
+  });
 });

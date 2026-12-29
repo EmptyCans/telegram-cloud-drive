@@ -87,7 +87,8 @@ function davEtag(entry, deps = null) {
   const encoded = encodeDavSegment((entry.name ?? "file").toWellFormed());
   const preview = entry.kind === "file" && deps ? previewType(entry) : null;
   const isInline = Boolean(preview && (deps.imageTypes.has(preview) || deps.inlineMediaPrefix.test(preview)));
-  return `"${entry.id}-${isInline ? "i" : "a"}-${encoded}"`;
+  const versionTag = entry.sync_seq !== undefined && entry.sync_seq !== null ? String(entry.sync_seq) : String(entry.size ?? 0);
+  return `"${entry.id}-${versionTag}-${isInline ? "i" : "a"}-${encoded}"`;
 }
 
 function davContentType(entry, imageTypes, inlineMediaPrefix) {
@@ -199,7 +200,7 @@ async function resolveDavTarget(db, jailRootId, segments) {
   let rootEntry = null;
   if (jailRootId) {
     rootEntry = await db.prepare(
-      "SELECT id, parent_id, kind, name, created_at FROM entries WHERE id = ?1 AND kind = 'folder' AND deleted_at IS NULL LIMIT 1"
+      "SELECT id, parent_id, kind, name, sync_seq, created_at FROM entries WHERE id = ?1 AND kind = 'folder' AND deleted_at IS NULL LIMIT 1"
     ).bind(jailRootId).first();
     if (!rootEntry) return { exists: false, parentExists: false, blockedByFile: false, entry: null, parentId: null, isRoot: true, name: "" };
   }
@@ -211,7 +212,7 @@ async function resolveDavTarget(db, jailRootId, segments) {
     const seg = segments[i];
     const row = await db.prepare(
       `SELECT id, parent_id, kind, name, mime, size, telegram_file_id, telegram_message_id, telegram_chat_id,
-              tags, image_host, image_code, referer_allowlist, storage_mode, storage_meta, created_at
+              tags, image_host, image_code, referer_allowlist, storage_mode, storage_meta, sync_seq, created_at
        FROM entries
        WHERE parent_id IS ?1 AND name = ?2 AND deleted_at IS NULL
        ORDER BY created_at DESC, id DESC LIMIT 1`
@@ -230,7 +231,7 @@ async function resolveDavTarget(db, jailRootId, segments) {
 
 async function listUniqueChildren(db, folderId) {
   const { results } = await db.prepare(
-    `SELECT id, parent_id, kind, name, mime, size, tags, image_host, image_code, created_at
+    `SELECT id, parent_id, kind, name, mime, size, tags, image_host, image_code, sync_seq, created_at
      FROM entries
      WHERE parent_id IS ?1 AND deleted_at IS NULL
      ORDER BY created_at DESC, id DESC

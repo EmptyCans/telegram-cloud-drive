@@ -294,6 +294,18 @@ func (e *Engine) API() *tg.Client {
 	return e.client.API()
 }
 
+func (e *Engine) SetPersistentChunkStore(store PersistentChunkStore) {
+	if e != nil && e.chunkCache != nil {
+		e.chunkCache.SetDiskStore(store)
+	}
+}
+
+func (e *Engine) ClearChunkCache() {
+	if e != nil && e.chunkCache != nil {
+		e.chunkCache.ClearMemory()
+	}
+}
+
 func (e *Engine) notifyBindWaiter(p peerCaptured) {
 	e.bindMu.Lock()
 	ch, ok := e.bindWaits[p.chatID]
@@ -376,6 +388,9 @@ func (e *Engine) BindChannel(ctx context.Context, chatID int64) (int64, string, 
 func (e *Engine) DeleteMessages(ctx context.Context, chatID int64, messageIDs []int) error {
 	if len(messageIDs) == 0 {
 		return nil
+	}
+	if e.chunkCache != nil {
+		e.chunkCache.PurgeMessages(chatID, messageIDs)
 	}
 	ch, err := e.ResolveChannel(ctx, chatID)
 	if err != nil {
