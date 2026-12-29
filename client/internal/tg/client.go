@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
+	"net"
 	"strconv"
 	"strings"
 	"sync"
@@ -45,9 +47,10 @@ type Engine struct {
 	runDone   chan struct{}
 	runErr    error
 
-	docMu     sync.RWMutex
-	docCache  map[string]cachedDoc
-	docFlight map[string]chan struct{}
+	docMu      sync.RWMutex
+	docCache   map[string]cachedDoc
+	docFlight  map[string]chan struct{}
+	chunkCache *ChunkCache
 
 	bindMu    sync.Mutex
 	bindWaits map[int64]chan peerCaptured
@@ -91,12 +94,21 @@ func NewEngine(cfg *config.Config, st *store.Store) (*Engine, error) {
 	if err := cfg.ValidateTelegram(); err != nil {
 		return nil, err
 	}
+	prefetchChunks := (cfg.Telegram.DownloadPrefetchMiB * 1024 * 1024) / downloadChunkSize
+	sharedCap := prefetchChunks * 8
+	if sharedCap < 64 {
+		sharedCap = 64
+	}
+	if sharedCap > 256 {
+		sharedCap = 256
+	}
 	return &Engine{
-		cfg:       cfg,
-		store:     st,
-		docCache:  make(map[string]cachedDoc),
-		docFlight: make(map[string]chan struct{}),
-		bindWaits: make(map[int64]chan peerCaptured),
+		cfg:        cfg,
+		store:      st,
+		docCache:   make(map[string]cachedDoc),
+		docFlight:  make(map[string]chan struct{}),
+		chunkCache: NewChunkCache(sharedCap),
+		bindWaits:  make(map[int64]chan peerCaptured),
 	}, nil
 }
 
@@ -389,16 +401,146 @@ func (e *Engine) DeleteMessages(ctx context.Context, chatID int64, messageIDs []
 	return nil
 }
 
+const (
+	maxFloodWaitDuration = 60 * time.Second
+	maxTransientRetries  = 3
+)
+
+func parseFloodWaitSeconds(err error) (int, bool) {
+	if err == nil || !tgerr.Is(err, "FLOOD_WAIT") {
+		return 0, false
+	}
+	msg := err.Error()
+	idx := strings.Index(msg, "FLOOD_WAIT")
+	if idx < 0 {
+		return 0, false
+	}
+	rest := msg[idx+len("FLOOD_WAIT"):]
+	// Matches both "FLOOD_WAIT (120)" and "FLOOD_WAIT_120".
+	start := -1
+	end := -1
+	for i := 0; i < len(rest); i++ {
+		ch := rest[i]
+		if ch >= '0' && ch <= '9' {
+			if start < 0 {
+				start = i
+			}
+			end = i + 1
+		} else if start >= 0 {
+			break
+		}
+	}
+	if start < 0 {
+		return 0, false
+	}
+	sec, perr := strconv.Atoi(rest[start:end])
+	if perr != nil || sec <= 0 {
+		return 0, false
+	}
+	return sec, true
+}
+
+func isTransientRPCError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	for _, token := range []string{
+		"connection reset",
+		"broken pipe",
+		"forcibly closed by the remote host",
+		"wsarecv",
+		"wsasend",
+		"connection aborted",
+		"unexpected eof",
+		"i/o timeout",
+	} {
+		if strings.Contains(lower, token) {
+			return true
+		}
+	}
+	return false
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func withFloodRetry(ctx context.Context, fn func() error) error {
 	for attempt := 0; attempt < 5; attempt++ {
 		err := fn()
 		if err == nil {
 			return nil
 		}
-		ok, waitErr := tgerr.FloodWait(ctx, err)
+		if sec, ok := parseFloodWaitSeconds(err); ok && time.Duration(sec)*time.Second > maxFloodWaitDuration {
+			return fmt.Errorf("Telegram 触发限流需等待 %ds（超过 %ds 自动等待上限），请稍后重试: %w", sec, int(maxFloodWaitDuration/time.Second), err)
+		}
+		floodCtx, cancel := context.WithTimeout(ctx, maxFloodWaitDuration)
+		ok, waitErr := tgerr.FloodWait(floodCtx, err)
+		cancel()
 		if !ok {
+			if ctx.Err() == nil && errors.Is(waitErr, context.DeadlineExceeded) && tgerr.Is(err, "FLOOD_WAIT") {
+				return fmt.Errorf("Telegram 限流等待超过 %ds 上限，请稍后重试: %w", int(maxFloodWaitDuration/time.Second), err)
+			}
 			return waitErr
 		}
 	}
 	return fn()
+}
+
+// withRPCRetry retries both bounded Telegram FLOOD_WAIT responses and transient
+// per-chunk transport drops (EOF / TCP reset / proxy hiccup) with exponential backoff.
+func withRPCRetry(ctx context.Context, fn func() error) error {
+	transientBackoffs := [...]time.Duration{250 * time.Millisecond, 600 * time.Millisecond, 1400 * time.Millisecond}
+	transientCount := 0
+	floodCount := 0
+
+	for {
+		err := fn()
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return err
+		}
+		if tgerr.Is(err, "FLOOD_WAIT") && floodCount < 5 {
+			if sec, ok := parseFloodWaitSeconds(err); ok && time.Duration(sec)*time.Second > maxFloodWaitDuration {
+				return fmt.Errorf("Telegram 触发限流需等待 %ds（超过 %ds 自动等待上限），请稍后重试: %w", sec, int(maxFloodWaitDuration/time.Second), err)
+			}
+			floodCtx, cancel := context.WithTimeout(ctx, maxFloodWaitDuration)
+			ok, waitErr := tgerr.FloodWait(floodCtx, err)
+			cancel()
+			if ok {
+				floodCount++
+				continue
+			}
+			if ctx.Err() == nil && errors.Is(waitErr, context.DeadlineExceeded) {
+				return fmt.Errorf("Telegram 限流等待超过 %ds 上限，请稍后重试: %w", int(maxFloodWaitDuration/time.Second), err)
+			}
+			return waitErr
+		}
+		if transientCount < maxTransientRetries && isTransientRPCError(err) {
+			backoff := transientBackoffs[transientCount]
+			transientCount++
+			if serr := sleepWithContext(ctx, backoff); serr != nil {
+				return err
+			}
+			continue
+		}
+		return err
+	}
 }

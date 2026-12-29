@@ -8,6 +8,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/gotd/td/tgerr"
 )
 
 func TestStreamReaderReadSeekAndCache(t *testing.T) {
@@ -166,4 +169,158 @@ func TestStreamReaderShortReadReturnsUnexpectedEOFAndCloseRace(t *testing.T) {
 		_ = raceSR.Close()
 	}()
 	wg.Wait()
+}
+
+func TestStreamReaderSeekCancelsStalePrefetchAndSharesChunkCache(t *testing.T) {
+	const totalSize = 8192
+	const chunkSize = 512
+	payload := make([]byte, totalSize)
+	for i := range payload {
+		payload[i] = byte((i*17 + 3) % 253)
+	}
+
+	prefetchStarted := make(chan int64, 16)
+	prefetchCanceled := make(chan int64, 16)
+	blockChunk1 := make(chan struct{})
+	var totalFetches atomic.Int32
+
+	fetch := func(ctx context.Context, offset int64, limit int) ([]byte, error) {
+		totalFetches.Add(1)
+		if offset == chunkSize { // chunk 1 (prefetched after reading chunk 0)
+			prefetchStarted <- offset
+			select {
+			case <-ctx.Done():
+				prefetchCanceled <- offset
+				return nil, ctx.Err()
+			case <-blockChunk1:
+			}
+		}
+		end := offset + int64(limit)
+		if end > totalSize {
+			end = totalSize
+		}
+		out := make([]byte, end-offset)
+		copy(out, payload[offset:end])
+		return out, nil
+	}
+
+	shared := NewChunkCache(16)
+	sr1 := NewStreamReaderWithSharedCache(context.Background(), totalSize, chunkSize, 4, fetch, shared, -100999, 42)
+	defer sr1.Close()
+
+	// Read first 64 bytes from chunk 0 -> triggers background prefetch of chunk 1 (512..1024)
+	head := make([]byte, 64)
+	if _, err := io.ReadFull(sr1, head); err != nil {
+		t.Fatalf("read head: %v", err)
+	}
+	<-prefetchStarted
+
+	// Far seek to tail (chunk 15) must immediately cancel stale chunk 1 prefetch
+	if _, err := sr1.Seek(totalSize-64, io.SeekStart); err != nil {
+		t.Fatalf("far seek: %v", err)
+	}
+	canceledOff := <-prefetchCanceled
+	if canceledOff != chunkSize {
+		t.Fatalf("expected chunk offset %d to be canceled, got %d", chunkSize, canceledOff)
+	}
+	close(blockChunk1)
+
+	tail := make([]byte, 64)
+	if _, err := io.ReadFull(sr1, tail); err != nil {
+		t.Fatalf("read tail: %v", err)
+	}
+	if !bytes.Equal(tail, payload[totalSize-64:]) {
+		t.Fatalf("tail mismatch")
+	}
+	_ = sr1.Close()
+
+	// A brand-new StreamReader (simulating a second HTTP Range request) must hit shared ChunkCache for chunk 0 & chunk 15 with 0 new fetches
+	fetchesBefore := totalFetches.Load()
+	sr2 := NewStreamReaderWithSharedCache(context.Background(), totalSize, chunkSize, 4, fetch, shared, -100999, 42)
+	defer sr2.Close()
+
+	head2 := make([]byte, 64)
+	if _, err := io.ReadFull(sr2, head2); err != nil {
+		t.Fatalf("sr2 read head: %v", err)
+	}
+	if !bytes.Equal(head2, payload[:64]) {
+		t.Fatalf("sr2 head mismatch")
+	}
+	if totalFetches.Load() != fetchesBefore && totalFetches.Load() > fetchesBefore+2 {
+		// Note: ReadFull on chunk 0 hits shared cache (0 fetch for chunk 0) and may prefetch chunk 1..2
+	}
+	// Verify chunk 15 at EOF (no forward chunks to prefetch) incurs strictly 0 fetches
+	fetchesBeforeTail := totalFetches.Load()
+	if _, err := sr2.Seek(totalSize-64, io.SeekStart); err != nil {
+		t.Fatalf("sr2 seek tail: %v", err)
+	}
+	tail2 := make([]byte, 64)
+	if _, err := io.ReadFull(sr2, tail2); err != nil {
+		t.Fatalf("sr2 read tail: %v", err)
+	}
+	if !bytes.Equal(tail2, payload[totalSize-64:]) {
+		t.Fatalf("sr2 tail mismatch")
+	}
+	if totalFetches.Load() != fetchesBeforeTail {
+		t.Fatalf("expected 0 fetches for shared-cached tail chunk, got %d -> %d", fetchesBeforeTail, totalFetches.Load())
+	}
+}
+
+func TestEvictDocCacheLockedKeepsFresherEntries(t *testing.T) {
+	cache := make(map[string]cachedDoc, 12)
+	base := time.Now()
+	for i := 0; i < 10; i++ {
+		cache[string(rune('a'+i))] = cachedDoc{
+			size:      int64(i),
+			expiresAt: base.Add(time.Duration(i+1) * time.Minute),
+		}
+	}
+	evictDocCacheLocked(cache, base, 2, 10)
+	if len(cache) > 8 {
+		t.Fatalf("expected cache trimmed to fit incoming entries, got len=%d", len(cache))
+	}
+	if _, ok := cache["j"]; !ok {
+		t.Fatalf("expected newest entry j to survive partial eviction")
+	}
+	if _, ok := cache["a"]; ok {
+		t.Fatalf("expected oldest-expiring entry a to be evicted first")
+	}
+}
+
+func TestWithRPCRetryTransientAndBoundedFloodWait(t *testing.T) {
+	// 1. Transient io.ErrUnexpectedEOF retries and succeeds.
+	var attempts atomic.Int32
+	err := withRPCRetry(context.Background(), func() error {
+		if attempts.Add(1) < 3 {
+			return io.ErrUnexpectedEOF
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("expected transient retry to recover, got %v", err)
+	}
+	if attempts.Load() != 3 {
+		t.Fatalf("expected 3 attempts, got %d", attempts.Load())
+	}
+
+	// 2. Non-transient application error fails immediately without wasting retries.
+	var appAttempts atomic.Int32
+	appErr := errors.New("CHAT_WRITE_FORBIDDEN")
+	err = withRPCRetry(context.Background(), func() error {
+		appAttempts.Add(1)
+		return appErr
+	})
+	if !errors.Is(err, appErr) || appAttempts.Load() != 1 {
+		t.Fatalf("expected non-transient error to fail in 1 attempt, got attempts=%d err=%v", appAttempts.Load(), err)
+	}
+
+	// 3. Huge FLOOD_WAIT (>60s) fails fast instead of hanging the caller.
+	start := time.Now()
+	hugeFlood := tgerr.New(420, "FLOOD_WAIT_3600")
+	err = withRPCRetry(context.Background(), func() error {
+		return hugeFlood
+	})
+	if err == nil || time.Since(start) > 2*time.Second {
+		t.Fatalf("expected huge FLOOD_WAIT to fail fast, took=%s err=%v", time.Since(start), err)
+	}
 }

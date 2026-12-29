@@ -1,10 +1,12 @@
 package tg
 
 import (
+	"container/list"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"sort"
 	"sync"
 	"time"
 
@@ -15,13 +17,90 @@ import (
 const (
 	downloadChunkSize = 512 * 1024 // 512 KiB, valid aligned limit for upload.getFile
 	docCacheTTL       = 30 * time.Minute
+	maxDocCacheSize   = 2048
 )
 
 var ErrNoThumbnail = errors.New("no telegram thumbnail available")
 
 type chunkFetcher func(ctx context.Context, offset int64, limit int) ([]byte, error)
 
-// StreamReader implements io.ReadSeekCloser over aligned chunk fetches with an in-memory LRU cache.
+type chunkCacheKey struct {
+	chatID    int64
+	messageID int
+	offset    int64
+}
+
+type chunkCacheEntry struct {
+	key  chunkCacheKey
+	data []byte
+}
+
+// ChunkCache is a bounded, thread-safe O(1) in-memory LRU cache shared across
+// independent HTTP Range StreamReaders on the same Engine.
+type ChunkCache struct {
+	mu       sync.Mutex
+	maxItems int
+	ll       *list.List
+	items    map[chunkCacheKey]*list.Element
+}
+
+func NewChunkCache(maxItems int) *ChunkCache {
+	if maxItems < 4 {
+		maxItems = 64
+	}
+	return &ChunkCache{
+		maxItems: maxItems,
+		ll:       list.New(),
+		items:    make(map[chunkCacheKey]*list.Element, maxItems),
+	}
+}
+
+func (c *ChunkCache) Get(chatID int64, messageID int, offset int64) ([]byte, bool) {
+	if c == nil {
+		return nil, false
+	}
+	key := chunkCacheKey{chatID: chatID, messageID: messageID, offset: offset}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.items[key]; ok {
+		c.ll.MoveToFront(el)
+		return el.Value.(*chunkCacheEntry).data, true
+	}
+	return nil, false
+}
+
+func (c *ChunkCache) Put(chatID int64, messageID int, offset int64, data []byte) {
+	if c == nil || len(data) == 0 {
+		return
+	}
+	key := chunkCacheKey{chatID: chatID, messageID: messageID, offset: offset}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.items[key]; ok {
+		c.ll.MoveToFront(el)
+		el.Value.(*chunkCacheEntry).data = data
+		return
+	}
+	el := c.ll.PushFront(&chunkCacheEntry{key: key, data: data})
+	c.items[key] = el
+	for c.ll.Len() > c.maxItems {
+		back := c.ll.Back()
+		if back == nil {
+			break
+		}
+		c.ll.Remove(back)
+		delete(c.items, back.Value.(*chunkCacheEntry).key)
+	}
+}
+
+type inflightChunk struct {
+	ch      chan prefetchResult
+	cancel  context.CancelFunc
+	waiters int
+}
+
+// StreamReader implements io.ReadSeekCloser over aligned chunk fetches with an
+// in-memory LRU cache, cancelable speculative prefetching, and optional Engine-wide chunk sharing.
 type StreamReader struct {
 	ctx           context.Context
 	cancel        context.CancelFunc
@@ -31,13 +110,16 @@ type StreamReader struct {
 	prefetchAhead int
 	fetch         chunkFetcher
 
-	offset int64
-	closed bool
+	shared       *ChunkCache
+	sharedChatID int64
+	sharedMsgID  int
 
 	mu       sync.Mutex
+	offset   int64
+	closed   bool
 	cache    map[int64][]byte
 	lruOrder []int64
-	prefetch map[int64]chan prefetchResult
+	prefetch map[int64]*inflightChunk
 }
 
 type prefetchResult struct {
@@ -46,6 +128,19 @@ type prefetchResult struct {
 }
 
 func NewStreamReader(ctx context.Context, size int64, chunkSize int64, maxCachedChunks int, fetch chunkFetcher) *StreamReader {
+	return NewStreamReaderWithSharedCache(ctx, size, chunkSize, maxCachedChunks, fetch, nil, 0, 0)
+}
+
+func NewStreamReaderWithSharedCache(
+	ctx context.Context,
+	size int64,
+	chunkSize int64,
+	maxCachedChunks int,
+	fetch chunkFetcher,
+	shared *ChunkCache,
+	chatID int64,
+	messageID int,
+) *StreamReader {
 	if chunkSize <= 0 {
 		chunkSize = downloadChunkSize
 	}
@@ -68,8 +163,11 @@ func NewStreamReader(ctx context.Context, size int64, chunkSize int64, maxCached
 		maxCached:     maxCachedChunks,
 		prefetchAhead: ahead,
 		fetch:         fetch,
+		shared:        shared,
+		sharedChatID:  chatID,
+		sharedMsgID:   messageID,
 		cache:         make(map[int64][]byte, maxCachedChunks),
-		prefetch:      make(map[int64]chan prefetchResult),
+		prefetch:      make(map[int64]*inflightChunk),
 	}
 }
 
@@ -82,16 +180,15 @@ func (r *StreamReader) Close() error {
 	r.closed = true
 	r.cache = nil
 	r.lruOrder = nil
+	for idx, inf := range r.prefetch {
+		delete(r.prefetch, idx)
+		if inf.cancel != nil {
+			inf.cancel()
+		}
+	}
 	r.mu.Unlock()
 	r.cancel()
 	return nil
-}
-
-func (r *StreamReader) isClosed() bool {
-	r.mu.Lock()
-	closed := r.closed
-	r.mu.Unlock()
-	return closed
 }
 
 func (r *StreamReader) expectedChunkLen(idx int64) int {
@@ -107,7 +204,9 @@ func (r *StreamReader) expectedChunkLen(idx int64) int {
 }
 
 func (r *StreamReader) Seek(offset int64, whence int) (int64, error) {
-	if r.isClosed() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
 		return 0, errors.New("stream closed")
 	}
 	var next int64
@@ -125,37 +224,63 @@ func (r *StreamReader) Seek(offset int64, whence int) (int64, error) {
 		return 0, errors.New("negative seek position")
 	}
 	r.offset = next
-	return r.offset, nil
+
+	// Cancel speculative out-of-window prefetches so far seeks immediately free prefetch slots & RPC connections.
+	targetIdx := next / r.chunkSize
+	maxKeepIdx := targetIdx + int64(r.prefetchAhead)
+	for idx, inf := range r.prefetch {
+		if inf.waiters == 0 && (idx < targetIdx || idx > maxKeepIdx) {
+			delete(r.prefetch, idx)
+			if inf.cancel != nil {
+				inf.cancel()
+			}
+		}
+	}
+	return next, nil
 }
 
 func (r *StreamReader) Read(p []byte) (int, error) {
-	if r.isClosed() {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
 		return 0, io.ErrClosedPipe
 	}
+	curOffset := r.offset
+	r.mu.Unlock()
+
 	if len(p) == 0 {
 		return 0, nil
 	}
-	if r.offset >= r.size {
+	if curOffset >= r.size {
 		return 0, io.EOF
 	}
 
-	chunkIdx := r.offset / r.chunkSize
+	chunkIdx := curOffset / r.chunkSize
 	chunkOffset := chunkIdx * r.chunkSize
-	inChunkOffset := int(r.offset - chunkOffset)
+	inChunkOffset := int(curOffset - chunkOffset)
 
 	data, err := r.getChunk(chunkIdx)
 	if err != nil {
 		return 0, err
 	}
 	if inChunkOffset >= len(data) {
-		if r.offset < r.size {
+		if curOffset < r.size {
 			return 0, io.ErrUnexpectedEOF
 		}
 		return 0, io.EOF
 	}
 
 	n := copy(p, data[inChunkOffset:])
-	r.offset += int64(n)
+
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return 0, io.ErrClosedPipe
+	}
+	if r.offset == curOffset {
+		r.offset += int64(n)
+	}
+	r.mu.Unlock()
 
 	// Trigger pipelined multi-chunk background prefetch to hide proxy RTT latency.
 	for step := int64(1); step <= int64(r.prefetchAhead); step++ {
@@ -170,6 +295,7 @@ func (r *StreamReader) Read(p []byte) (int, error) {
 }
 
 func (r *StreamReader) getChunk(idx int64) ([]byte, error) {
+	offset := idx * r.chunkSize
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
@@ -180,14 +306,23 @@ func (r *StreamReader) getChunk(idx int64) ([]byte, error) {
 		r.mu.Unlock()
 		return data, nil
 	}
-	ch, inFlight := r.prefetch[idx]
-	if !inFlight {
-		ch = r.startFetchLocked(idx)
+	if r.shared != nil && r.sharedMsgID > 0 {
+		if data, ok := r.shared.Get(r.sharedChatID, r.sharedMsgID, offset); ok {
+			r.storeLocalLocked(idx, data)
+			r.mu.Unlock()
+			return data, nil
+		}
+	}
+	inf, inFlight := r.prefetch[idx]
+	if inFlight {
+		inf.waiters++
+	} else {
+		inf = r.startFetchLocked(idx, 1)
 	}
 	r.mu.Unlock()
 
 	select {
-	case res := <-ch:
+	case res := <-inf.ch:
 		return res.data, res.err
 	case <-r.ctx.Done():
 		return nil, r.ctx.Err()
@@ -195,6 +330,7 @@ func (r *StreamReader) getChunk(idx int64) ([]byte, error) {
 }
 
 func (r *StreamReader) maybePrefetch(idx int64) {
+	offset := idx * r.chunkSize
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
@@ -206,21 +342,46 @@ func (r *StreamReader) maybePrefetch(idx int64) {
 	if _, ok := r.prefetch[idx]; ok {
 		return
 	}
+	if r.shared != nil && r.sharedMsgID > 0 {
+		if data, ok := r.shared.Get(r.sharedChatID, r.sharedMsgID, offset); ok {
+			r.storeLocalLocked(idx, data)
+			return
+		}
+	}
 	if len(r.prefetch) >= r.prefetchAhead {
 		return
 	}
-	r.startFetchLocked(idx)
+	r.startFetchLocked(idx, 0)
 }
 
-func (r *StreamReader) startFetchLocked(idx int64) chan prefetchResult {
-	ch := make(chan prefetchResult, 1)
-	r.prefetch[idx] = ch
+func (r *StreamReader) storeLocalLocked(idx int64, data []byte) {
+	if r.closed || r.cache == nil {
+		return
+	}
+	r.cache[idx] = data
+	r.touchLocked(idx)
+	for len(r.lruOrder) > r.maxCached {
+		evict := r.lruOrder[0]
+		r.lruOrder = r.lruOrder[1:]
+		delete(r.cache, evict)
+	}
+}
+
+func (r *StreamReader) startFetchLocked(idx int64, initialWaiters int) *inflightChunk {
+	fctx, cancel := context.WithCancel(r.ctx)
+	inf := &inflightChunk{
+		ch:      make(chan prefetchResult, 1),
+		cancel:  cancel,
+		waiters: initialWaiters,
+	}
+	r.prefetch[idx] = inf
 	offset := idx * r.chunkSize
 	limit := int(r.chunkSize)
 
 	expected := r.expectedChunkLen(idx)
 	go func() {
-		data, err := r.fetch(r.ctx, offset, limit)
+		defer cancel()
+		data, err := r.fetch(fctx, offset, limit)
 		if err == nil {
 			if len(data) < expected {
 				err = io.ErrUnexpectedEOF
@@ -228,23 +389,22 @@ func (r *StreamReader) startFetchLocked(idx int64) chan prefetchResult {
 				data = data[:expected]
 			}
 		}
+		if err == nil && r.shared != nil && r.sharedMsgID > 0 {
+			r.shared.Put(r.sharedChatID, r.sharedMsgID, offset, data)
+		}
 		r.mu.Lock()
-		delete(r.prefetch, idx)
-		if err == nil && !r.closed && r.cache != nil {
-			r.cache[idx] = data
-			r.touchLocked(idx)
-			for len(r.lruOrder) > r.maxCached {
-				evict := r.lruOrder[0]
-				r.lruOrder = r.lruOrder[1:]
-				delete(r.cache, evict)
-			}
+		if r.prefetch[idx] == inf {
+			delete(r.prefetch, idx)
+		}
+		if err == nil {
+			r.storeLocalLocked(idx, data)
 		}
 		r.mu.Unlock()
-		ch <- prefetchResult{data: data, err: err}
-		close(ch)
+		inf.ch <- prefetchResult{data: data, err: err}
+		close(inf.ch)
 	}()
 
-	return ch
+	return inf
 }
 
 func (r *StreamReader) touchLocked(idx int64) {
@@ -292,7 +452,7 @@ func (e *Engine) OpenStream(ctx context.Context, chatID int64, messageID int, fa
 			fileAPI := tg.NewClient(invoker)
 
 			var resp tg.UploadFileClass
-			err = withFloodRetry(fctx, func() error {
+			err = withRPCRetry(fctx, func() error {
 				var gerr error
 				resp, gerr = fileAPI.UploadGetFile(fctx, &tg.UploadGetFileRequest{
 					Precise:  true,
@@ -327,7 +487,7 @@ func (e *Engine) OpenStream(ctx context.Context, chatID int64, messageID int, fa
 		return nil, errors.New("failed to fetch file chunk after file_reference refresh")
 	}
 
-	return NewStreamReader(ctx, size, downloadChunkSize, maxCached, fetcher), size, nil
+	return NewStreamReaderWithSharedCache(ctx, size, downloadChunkSize, maxCached, fetcher, e.chunkCache, chatID, messageID), size, nil
 }
 
 // PrefetchDocuments warms docCache for a batch of message IDs using a single
@@ -454,10 +614,9 @@ func (e *Engine) cacheMessagesDocs(chatID int64, msgs []tg.MessageClass) map[int
 		}
 	}
 	if len(parsed) > 0 {
+		now := time.Now()
 		e.docMu.Lock()
-		if len(e.docCache)+len(parsed) >= 2048 {
-			clear(e.docCache)
-		}
+		evictDocCacheLocked(e.docCache, now, len(parsed), maxDocCacheSize)
 		for mid, cd := range parsed {
 			e.docCache[fmt.Sprintf("%d:%d", chatID, mid)] = cd
 		}
@@ -466,28 +625,81 @@ func (e *Engine) cacheMessagesDocs(chatID int64, msgs []tg.MessageClass) map[int
 	return parsed
 }
 
-func (e *Engine) resolveDocument(ctx context.Context, chatID int64, messageID int, forceRefresh bool) (cachedDoc, error) {
-	cacheKey := fmt.Sprintf("%d:%d", chatID, messageID)
-	if !forceRefresh {
-		for {
-			e.docMu.RLock()
-			if cached, ok := e.docCache[cacheKey]; ok && time.Now().Before(cached.expiresAt) {
-				e.docMu.RUnlock()
-				return cached, nil
-			}
-			flight := e.docFlight[cacheKey]
-			e.docMu.RUnlock()
-			if flight == nil {
-				break
-			}
-			select {
-			case <-flight:
-				// Re-check cache once batch/single flight completes.
-			case <-ctx.Done():
-				return cachedDoc{}, ctx.Err()
-			}
+func evictDocCacheLocked(cache map[string]cachedDoc, now time.Time, incoming int, maxCap int) {
+	if maxCap <= 0 || len(cache)+incoming <= maxCap {
+		return
+	}
+	for k, v := range cache {
+		if !now.Before(v.expiresAt) {
+			delete(cache, k)
 		}
 	}
+	if len(cache)+incoming <= maxCap {
+		return
+	}
+	target := (maxCap * 3 / 4) - incoming
+	if target < 0 {
+		target = 0
+	}
+	toRemove := len(cache) - target
+	if toRemove <= 0 {
+		return
+	}
+	type keyExp struct {
+		key string
+		exp time.Time
+	}
+	items := make([]keyExp, 0, len(cache))
+	for k, v := range cache {
+		items = append(items, keyExp{key: k, exp: v.expiresAt})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].exp.Before(items[j].exp)
+	})
+	if toRemove > len(items) {
+		toRemove = len(items)
+	}
+	for i := 0; i < toRemove; i++ {
+		delete(cache, items[i].key)
+	}
+}
+
+func (e *Engine) resolveDocument(ctx context.Context, chatID int64, messageID int, forceRefresh bool) (cachedDoc, error) {
+	cacheKey := fmt.Sprintf("%d:%d", chatID, messageID)
+	var ownFlight chan struct{}
+	for {
+		e.docMu.Lock()
+		if !forceRefresh {
+			if cached, ok := e.docCache[cacheKey]; ok && time.Now().Before(cached.expiresAt) {
+				e.docMu.Unlock()
+				return cached, nil
+			}
+		}
+		flight := e.docFlight[cacheKey]
+		if flight == nil {
+			ownFlight = make(chan struct{})
+			e.docFlight[cacheKey] = ownFlight
+			e.docMu.Unlock()
+			break
+		}
+		e.docMu.Unlock()
+
+		select {
+		case <-flight:
+			// An active singleflight or batch prefetch just finished; allow reading its fresh cache result.
+			forceRefresh = false
+		case <-ctx.Done():
+			return cachedDoc{}, ctx.Err()
+		}
+	}
+	defer func() {
+		e.docMu.Lock()
+		if e.docFlight[cacheKey] == ownFlight {
+			delete(e.docFlight, cacheKey)
+		}
+		e.docMu.Unlock()
+		close(ownFlight)
+	}()
 
 	ch, err := e.ResolveChannel(ctx, chatID)
 	if err != nil {
@@ -609,7 +821,7 @@ func (e *Engine) FetchThumbnail(ctx context.Context, chatID int64, messageID int
 		var fetchErr error
 		for offset < 2*1024*1024 {
 			var resp tg.UploadFileClass
-			fetchErr = withFloodRetry(ctx, func() error {
+			fetchErr = withRPCRetry(ctx, func() error {
 				var gerr error
 				resp, gerr = fileAPI.UploadGetFile(ctx, &tg.UploadGetFileRequest{
 					Precise:  true,

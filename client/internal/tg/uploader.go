@@ -11,9 +11,20 @@ import (
 	"mime"
 	"path/filepath"
 
+	"github.com/gotd/td/bin"
 	"github.com/gotd/td/telegram/uploader"
 	"github.com/gotd/td/tg"
 )
+
+type retryingPartInvoker struct {
+	base tg.Invoker
+}
+
+func (r retryingPartInvoker) Invoke(ctx context.Context, input bin.Encoder, output bin.Decoder) error {
+	return withRPCRetry(ctx, func() error {
+		return r.base.Invoke(ctx, input, output)
+	})
+}
 
 const MaxSingleFileSize = 2000 * 1024 * 1024 // ~2 GiB Telegram Bot MTProto limit
 
@@ -80,7 +91,8 @@ func (e *Engine) UploadStream(
 	hasher := sha256.New()
 	tee := io.TeeReader(r, hasher)
 
-	up := e.client.Uploader().
+	partClient := tg.NewClient(retryingPartInvoker{base: e.client})
+	up := uploader.NewUploader(partClient).
 		WithPartSize(uploader.MaximumPartSize).
 		WithThreads(e.cfg.Telegram.UploadThreads)
 	if onProgress != nil {
@@ -92,8 +104,10 @@ func (e *Engine) UploadStream(
 		return nil, fmt.Errorf("mtproto upload parts failed: %w", err)
 	}
 
+	// Keep RandomID fixed across retries so Telegram deduplicates retried sendMedia RPCs.
+	randomID := cryptoRandomInt64()
 	var updates tg.UpdatesClass
-	err = withFloodRetry(ctx, func() error {
+	err = withRPCRetry(ctx, func() error {
 		var sendErr error
 		updates, sendErr = e.API().MessagesSendMedia(ctx, &tg.MessagesSendMediaRequest{
 			Peer: &tg.InputPeerChannel{
@@ -108,7 +122,7 @@ func (e *Engine) UploadStream(
 					&tg.DocumentAttributeFilename{FileName: name},
 				},
 			},
-			RandomID: cryptoRandomInt64(),
+			RandomID: randomID,
 		})
 		return sendErr
 	})
