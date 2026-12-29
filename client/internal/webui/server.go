@@ -3,8 +3,12 @@ package webui
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -37,9 +41,14 @@ import (
 var fallbackStaticAssets embed.FS
 
 const (
-	miBBytes           = 1024 * 1024
-	maxLocalUploadMiB  = 2000
-	desktopTokenCookie = "tcd_desktop"
+	miBBytes                   = 1024 * 1024
+	maxLocalUploadMiB          = 2000
+	desktopTokenCookie         = "tcd_desktop"
+	localSessionCookie         = "tcd_local_session"
+	localSessionDefaultTTL     = 24 * time.Hour
+	localSessionRememberTTL    = 30 * 24 * time.Hour
+	localLoginWindow           = time.Minute
+	localLoginMaxFailuresPerIP = 10
 )
 
 type HandlerMode int
@@ -131,6 +140,9 @@ type Server struct {
 
 	stMu         sync.Mutex
 	streamTokens map[string]streamToken
+
+	loginMu       sync.Mutex
+	loginFailures map[string][]time.Time
 
 	cmdMu          sync.Mutex
 	cmdSubs        map[chan sysopen.DesktopCommand]struct{}
@@ -267,7 +279,7 @@ func (s *Server) HandlerWithMode(mode HandlerMode) http.Handler {
 
 	// Cloud-compatible API routes (local SQLite fast reads + MTProto large transfers + cloud proxy)
 	mux.HandleFunc("/api/health", s.handleHealth)
-	mux.HandleFunc("/api/session", s.handleSession)
+	mux.HandleFunc("/api/session", s.handleSession(mode))
 	mux.HandleFunc("/api/config", s.handleConfig(mode))
 	mux.HandleFunc("/api/entries", s.handleEntries)
 	mux.HandleFunc("/api/entries/", s.handleEntryByID)
@@ -284,6 +296,7 @@ func (s *Server) HandlerWithMode(mode HandlerMode) http.Handler {
 	mux.HandleFunc("/api/local/sync", s.handleSync)
 	mux.HandleFunc("/api/transfers", s.handleTransfers)
 	mux.HandleFunc("/api/local/transfers", s.handleTransfers)
+	mux.HandleFunc("/api/local/stream-url", s.handleLocalStreamURL(mode))
 	mux.HandleFunc("/api/local/config", s.handleLocalConfig(mode))
 	mux.HandleFunc("/api/local/test-cloud", s.handleTestCloud(mode))
 	mux.HandleFunc("/api/local/bind-channel", s.handleBindChannel(mode))
@@ -374,6 +387,21 @@ func (s *Server) HandlerWithMode(mode HandlerMode) http.Handler {
 				writeErr(w, http.StatusForbidden, "本地流媒体服务已关闭，请在桌面客户端设置中启用")
 				return
 			}
+			authed, lanBlocked := s.checkExternalWebAuth(r, snap)
+			if !authed && !s.validateStreamTokenForMode(ModeExternal, r, extractStreamEntryID(p)) && !(webDAVOn && validExternalWebDAVBasicAuth(r, snap)) {
+				if lanBlocked {
+					writeJSON(w, http.StatusForbidden, map[string]string{
+						"error": "局域网访问受限：请先在本机客户端设置「外部 Web UI 访问口令」",
+						"code":  "LAN_PASSWORD_REQUIRED",
+					})
+				} else {
+					writeJSON(w, http.StatusUnauthorized, map[string]string{
+						"error": "未授权访问本地流媒体，请先登录外部 Web UI 或使用有效流媒体地址",
+						"code":  "LOCAL_AUTH_REQUIRED",
+					})
+				}
+				return
+			}
 			mux.ServeHTTP(w, r)
 			return
 		}
@@ -392,6 +420,24 @@ func (s *Server) HandlerWithMode(mode HandlerMode) http.Handler {
 		if !isSameOriginExternalRequest(r) {
 			writeErr(w, http.StatusForbidden, "已拒绝跨站请求（Origin / Sec-Fetch-Site 校验不通过）")
 			return
+		}
+		if strings.HasPrefix(p, "/s/") || strings.HasPrefix(p, "/i/") ||
+			(strings.HasPrefix(p, "/api/") && p != "/api/health" && p != "/api/session" && !(p == "/api/config" && r.Method == http.MethodGet)) {
+			authed, lanBlocked := s.checkExternalWebAuth(r, snap)
+			if !authed {
+				if lanBlocked {
+					writeJSON(w, http.StatusForbidden, map[string]string{
+						"error": "局域网访问受限：请先在本机客户端设置「外部 Web UI 访问口令」",
+						"code":  "LAN_PASSWORD_REQUIRED",
+					})
+				} else {
+					writeJSON(w, http.StatusUnauthorized, map[string]string{
+						"error": "未登录或会话已过期，请输入外部 Web UI 访问口令",
+						"code":  "LOCAL_AUTH_REQUIRED",
+					})
+				}
+				return
+			}
 		}
 		mux.ServeHTTP(w, r)
 	})
@@ -515,6 +561,197 @@ func isLoopbackRemote(remoteAddr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+func remoteHostKey(remoteAddr string) string {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	return strings.Trim(strings.TrimSpace(host), "[]")
+}
+
+func isListenLoopback(listen string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(listen))
+	if err != nil {
+		return false
+	}
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func externalStreamOrigin(mode HandlerMode, r *http.Request, cfg *config.Config) string {
+	if mode == ModeExternal && r != nil && strings.TrimSpace(r.Host) != "" {
+		scheme := "http"
+		if r.TLS != nil {
+			scheme = "https"
+		}
+		return scheme + "://" + strings.TrimSpace(r.Host)
+	}
+	listen := "127.0.0.1:8788"
+	if cfg != nil && strings.TrimSpace(cfg.Server.Listen) != "" {
+		listen = cfg.Server.Listen
+	}
+	return "http://" + displayListenAddress(listen)
+}
+
+func signLocalSessionToken(password string, expUnix int64) (string, error) {
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return "", err
+	}
+	expStr := strconv.FormatInt(expUnix, 10)
+	nonceHex := hex.EncodeToString(nonce[:])
+	mac := hmac.New(sha256.New, []byte(password))
+	mac.Write([]byte("tcd-local-session-v1."))
+	mac.Write([]byte(expStr))
+	mac.Write([]byte("."))
+	mac.Write([]byte(nonceHex))
+	sigHex := hex.EncodeToString(mac.Sum(nil))
+	return "v1." + expStr + "." + nonceHex + "." + sigHex, nil
+}
+
+func validLocalSessionCookie(r *http.Request, password string) bool {
+	if password == "" || r == nil {
+		return false
+	}
+	ck, err := r.Cookie(localSessionCookie)
+	if err != nil || ck == nil || ck.Value == "" {
+		return false
+	}
+	parts := strings.Split(ck.Value, ".")
+	if len(parts) != 4 || parts[0] != "v1" {
+		return false
+	}
+	expUnix, err := strconv.ParseInt(parts[1], 10, 64)
+	if err != nil {
+		return false
+	}
+	nowUnix := time.Now().Unix()
+	if nowUnix >= expUnix || expUnix > nowUnix+int64((localSessionRememberTTL+24*time.Hour).Seconds()) {
+		return false
+	}
+	nonceBytes, err := hex.DecodeString(parts[2])
+	if err != nil || len(nonceBytes) < 8 || len(nonceBytes) > 32 {
+		return false
+	}
+	gotSig, err := hex.DecodeString(parts[3])
+	if err != nil || len(gotSig) != sha256.Size {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(password))
+	mac.Write([]byte("tcd-local-session-v1."))
+	mac.Write([]byte(parts[1]))
+	mac.Write([]byte("."))
+	mac.Write([]byte(parts[2]))
+	return hmac.Equal(gotSig, mac.Sum(nil))
+}
+
+func constantTimePasswordMatch(got, expected string) bool {
+	if expected == "" {
+		return false
+	}
+	gotHash := sha256.Sum256([]byte(got))
+	wantHash := sha256.Sum256([]byte(expected))
+	return subtle.ConstantTimeCompare(gotHash[:], wantHash[:]) == 1
+}
+
+func validExternalWebDAVBasicAuth(r *http.Request, snap runtimeSnapshot) bool {
+	if snap.cfg == nil || snap.cfg.Server.WebDAVPassword == "" {
+		return false
+	}
+	user, pass, ok := r.BasicAuth()
+	if !ok {
+		return false
+	}
+	wantUser := snap.cfg.Server.WebDAVUsername
+	if wantUser != "" && !constantTimePasswordMatch(user, wantUser) {
+		return false
+	}
+	return constantTimePasswordMatch(pass, snap.cfg.Server.WebDAVPassword)
+}
+
+func (s *Server) checkExternalWebAuth(r *http.Request, snap runtimeSnapshot) (authed bool, lanBlockedNoPass bool) {
+	pass := ""
+	if snap.cfg != nil {
+		pass = snap.cfg.Server.WebUIPassword
+	}
+	if pass != "" {
+		return validLocalSessionCookie(r, pass), false
+	}
+	if isLoopbackRemote(r.RemoteAddr) {
+		return true, false
+	}
+	return false, true
+}
+
+func (s *Server) allowLocalLoginAttempt(remoteAddr string) bool {
+	ipKey := remoteHostKey(remoteAddr)
+	if ipKey == "" {
+		ipKey = "unknown"
+	}
+	now := time.Now()
+	cutoff := now.Add(-localLoginWindow)
+
+	s.loginMu.Lock()
+	defer s.loginMu.Unlock()
+	if s.loginFailures == nil {
+		s.loginFailures = make(map[string][]time.Time)
+	}
+	recent := s.loginFailures[ipKey][:0]
+	for _, ts := range s.loginFailures[ipKey] {
+		if ts.After(cutoff) {
+			recent = append(recent, ts)
+		}
+	}
+	if len(recent) == 0 {
+		delete(s.loginFailures, ipKey)
+	} else {
+		s.loginFailures[ipKey] = recent
+	}
+	return len(recent) < localLoginMaxFailuresPerIP
+}
+
+func (s *Server) recordLocalLoginResult(remoteAddr string, success bool) {
+	ipKey := remoteHostKey(remoteAddr)
+	if ipKey == "" {
+		ipKey = "unknown"
+	}
+	now := time.Now()
+	cutoff := now.Add(-localLoginWindow)
+
+	s.loginMu.Lock()
+	defer s.loginMu.Unlock()
+	if s.loginFailures == nil {
+		s.loginFailures = make(map[string][]time.Time)
+	}
+	if success {
+		delete(s.loginFailures, ipKey)
+		return
+	}
+	if len(s.loginFailures) > 256 {
+		for k, list := range s.loginFailures {
+			kept := list[:0]
+			for _, ts := range list {
+				if ts.After(cutoff) {
+					kept = append(kept, ts)
+				}
+			}
+			if len(kept) == 0 {
+				delete(s.loginFailures, k)
+			} else {
+				s.loginFailures[k] = kept
+			}
+		}
+	}
+	s.loginFailures[ipKey] = append(s.loginFailures[ipKey], now)
+}
+
 func displayListenAddress(listen string) string {
 	host, port, err := net.SplitHostPort(listen)
 	if err != nil {
@@ -581,7 +818,7 @@ func (s *Server) isChannelBound(ctx context.Context, cfg *config.Config) bool {
 	return false
 }
 
-func (s *Server) configPayload(ctx context.Context, mode HandlerMode, snap runtimeSnapshot, siteCfg *cloud.SiteConfig) map[string]any {
+func (s *Server) configPayload(ctx context.Context, mode HandlerMode, r *http.Request, snap runtimeSnapshot, siteCfg *cloud.SiteConfig) map[string]any {
 	if siteCfg == nil {
 		siteCfg = &cloud.SiteConfig{Title: "云盘", Description: "", MaxUploadMiB: 20}
 	}
@@ -590,37 +827,48 @@ func (s *Server) configPayload(ctx context.Context, mode HandlerMode, snap runti
 	channelBound := s.isChannelBound(ctx, snap.cfg)
 	effectiveProxy, proxySource := tg.ResolveProxyURL(snap.cfg.Proxy.URL)
 	rtStatus := s.runtimeStatus(snap)
-	dispListen := displayListenAddress(snap.cfg.Server.Listen)
+	streamOrigin := externalStreamOrigin(mode, r, snap.cfg)
+	localPassEnabled := mode == ModeExternal && snap.cfg.Server.WebUIPassword != ""
+	streamTokenReq := snap.cfg.Server.WebUIPassword != "" || !isListenLoopback(snap.cfg.Server.Listen)
+	canManageCfg := true
+	if r != nil {
+		canManageCfg = s.allowLocalAdmin(mode, r)
+	}
 	return map[string]any{
 		"title":             siteCfg.Title,
 		"description":       siteCfg.Description,
 		"maxUploadMiB":      siteCfg.MaxUploadMiB,
+		"cookieAuth":        true,
 		"localClient":       true,
 		"desktopApp":        s.desktopApp && mode == ModeInternal,
 		"configured": map[string]bool{
 			"cloud":    snap.cfg.CloudConfigured(),
 			"telegram": snap.cfg.TelegramConfigured(),
 		},
-		"maxLocalUploadMiB": maxLocalUploadMiB,
-		"cloudOrigin":       snap.cfg.Cloud.BaseURL,
-		"enableWebUI":        snap.cfg.Server.WebUIEnabled(),
-		"enableWebDAV":       snap.cfg.Server.WebDAVEnabled(),
-		"preferCloudPreview": snap.cfg.Server.PreferCloudPreview,
-		"mediaCacheMaxMiB":   snap.cfg.Server.MediaCacheMaxMiB,
-		"closeToTray":        snap.cfg.Desktop.CloseToTrayEnabled(),
-		"externalListen":    snap.cfg.Server.Listen,
-		"externalListening": rtStatus.ExternalListening,
-		"externalError":     rtStatus.ExternalError,
-		"localWebdavUrl":    "http://" + dispListen + "/dav/",
-		"localStreamOrigin": "http://" + dispListen,
-		"mtprotoReady":      snap.media != nil,
-		"mtprotoState":      rtStatus.MTProtoState,
-		"mtprotoError":      rtStatus.MTProtoError,
-		"channelBound":      channelBound,
-		"proxyEnabled":      effectiveProxy != "",
-		"proxySource":       proxySource,
-		"sync":              state,
-		"stats":             stats,
+		"maxLocalUploadMiB":    maxLocalUploadMiB,
+		"cloudOrigin":          snap.cfg.Cloud.BaseURL,
+		"enableWebUI":          snap.cfg.Server.WebUIEnabled(),
+		"enableWebDAV":         snap.cfg.Server.WebDAVEnabled(),
+		"localPasswordEnabled": localPassEnabled,
+		"lanPasswordMissing":   false,
+		"canManageLocalConfig": canManageCfg,
+		"streamTokenRequired":  streamTokenReq,
+		"preferCloudPreview":   snap.cfg.Server.PreferCloudPreview,
+		"mediaCacheMaxMiB":     snap.cfg.Server.MediaCacheMaxMiB,
+		"closeToTray":          snap.cfg.Desktop.CloseToTrayEnabled(),
+		"externalListen":       snap.cfg.Server.Listen,
+		"externalListening":    rtStatus.ExternalListening,
+		"externalError":        rtStatus.ExternalError,
+		"localWebdavUrl":       streamOrigin + "/dav/",
+		"localStreamOrigin":    streamOrigin,
+		"mtprotoReady":         snap.media != nil,
+		"mtprotoState":         rtStatus.MTProtoState,
+		"mtprotoError":         rtStatus.MTProtoError,
+		"channelBound":         channelBound,
+		"proxyEnabled":         effectiveProxy != "",
+		"proxySource":          proxySource,
+		"sync":                 state,
+		"stats":                stats,
 	}
 }
 
@@ -628,8 +876,121 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "local": true})
 }
 
-func (s *Server) handleSession(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "local": true})
+func (s *Server) handleSession(mode HandlerMode) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if mode == ModeInternal {
+			switch r.Method {
+			case http.MethodGet:
+				writeJSON(w, http.StatusOK, map[string]any{"ok": true, "local": true, "auth_mode": "desktop"})
+			case http.MethodDelete:
+				writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+			default:
+				writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+			}
+			return
+		}
+
+		snap := s.snapshot()
+		switch r.Method {
+		case http.MethodGet:
+			authed, lanBlocked := s.checkExternalWebAuth(r, snap)
+			if lanBlocked {
+				writeJSON(w, http.StatusUnauthorized, map[string]any{
+					"error": "检测到局域网访问，请先在本机客户端「设置 → 本地服务与桌面」中设置外部 Web UI 访问口令",
+					"code":  "LAN_PASSWORD_REQUIRED",
+				})
+				return
+			}
+			if !authed {
+				writeJSON(w, http.StatusUnauthorized, map[string]any{
+					"error": "请输入外部 Web UI 访问口令",
+					"code":  "LOCAL_AUTH_REQUIRED",
+				})
+				return
+			}
+			authMode := "loopback"
+			if snap.cfg != nil && snap.cfg.Server.WebUIPassword != "" {
+				authMode = "cookie"
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "local": true, "auth_mode": authMode})
+
+		case http.MethodPost:
+			pass := ""
+			if snap.cfg != nil {
+				pass = snap.cfg.Server.WebUIPassword
+			}
+			if pass == "" {
+				if !isLoopbackRemote(r.RemoteAddr) {
+					writeJSON(w, http.StatusForbidden, map[string]any{
+						"error": "局域网访问受限：请先在运行客户端的本机设置外部 Web UI 访问口令",
+						"code":  "LAN_PASSWORD_REQUIRED",
+					})
+					return
+				}
+				writeJSON(w, http.StatusOK, map[string]any{"ok": true, "local": true, "auth_mode": "loopback"})
+				return
+			}
+			if !s.allowLocalLoginAttempt(r.RemoteAddr) {
+				writeErr(w, http.StatusTooManyRequests, "登录尝试过于频繁，请稍后再试")
+				return
+			}
+			var req struct {
+				Token    string `json:"token"`
+				Remember bool   `json:"remember"`
+			}
+			if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+				writeErr(w, http.StatusBadRequest, "登录请求格式无效")
+				return
+			}
+			if !constantTimePasswordMatch(strings.TrimSpace(req.Token), pass) && !constantTimePasswordMatch(req.Token, pass) {
+				s.recordLocalLoginResult(r.RemoteAddr, false)
+				writeErr(w, http.StatusUnauthorized, "外部 Web UI 访问口令错误")
+				return
+			}
+			s.recordLocalLoginResult(r.RemoteAddr, true)
+			ttl := localSessionDefaultTTL
+			maxAge := 0
+			if req.Remember {
+				ttl = localSessionRememberTTL
+				maxAge = int(localSessionRememberTTL.Seconds())
+			}
+			signed, err := signLocalSessionToken(pass, time.Now().Add(ttl).Unix())
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, "签发本地会话失败")
+				return
+			}
+			http.SetCookie(w, &http.Cookie{
+				Name:     localSessionCookie,
+				Value:    signed,
+				Path:     "/",
+				MaxAge:   maxAge,
+				HttpOnly: true,
+				Secure:   r.TLS != nil,
+				SameSite: http.SameSiteLaxMode,
+			})
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":        true,
+				"local":     true,
+				"auth_mode": "cookie",
+				"remember":  req.Remember,
+			})
+
+		case http.MethodDelete:
+			http.SetCookie(w, &http.Cookie{
+				Name:     localSessionCookie,
+				Value:    "",
+				Path:     "/",
+				MaxAge:   -1,
+				HttpOnly: true,
+				Secure:   r.TLS != nil,
+				SameSite: http.SameSiteLaxMode,
+			})
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+
+		default:
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		}
+	}
 }
 
 func (s *Server) getSiteConfigFast(ctx context.Context, snap runtimeSnapshot) *cloud.SiteConfig {
@@ -694,7 +1055,23 @@ func (s *Server) handleConfig(mode HandlerMode) http.HandlerFunc {
 		switch r.Method {
 		case http.MethodGet:
 			siteCfg := s.getSiteConfigFast(r.Context(), snap)
-			writeJSON(w, http.StatusOK, s.configPayload(r.Context(), mode, snap, siteCfg))
+			if mode == ModeExternal {
+				if authed, lanBlocked := s.checkExternalWebAuth(r, snap); !authed {
+					writeJSON(w, http.StatusOK, map[string]any{
+						"title":                siteCfg.Title,
+						"description":          siteCfg.Description,
+						"maxUploadMiB":         siteCfg.MaxUploadMiB,
+						"cookieAuth":           true,
+						"localClient":          true,
+						"desktopApp":           false,
+						"localPasswordEnabled": snap.cfg != nil && snap.cfg.Server.WebUIPassword != "",
+						"lanPasswordMissing":   lanBlocked,
+						"canManageLocalConfig": false,
+					})
+					return
+				}
+			}
+			writeJSON(w, http.StatusOK, s.configPayload(r.Context(), mode, r, snap, siteCfg))
 
 		case http.MethodPut:
 			if snap.cloud == nil {
@@ -717,7 +1094,7 @@ func (s *Server) handleConfig(mode HandlerMode) http.HandlerFunc {
 				var saved cloud.SiteConfig
 				if json.Unmarshal(rec.body.Bytes(), &saved) == nil {
 					s.saveSiteConfigCache(&saved)
-					writeJSON(w, http.StatusOK, s.configPayload(r.Context(), mode, snap, &saved))
+					writeJSON(w, http.StatusOK, s.configPayload(r.Context(), mode, r, snap, &saved))
 					return
 				}
 			}
@@ -851,6 +1228,7 @@ func (s *Server) buildLocalConfigView(ctx context.Context, snap runtimeSnapshot)
 			"listen":               cfg.Server.Listen,
 			"enable_web_ui":        cfg.Server.WebUIEnabled(),
 			"enable_webdav":        cfg.Server.WebDAVEnabled(),
+			"has_web_ui_password":  cfg.Server.WebUIPassword != "",
 			"webdav_username":      cfg.Server.WebDAVUsername,
 			"has_webdav_password":  cfg.Server.WebDAVPassword != "",
 			"prefer_cloud_preview": cfg.Server.PreferCloudPreview,
@@ -890,6 +1268,8 @@ type localConfigPatch struct {
 		Listen              *string `json:"listen"`
 		EnableWebUI         *bool   `json:"enable_web_ui"`
 		EnableWebDAV        *bool   `json:"enable_webdav"`
+		WebUIPassword       *string `json:"web_ui_password"`
+		ClearWebUIPassword  bool    `json:"clear_web_ui_password"`
 		WebDAVUsername      *string `json:"webdav_username"`
 		WebDAVPassword      *string `json:"webdav_password"`
 		ClearWebDAVPassword bool    `json:"clear_webdav_password"`
@@ -1026,6 +1406,11 @@ func (s *Server) handleLocalConfig(mode HandlerMode) http.HandlerFunc {
 				}
 				if patch.Server.EnableWebDAV != nil {
 					next.Server.EnableWebDAV = config.BoolPtr(*patch.Server.EnableWebDAV)
+				}
+				if patch.Server.ClearWebUIPassword {
+					next.Server.WebUIPassword = ""
+				} else if patch.Server.WebUIPassword != nil && *patch.Server.WebUIPassword != "" {
+					next.Server.WebUIPassword = *patch.Server.WebUIPassword
 				}
 				if patch.Server.WebDAVUsername != nil {
 					next.Server.WebDAVUsername = strings.TrimSpace(*patch.Server.WebDAVUsername)

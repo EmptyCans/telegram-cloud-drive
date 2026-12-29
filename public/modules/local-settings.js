@@ -127,6 +127,11 @@ export function initSettingsModule(ctx) {
     }
   }
 
+  function isLoopbackListenHost(listen) {
+    const raw = String(listen || "127.0.0.1:8788").trim().toLowerCase();
+    return raw.startsWith("127.") || raw.startsWith("[::1]:") || raw.startsWith("localhost:");
+  }
+
   function syncLocalServerFieldStates() {
     const form = $("local-settings-form");
     if (!form) return;
@@ -134,6 +139,21 @@ export function initSettingsModule(ctx) {
     const webDAVOn = form.elements.namedItem("server_enable_webdav").checked;
     const listenInput = form.elements.namedItem("server_listen");
     listenInput.disabled = !webUIOn && !webDAVOn;
+    const webuiPassInput = form.elements.namedItem("server_web_ui_password");
+    if (webuiPassInput) webuiPassInput.disabled = !webUIOn;
+    const clearWebuiCheck = form.elements.namedItem("server_clear_web_ui_password");
+    if (clearWebuiCheck) clearWebuiCheck.disabled = !webUIOn;
+    const hintEl = $("local-webui-pass-hint");
+    if (hintEl) {
+      const hasSaved = Boolean(localConfigData?.server?.has_web_ui_password) && !clearWebuiCheck?.checked;
+      const hasNew = Boolean(webuiPassInput?.value);
+      const nonLoopback = webUIOn && !isLoopbackListenHost(listenInput.value);
+      if (nonLoopback && !hasSaved && !hasNew) {
+        localizeValue(hintEl, () => translate("当前监听地址对局域网开放，未设置访问口令时将自动拦截所有非本机 Web UI 访问"));
+      } else {
+        localizeValue(hintEl, () => translate("监听 0.0.0.0 供手机或平板局域网访问时必须设置口令；未设置口令时将自动拦截非本机连接"));
+      }
+    }
     const preview = $("local-webdav-preview");
     if (preview) preview.hidden = !webDAVOn;
     const urlEl = $("local-settings-webdav-url");
@@ -234,6 +254,18 @@ export function initSettingsModule(ctx) {
         : translate("暂无本地缓存");
     }
     form.elements.namedItem("server_listen").value = data.server?.listen || "127.0.0.1:8788";
+    const webuiPassInput = form.elements.namedItem("server_web_ui_password");
+    if (webuiPassInput) {
+      webuiPassInput.value = "";
+      webuiPassInput.type = "password";
+      webuiPassInput.placeholder = data.server?.has_web_ui_password
+        ? translate("已设置访问口令（留空保持不变）")
+        : translate("口令（至少 8 位；本机 127.0.0.1 留空免密）");
+    }
+    const clearWebuiRow = $("local-webui-clear-row");
+    if (clearWebuiRow) clearWebuiRow.hidden = !data.server?.has_web_ui_password;
+    const clearWebuiInput = form.elements.namedItem("server_clear_web_ui_password");
+    if (clearWebuiInput) clearWebuiInput.checked = false;
     form.elements.namedItem("server_webdav_username").value = data.server?.webdav_username || "";
     const davPassInput = form.elements.namedItem("server_webdav_password");
     davPassInput.value = "";
@@ -350,15 +382,26 @@ export function initSettingsModule(ctx) {
       return failField(form.elements.namedItem("server_media_cache_max_mib"), translate("本地媒体缓存上限须为 0–4096 MiB 的整数"));
     }
 
+    const clearWebuiPass = Boolean(form.elements.namedItem("server_clear_web_ui_password")?.checked);
+    const webuiPass = form.elements.namedItem("server_web_ui_password")?.value || "";
+    if (!clearWebuiPass && webuiPass && webuiPass.length < 8) {
+      return failField(
+        form.elements.namedItem("server_web_ui_password"),
+        translate("外部 Web UI 访问口令至少 8 个字符（留空保持不变）")
+      );
+    }
+
     const serverPayload = {
       listen,
       enable_web_ui: form.elements.namedItem("server_enable_web_ui").checked,
       enable_webdav: form.elements.namedItem("server_enable_webdav").checked,
+      clear_web_ui_password: clearWebuiPass,
       prefer_cloud_preview: form.elements.namedItem("server_prefer_cloud_preview").checked,
       media_cache_max_mib: mediaCacheMiB,
       webdav_username: form.elements.namedItem("server_webdav_username").value.trim(),
       clear_webdav_password: form.elements.namedItem("server_clear_webdav_password").checked
     };
+    if (!clearWebuiPass && webuiPass) serverPayload.web_ui_password = webuiPass;
     const davPass = form.elements.namedItem("server_webdav_password").value;
     if (davPass) serverPayload.webdav_password = davPass;
 
@@ -422,6 +465,10 @@ export function initSettingsModule(ctx) {
   $("back-from-settings")?.addEventListener("click", () => void exitLocalSettings());
   $("settings").addEventListener("click", () => {
     if (state.isLocalClient) {
+      if (state.config.canManageLocalConfig === false) {
+        notice(translate("出于安全考虑，仅允许在运行客户端的本机修改客户端配置。"), "info");
+        return;
+      }
       if (!document.body.classList.contains("is-settings-mode")) {
         commands.navigateWorkspace("settings");
       }
@@ -564,6 +611,8 @@ export function initSettingsModule(ctx) {
   $("local-settings-form")?.elements.namedItem("server_enable_web_ui")?.addEventListener("change", syncLocalServerFieldStates);
   $("local-settings-form")?.elements.namedItem("server_enable_webdav")?.addEventListener("change", syncLocalServerFieldStates);
   $("local-settings-form")?.elements.namedItem("server_listen")?.addEventListener("input", syncLocalServerFieldStates);
+  $("local-settings-form")?.elements.namedItem("server_web_ui_password")?.addEventListener("input", syncLocalServerFieldStates);
+  $("local-settings-form")?.elements.namedItem("server_clear_web_ui_password")?.addEventListener("change", syncLocalServerFieldStates);
   $("local-copy-webdav")?.addEventListener("click", () => {
     const davUrl = $("local-settings-webdav-url")?.textContent;
     if (davUrl) void copyLinkText(davUrl, (msg) => notice(msg), "已复制 WebDAV 地址");

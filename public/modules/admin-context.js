@@ -162,10 +162,16 @@ export function createAdminContext() {
   const isWebRestricted = (item) => !state.isLocalClient && isClientOnlyFile(item);
   const localStreamAddress = (item) =>
     `${state.config.localStreamOrigin || location.origin}/stream/${encodeURIComponent(item.id)}/${encodeURIComponent(item.name)}`;
-  const copyLocalStreamAddress = (item) => {
+  const copyLocalStreamAddress = async (item) => {
     if (state.isLocalClient && state.config.enableWebDAV === false && state.config.enableWebUI === false) {
       notice(translate("本地流媒体服务已关闭，请先在「客户端设置」中开启本地 WebDAV。"), "info");
       return;
+    }
+    if (state.isLocalClient && state.config.streamTokenRequired) {
+      const res = await api("/api/local/stream-url", { method: "POST", json: { id: item.id } });
+      if (res?.url) {
+        return copyLinkText(res.url, (msg) => notice(msg), "已复制临时流媒体地址（6 小时内有效）");
+      }
     }
     return copyLinkText(localStreamAddress(item), (msg) => notice(msg), "已复制流媒体地址");
   };
@@ -213,7 +219,9 @@ export function createAdminContext() {
     }
     if (hash === "#links") return { view: "links", folderId: "" };
     if (hash === "#tokens") return { view: "tokens", folderId: "" };
-    if (hash === "#settings" && state.isLocalClient) return { view: "settings", folderId: "" };
+    if (hash === "#settings" && state.isLocalClient && state.config.canManageLocalConfig !== false) {
+      return { view: "settings", folderId: "" };
+    }
     const openMatch = /^#open\/([^/?#]+)(?:\?(.*))?$/.exec(hash);
     if (openMatch && state.isLocalClient) {
       const qs = new URLSearchParams(openMatch[2] || "");
@@ -287,6 +295,36 @@ export function createAdminContext() {
     localizeValue($("admin-upload-limit"), () => translate("单文件上限 {limit} MiB", { limit }));
   }
 
+  function syncLoginFormMode(value) {
+    const loginForm = $("login");
+    if (!loginForm) return;
+    const isLocal = Boolean(value?.localClient);
+    const lanBlocked = Boolean(isLocal && value?.lanPasswordMissing);
+    const heading = loginForm.querySelector("h2");
+    if (heading) localizeValue(heading, () => translate(isLocal ? "本地访问验证" : "管理员登录"));
+    const label = loginForm.querySelector('label[for="token"]');
+    if (label) localizeValue(label, () => translate(isLocal ? "访问口令" : "管理员密钥"));
+    const tokenInput = $("token");
+    if (tokenInput) {
+      localizeValue(tokenInput, () => translate(isLocal ? "输入外部 Web UI 访问口令" : "输入管理员密钥"), "placeholder");
+      tokenInput.disabled = lanBlocked;
+    }
+    const hint = $("token-hint");
+    if (hint) {
+      localizeValue(hint, () => translate(
+        isLocal
+          ? "口令由本机客户端「设置 → 本地服务与桌面」配置，至少 8 个字符。"
+          : "密钥源自部署环境变量 ADMIN_TOKEN，至少 8 个字符。"
+      ));
+    }
+    const rememberBox = $("remember-session");
+    if (rememberBox) rememberBox.disabled = lanBlocked;
+    const submitBtn = loginForm.querySelector("button.primary");
+    if (submitBtn) submitBtn.disabled = lanBlocked;
+    const backLink = loginForm.querySelector(".login-back-link");
+    if (backLink) backLink.hidden = isLocal;
+  }
+
   function applyConfig(value) {
     state.config = value;
     state.isLocalClient = Boolean(value.localClient);
@@ -305,8 +343,11 @@ export function createAdminContext() {
     }
     const localSyncBtn = $("local-sync");
     if (localSyncBtn) localSyncBtn.hidden = !state.isLocalClient;
+    const settingsBtn = $("settings");
+    if (settingsBtn) settingsBtn.hidden = Boolean(state.isLocalClient && value.canManageLocalConfig === false);
     const logoutBtn = $("logout");
-    if (logoutBtn) logoutBtn.hidden = state.isLocalClient;
+    if (logoutBtn) logoutBtn.hidden = Boolean(state.isLocalClient && !value.localPasswordEnabled);
+    syncLoginFormMode(value);
     const webdavHintEl = document.querySelector("#webdav-bar .webdav-hint");
     if (webdavHintEl && state.isLocalClient) {
       localizeValue(webdavHintEl, () => translate(
@@ -340,12 +381,15 @@ export function createAdminContext() {
       const { error, code } = await response.json().catch(() => ({}));
       if (response.status === 401) {
         if (state.isLocalClient && state.authenticated) {
-          throw Object.assign(
-            new Error(translate("云端管理员密钥无效或已失效，请在「客户端设置」中更新密钥。")),
-            { code, status: 401 }
-          );
-        }
-        if (state.authenticated || path !== "/api/session") {
+          if (code === "LOCAL_AUTH_REQUIRED" || code === "LAN_PASSWORD_REQUIRED") {
+            loggedOut();
+          } else {
+            throw Object.assign(
+              new Error(translate("云端管理员密钥无效或已失效，请在「客户端设置」中更新密钥。")),
+              { code, status: 401 }
+            );
+          }
+        } else if (state.authenticated || path !== "/api/session") {
           loggedOut();
         }
       }
@@ -383,7 +427,7 @@ export function createAdminContext() {
   }
 
   function loggedOut() {
-    if (state.isLocalClient) return;
+    if (state.isLocalClient && !state.config.localPasswordEnabled) return;
     state.listing += 1;
     state.authenticated = false;
     state.sessionEpoch += 1;
@@ -486,7 +530,7 @@ export function createAdminContext() {
       revealManager();
     } catch (error) {
       $("session-loading").hidden = true;
-      if (!state.isLocalClient && $("manager").hidden) {
+      if ($("manager").hidden && (!state.isLocalClient || state.config.localPasswordEnabled)) {
         $("login").hidden = false;
       }
       throw error;
@@ -556,13 +600,13 @@ export function bindAuthForm(ctx) {
     const remember = Boolean($("remember-session")?.checked);
     if (!secret) {
       setFieldInvalid(tokenInput, true);
-      notice(translate("请输入管理员密钥"), true);
+      notice(translate(state.isLocalClient ? "请输入外部 Web UI 访问口令" : "请输入管理员密钥"), true);
       tokenInput.focus();
       return;
     }
     if (secret.length < 8) {
       setFieldInvalid(tokenInput, true);
-      notice(translate("管理员密钥至少 8 个字符。"), true);
+      notice(translate(state.isLocalClient ? "访问口令至少 8 个字符。" : "管理员密钥至少 8 个字符。"), true);
       tokenInput.focus();
       return;
     }
@@ -576,6 +620,10 @@ export function bindAuthForm(ctx) {
           json: { token: secret, remember }
         });
         state.token = "";
+        if (state.isLocalClient) {
+          const freshCfg = await api("/api/config");
+          ctx.applyConfig(freshCfg);
+        }
       } else {
         state.token = secret;
       }

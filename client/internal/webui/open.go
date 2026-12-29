@@ -33,6 +33,7 @@ const (
 type streamToken struct {
 	entryID   string
 	expiresAt time.Time
+	allowLAN  bool
 }
 
 // SystemOpener abstracts OS-level app/player launching for testability.
@@ -80,6 +81,10 @@ func extractStreamEntryID(urlPath string) string {
 }
 
 func (s *Server) issueStreamToken(entryID string) (string, error) {
+	return s.issueStreamTokenWithScope(entryID, false)
+}
+
+func (s *Server) issueStreamTokenWithScope(entryID string, allowLAN bool) (string, error) {
 	var raw [24]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return "", err
@@ -114,18 +119,20 @@ func (s *Server) issueStreamToken(entryID string) (string, error) {
 	s.streamTokens[tok] = streamToken{
 		entryID:   entryID,
 		expiresAt: now.Add(streamTokenTTL),
+		allowLAN:  allowLAN,
 	}
 	return tok, nil
 }
 
 func (s *Server) validateStreamToken(r *http.Request, entryID string) bool {
+	return s.validateStreamTokenForMode(ModeInternal, r, entryID)
+}
+
+func (s *Server) validateStreamTokenForMode(mode HandlerMode, r *http.Request, entryID string) bool {
 	if entryID == "" {
 		return false
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		return false
-	}
-	if r.RemoteAddr != "" && !isLoopbackRemote(r.RemoteAddr) {
 		return false
 	}
 	got := strings.TrimSpace(r.URL.Query().Get("st"))
@@ -134,16 +141,73 @@ func (s *Server) validateStreamToken(r *http.Request, entryID string) bool {
 	}
 	now := time.Now()
 	s.stMu.Lock()
-	defer s.stMu.Unlock()
 	entry, ok := s.streamTokens[got]
+	if ok && now.After(entry.expiresAt) {
+		delete(s.streamTokens, got)
+		ok = false
+	}
+	s.stMu.Unlock()
 	if !ok {
 		return false
 	}
-	if now.After(entry.expiresAt) {
-		delete(s.streamTokens, got)
+	if (mode == ModeInternal || !entry.allowLAN) && r.RemoteAddr != "" && !isLoopbackRemote(r.RemoteAddr) {
 		return false
 	}
 	return subtle.ConstantTimeCompare([]byte(entry.entryID), []byte(entryID)) == 1
+}
+
+func (s *Server) handleLocalStreamURL(mode HandlerMode) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		var req struct {
+			ID string `json:"id"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, "请求参数无效")
+			return
+		}
+		entryID := strings.TrimSpace(req.ID)
+		if entryID == "" {
+			writeErr(w, http.StatusBadRequest, "缺少文件 ID")
+			return
+		}
+		entry, err := s.store.GetByID(r.Context(), entryID)
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "文件不存在于本地镜像中")
+			return
+		}
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if entry.Kind != "file" {
+			writeErr(w, http.StatusBadRequest, "不支持为目录生成流媒体地址")
+			return
+		}
+		snap := s.snapshot()
+		if !snap.cfg.Server.WebDAVEnabled() && !snap.cfg.Server.WebUIEnabled() {
+			writeErr(w, http.StatusForbidden, "本地流媒体服务已关闭，请先在「客户端设置」中开启本地 WebDAV")
+			return
+		}
+		origin := externalStreamOrigin(mode, r, snap.cfg)
+		baseURL := fmt.Sprintf("%s/stream/%s/%s", origin, url.PathEscape(entry.ID), url.PathEscape(entry.Name))
+		if snap.cfg.Server.WebUIPassword != "" || !isListenLoopback(snap.cfg.Server.Listen) {
+			tok, terr := s.issueStreamTokenWithScope(entry.ID, true)
+			if terr != nil {
+				writeErr(w, http.StatusInternalServerError, "签发流媒体令牌失败")
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"url":        baseURL + "?st=" + url.QueryEscape(tok),
+				"expires_in": int(streamTokenTTL.Seconds()),
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"url": baseURL})
+	}
 }
 
 func isMediaStreamable(entry *store.Entry) bool {

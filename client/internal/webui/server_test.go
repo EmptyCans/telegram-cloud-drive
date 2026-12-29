@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -891,5 +892,257 @@ func TestModeExternalSameOriginCSRFAndSecurityHeaders(t *testing.T) {
 	extHandler.ServeHTTP(cliW, cliReq)
 	if cliW.Code != http.StatusOK {
 		t.Fatalf("expected local CLI POST /api/sync 200, got %d (%s)", cliW.Code, cliW.Body.String())
+	}
+}
+
+func TestModeExternalLANPasswordSessionAndStreamTokens(t *testing.T) {
+	cloudSrv, _ := newMockCloudServer(t)
+	defer cloudSrv.Close()
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.toml")
+	cfg := &config.Config{
+		DataDir:    dir,
+		ConfigPath: cfgPath,
+		Cloud:      config.CloudConfig{BaseURL: cloudSrv.URL, AdminToken: "token-12345678"},
+		Telegram: config.TelegramConfig{
+			APIID:         12345,
+			APIHash:       "api-hash-test",
+			BotToken:      "123456:bot-token-test",
+			StorageChatID: -1001234567890,
+		},
+		Server: config.ServerConfig{Listen: "0.0.0.0:8788"},
+	}
+	cfg.Normalize()
+
+	st, err := store.Open(filepath.Join(dir, "mirror.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	const entryID = "22222222-2222-2222-2222-222222222222"
+	media := newMockMedia()
+	videoBytes := []byte("0123456789ABCDEF-LAN-VIDEO")
+	media.files[2001] = videoBytes
+	size := int64(len(videoBytes))
+	mimeType := "video/mp4"
+	chatStr := "-1001234567890"
+	msgStr := "2001"
+	if err := st.ApplySyncBatch(context.Background(), []store.Entry{{
+		ID:                entryID,
+		Kind:              "file",
+		Name:              "movie.mp4",
+		Mime:              &mimeType,
+		Size:              &size,
+		TelegramChatID:    &chatStr,
+		TelegramMessageID: &msgStr,
+		Tags:              []string{},
+		StorageMode:       "mtproto",
+		SyncSeq:           1,
+		CreatedAt:         "2026-12-29T00:00:00Z",
+	}}, 1, "", 1, "2026-12-29T00:00:00Z"); err != nil {
+		t.Fatal(err)
+	}
+
+	cl := cloud.New(cfg.Cloud.BaseURL, cfg.Cloud.AdminToken)
+	sy := syncer.New(cl, st, 100)
+	srv := NewServer(cfg, st, cl, sy, media, Options{
+		DesktopApp:    true,
+		InternalToken: "desktop-internal-secret",
+	})
+	extHandler := srv.HandlerWithMode(ModeExternal)
+	intHandler := srv.HandlerWithMode(ModeInternal)
+
+	// 1. Without web_ui_password: loopback remains passwordless, while non-loopback LAN is fail-closed.
+	loopEntries := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8788/api/entries", nil)
+	loopEntries.RemoteAddr = "127.0.0.1:50001"
+	loopW := httptest.NewRecorder()
+	extHandler.ServeHTTP(loopW, loopEntries)
+	if loopW.Code != http.StatusOK {
+		t.Fatalf("expected loopback passwordless GET /api/entries -> 200, got %d", loopW.Code)
+	}
+
+	lanCfgReq := httptest.NewRequest(http.MethodGet, "http://192.168.1.10:8788/api/config", nil)
+	lanCfgReq.RemoteAddr = "192.168.1.60:51000"
+	lanCfgW := httptest.NewRecorder()
+	extHandler.ServeHTTP(lanCfgW, lanCfgReq)
+	if lanCfgW.Code != http.StatusOK {
+		t.Fatalf("expected LAN bootstrap GET /api/config -> 200, got %d", lanCfgW.Code)
+	}
+	var lanBootstrap map[string]any
+	_ = json.Unmarshal(lanCfgW.Body.Bytes(), &lanBootstrap)
+	if lanBootstrap["lanPasswordMissing"] != true || lanBootstrap["cloudOrigin"] != nil {
+		t.Fatalf("expected minimal bootstrap config with lanPasswordMissing=true and no cloudOrigin leak, got %+v", lanBootstrap)
+	}
+
+	for _, blockedPath := range []string{"/api/entries", "/api/folders", "/stream/" + entryID + "/movie.mp4"} {
+		req := httptest.NewRequest(http.MethodGet, "http://192.168.1.10:8788"+blockedPath, nil)
+		req.RemoteAddr = "192.168.1.60:51000"
+		w := httptest.NewRecorder()
+		extHandler.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("expected non-loopback LAN %s -> 403 when web_ui_password unset, got %d (%s)", blockedPath, w.Code, w.Body.String())
+		}
+	}
+
+	// 2. Configure web_ui_password via internal loopback config API (<8 chars rejected, >=8 chars accepted & masked).
+	shortPatch := `{"server":{"web_ui_password":"short"}}`
+	shortReq := httptest.NewRequest(http.MethodPut, "/api/local/config", strings.NewReader(shortPatch))
+	shortReq.Header.Set("X-Desktop-Token", "desktop-internal-secret")
+	shortW := httptest.NewRecorder()
+	intHandler.ServeHTTP(shortW, shortReq)
+	if shortW.Code != http.StatusBadRequest || !strings.Contains(shortW.Body.String(), "web_ui_password") {
+		t.Fatalf("expected <8 char web_ui_password -> 400 web_ui_password error, got %d %s", shortW.Code, shortW.Body.String())
+	}
+
+	setPassPatch := `{"server":{"listen":"0.0.0.0:8788","web_ui_password":"lan-movie-pass-2026"}}`
+	setPassReq := httptest.NewRequest(http.MethodPut, "/api/local/config", strings.NewReader(setPassPatch))
+	setPassReq.Header.Set("X-Desktop-Token", "desktop-internal-secret")
+	setPassW := httptest.NewRecorder()
+	intHandler.ServeHTTP(setPassW, setPassReq)
+	if setPassW.Code != http.StatusOK {
+		t.Fatalf("PUT /api/local/config failed: %d %s", setPassW.Code, setPassW.Body.String())
+	}
+	if strings.Contains(setPassW.Body.String(), "lan-movie-pass-2026") || !strings.Contains(setPassW.Body.String(), `"has_web_ui_password":true`) {
+		t.Fatalf("expected has_web_ui_password=true without plaintext password leak, got %s", setPassW.Body.String())
+	}
+
+	// 3. Unauthenticated requests on ModeExternal now return 401 LOCAL_AUTH_REQUIRED; wrong password fails 401.
+	unauthEntries := httptest.NewRequest(http.MethodGet, "http://192.168.1.10:8788/api/entries", nil)
+	unauthEntries.RemoteAddr = "192.168.1.60:51000"
+	unauthW := httptest.NewRecorder()
+	extHandler.ServeHTTP(unauthW, unauthEntries)
+	if unauthW.Code != http.StatusUnauthorized {
+		t.Fatalf("expected unauthenticated LAN GET /api/entries -> 401, got %d", unauthW.Code)
+	}
+
+	badLogin := httptest.NewRequest(http.MethodPost, "http://192.168.1.10:8788/api/session", strings.NewReader(`{"token":"wrong-password-123"}`))
+	badLogin.RemoteAddr = "192.168.1.60:51000"
+	badLogin.Header.Set("Origin", "http://192.168.1.10:8788")
+	badLogin.Header.Set("Content-Type", "application/json")
+	badLoginW := httptest.NewRecorder()
+	extHandler.ServeHTTP(badLoginW, badLogin)
+	if badLoginW.Code != http.StatusUnauthorized || len(badLoginW.Result().Cookies()) != 0 {
+		t.Fatalf("expected bad login -> 401 with no cookies, got %d", badLoginW.Code)
+	}
+
+	// 4. Valid login from LAN client issues HttpOnly SameSite=Lax tcd_local_session cookie (Secure=false on HTTP).
+	goodLogin := httptest.NewRequest(http.MethodPost, "http://192.168.1.10:8788/api/session", strings.NewReader(`{"token":"lan-movie-pass-2026","remember":true}`))
+	goodLogin.RemoteAddr = "192.168.1.60:51000"
+	goodLogin.Header.Set("Origin", "http://192.168.1.10:8788")
+	goodLogin.Header.Set("Content-Type", "application/json")
+	goodLoginW := httptest.NewRecorder()
+	extHandler.ServeHTTP(goodLoginW, goodLogin)
+	if goodLoginW.Code != http.StatusOK {
+		t.Fatalf("expected good login -> 200, got %d (%s)", goodLoginW.Code, goodLoginW.Body.String())
+	}
+	var sessionCk *http.Cookie
+	for _, ck := range goodLoginW.Result().Cookies() {
+		if ck.Name == localSessionCookie {
+			sessionCk = ck
+		}
+	}
+	if sessionCk == nil || !sessionCk.HttpOnly || sessionCk.Secure || sessionCk.MaxAge != 30*24*3600 {
+		t.Fatalf("unexpected tcd_local_session cookie attributes: %+v", sessionCk)
+	}
+
+	// 5. Authenticated LAN client can browse entries, stream Range video via Cookie, and mint single-file ?st= URLs for external players.
+	authedCfgReq := httptest.NewRequest(http.MethodGet, "http://192.168.1.10:8788/api/config", nil)
+	authedCfgReq.RemoteAddr = "192.168.1.60:51000"
+	authedCfgReq.AddCookie(sessionCk)
+	authedCfgW := httptest.NewRecorder()
+	extHandler.ServeHTTP(authedCfgW, authedCfgReq)
+	var authedCfg map[string]any
+	_ = json.Unmarshal(authedCfgW.Body.Bytes(), &authedCfg)
+	if authedCfg["localStreamOrigin"] != "http://192.168.1.10:8788" || authedCfg["canManageLocalConfig"] != false {
+		t.Fatalf("expected LAN-aware localStreamOrigin & canManageLocalConfig=false, got %+v", authedCfg)
+	}
+
+	rangeStream := httptest.NewRequest(http.MethodGet, "http://192.168.1.10:8788/stream/"+entryID+"/movie.mp4", nil)
+	rangeStream.RemoteAddr = "192.168.1.60:51000"
+	rangeStream.Header.Set("Range", "bytes=0-9")
+	rangeStream.AddCookie(sessionCk)
+	rangeStreamW := httptest.NewRecorder()
+	extHandler.ServeHTTP(rangeStreamW, rangeStream)
+	if rangeStreamW.Code != http.StatusPartialContent || string(rangeStreamW.Body.Bytes()) != "0123456789" {
+		t.Fatalf("expected LAN Cookie Range stream 206 '0123456789', got %d %q", rangeStreamW.Code, rangeStreamW.Body.String())
+	}
+
+	// Mint single-file ?st= URL for external LAN player (e.g. VLC without cookies).
+	mintReq := httptest.NewRequest(http.MethodPost, "http://192.168.1.10:8788/api/local/stream-url", strings.NewReader(`{"id":"`+entryID+`"}`))
+	mintReq.RemoteAddr = "192.168.1.60:51000"
+	mintReq.Header.Set("Origin", "http://192.168.1.10:8788")
+	mintReq.AddCookie(sessionCk)
+	mintW := httptest.NewRecorder()
+	extHandler.ServeHTTP(mintW, mintReq)
+	if mintW.Code != http.StatusOK {
+		t.Fatalf("POST /api/local/stream-url failed: %d %s", mintW.Code, mintW.Body.String())
+	}
+	var minted struct {
+		URL string `json:"url"`
+	}
+	_ = json.Unmarshal(mintW.Body.Bytes(), &minted)
+	if !strings.HasPrefix(minted.URL, "http://192.168.1.10:8788/stream/"+entryID+"/") || !strings.Contains(minted.URL, "?st=") {
+		t.Fatalf("unexpected minted stream URL: %q", minted.URL)
+	}
+
+	vlcReq := httptest.NewRequest(http.MethodGet, minted.URL, nil)
+	vlcReq.RemoteAddr = "192.168.1.60:52000"
+	vlcReq.Header.Set("Range", "bytes=10-15")
+	vlcW := httptest.NewRecorder()
+	extHandler.ServeHTTP(vlcW, vlcReq)
+	if vlcW.Code != http.StatusPartialContent || string(vlcW.Body.Bytes()) != "ABCDEF" {
+		t.Fatalf("expected external player ?st= Range stream 206 'ABCDEF', got %d %q", vlcW.Code, vlcW.Body.String())
+	}
+
+	// Token is strictly scoped to entryID: reusing ?st= on another entry ID fails with 401.
+	stQuery := minted.URL[strings.Index(minted.URL, "?st="):]
+	otherEntryReq := httptest.NewRequest(http.MethodGet, "http://192.168.1.10:8788/stream/99999999-9999-9999-9999-999999999999/other.mp4"+stQuery, nil)
+	otherEntryReq.RemoteAddr = "192.168.1.60:52000"
+	otherW := httptest.NewRecorder()
+	extHandler.ServeHTTP(otherW, otherEntryReq)
+	if otherW.Code != http.StatusUnauthorized {
+		t.Fatalf("expected cross-entry ?st= reuse -> 401, got %d", otherW.Code)
+	}
+
+	// 6. Even authenticated LAN clients CANNOT read or mutate /api/local/config, /api/local/test-cloud, or /api/local/clear-cache.
+	for _, adminOnly := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/api/local/config"},
+		{http.MethodPut, "/api/local/config"},
+		{http.MethodPost, "/api/local/test-cloud"},
+		{http.MethodPost, "/api/local/clear-cache"},
+	} {
+		req := httptest.NewRequest(adminOnly.method, "http://192.168.1.10:8788"+adminOnly.path, strings.NewReader(`{}`))
+		req.RemoteAddr = "192.168.1.60:51000"
+		req.Header.Set("Origin", "http://192.168.1.10:8788")
+		req.AddCookie(sessionCk)
+		w := httptest.NewRecorder()
+		extHandler.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("expected non-loopback %s %s -> 403 even with valid session cookie, got %d", adminOnly.method, adminOnly.path, w.Code)
+		}
+	}
+
+	// 7. Rotating web_ui_password immediately invalidates all previously issued tcd_local_session cookies.
+	rotatePatch := `{"server":{"web_ui_password":"rotated-lan-pass-9999"}}`
+	rotateReq := httptest.NewRequest(http.MethodPut, "/api/local/config", strings.NewReader(rotatePatch))
+	rotateReq.Header.Set("X-Desktop-Token", "desktop-internal-secret")
+	rotateW := httptest.NewRecorder()
+	intHandler.ServeHTTP(rotateW, rotateReq)
+	if rotateW.Code != http.StatusOK {
+		t.Fatalf("password rotation PUT failed: %d", rotateW.Code)
+	}
+
+	staleReq := httptest.NewRequest(http.MethodGet, "http://192.168.1.10:8788/api/entries", nil)
+	staleReq.RemoteAddr = "192.168.1.60:51000"
+	staleReq.AddCookie(sessionCk)
+	staleW := httptest.NewRecorder()
+	extHandler.ServeHTTP(staleW, staleReq)
+	if staleW.Code != http.StatusUnauthorized {
+		t.Fatalf("expected rotated password to immediately invalidate old cookie (401), got %d", staleW.Code)
 	}
 }

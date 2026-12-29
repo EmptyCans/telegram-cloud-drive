@@ -60,6 +60,7 @@ type ServerConfig struct {
 	Listen             string `toml:"listen"`
 	EnableWebUI        *bool  `toml:"enable_web_ui"`
 	EnableWebDAV       *bool  `toml:"enable_webdav"`
+	WebUIPassword      string `toml:"web_ui_password"`
 	WebDAVUsername     string `toml:"webdav_username"`
 	WebDAVPassword     string `toml:"webdav_password"`
 	PreferCloudPreview bool   `toml:"prefer_cloud_preview"`
@@ -405,6 +406,9 @@ func (c *Config) ValidateServer() error {
 		return errors.New("server.listen 格式无效，请填写如 127.0.0.1:8788")
 	}
 	_ = host
+	if c.Server.WebUIPassword != "" && len(c.Server.WebUIPassword) < 8 {
+		return errors.New("server.web_ui_password 长度至少为 8 个字符（留空表示本机免密）")
+	}
 	return nil
 }
 

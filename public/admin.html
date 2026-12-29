@@ -8,8 +8,8 @@
   <title>云盘</title>
   <link rel="icon" type="image/svg+xml" href="/logo.svg">
   <link rel="stylesheet" href="/style.css?v=20261229-1">
-  <script type="importmap">{"imports":{"/drive-i18n.js":"/drive-i18n.js?v=20261229-1","/ui-feedback.js":"/ui-feedback.js?v=20261227-4","/entry-format.js":"/entry-format.js?v=20261226-33","/media-preview.js":"/media-preview.js?v=20261227-17","/media-covers.js":"/media-covers.js?v=20261229-1","/image-bed.js":"/image-bed.js?v=20261226-6","/uploads.js":"/uploads.js?v=20261229-1","/modules/admin-context.js":"/modules/admin-context.js?v=20261229-1","/modules/links.js":"/modules/links.js?v=20261228-2","/modules/tokens.js":"/modules/tokens.js?v=20261228-2","/modules/local-settings.js":"/modules/local-settings.js?v=20261229-1","/modules/transfer-queue.js":"/modules/transfer-queue.js?v=20261229-1","/modules/deep-link.js":"/modules/deep-link.js?v=20261229-1","/modules/entries.js":"/modules/entries.js?v=20261229-1"}}</script>
-  <link rel="modulepreload" href="/drive-i18n.js?v=20261229-1">
+  <script type="importmap">{"imports":{"/drive-i18n.js":"/drive-i18n.js?v=20261229-2","/ui-feedback.js":"/ui-feedback.js?v=20261227-4","/entry-format.js":"/entry-format.js?v=20261226-33","/media-preview.js":"/media-preview.js?v=20261227-17","/media-covers.js":"/media-covers.js?v=20261229-1","/image-bed.js":"/image-bed.js?v=20261226-6","/uploads.js":"/uploads.js?v=20261229-1","/modules/admin-context.js":"/modules/admin-context.js?v=20261229-2","/modules/links.js":"/modules/links.js?v=20261228-2","/modules/tokens.js":"/modules/tokens.js?v=20261228-2","/modules/local-settings.js":"/modules/local-settings.js?v=20261229-2","/modules/transfer-queue.js":"/modules/transfer-queue.js?v=20261229-1","/modules/deep-link.js":"/modules/deep-link.js?v=20261229-1","/modules/entries.js":"/modules/entries.js?v=20261229-1"}}</script>
+  <link rel="modulepreload" href="/drive-i18n.js?v=20261229-2">
   <link rel="modulepreload" href="/media-preview.js?v=20261227-17">
   <link rel="modulepreload" href="/media-types.js">
   <link rel="modulepreload" href="/media-covers.js?v=20261229-1">
@@ -19,14 +19,14 @@
   <link rel="modulepreload" href="/uploads.js?v=20261229-1">
   <link rel="modulepreload" href="/image-bed.js?v=20261226-6">
   <link rel="modulepreload" href="/ui-feedback.js?v=20261227-4">
-  <link rel="modulepreload" href="/modules/admin-context.js?v=20261229-1">
+  <link rel="modulepreload" href="/modules/admin-context.js?v=20261229-2">
   <link rel="modulepreload" href="/modules/links.js?v=20261228-2">
   <link rel="modulepreload" href="/modules/tokens.js?v=20261228-2">
-  <link rel="modulepreload" href="/modules/local-settings.js?v=20261229-1">
+  <link rel="modulepreload" href="/modules/local-settings.js?v=20261229-2">
   <link rel="modulepreload" href="/modules/transfer-queue.js?v=20261229-1">
   <link rel="modulepreload" href="/modules/deep-link.js?v=20261229-1">
   <link rel="modulepreload" href="/modules/entries.js?v=20261229-1">
-  <script type="module" src="/app.js?v=20261229-1"></script>
+  <script type="module" src="/app.js?v=20261229-2"></script>
 </head>
 <body class="admin-page">
   <header class="site-header">
@@ -691,6 +691,22 @@
                     </div>
                     <div class="settings-item-control settings-listen-control">
                       <input id="local-server-listen" name="server_listen" type="text" class="mono-input" placeholder="127.0.0.1:8788" autocomplete="off">
+                    </div>
+                  </div>
+                  <div class="settings-item is-stacked">
+                    <div class="settings-field">
+                      <label class="settings-label" for="local-webui-pass">外部 Web UI 访问口令</label>
+                      <div class="settings-secret-field">
+                        <input id="local-webui-pass" name="server_web_ui_password" type="password" placeholder="口令（至少 8 位；本机 127.0.0.1 留空免密）" autocomplete="new-password">
+                        <button type="button" class="dialog-secret-toggle" data-secret-toggle="server_web_ui_password" aria-label="显示密钥" title="显示密钥" aria-pressed="false"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/><path class="secret-eye-slash" d="m3 3 18 18"/></svg></button>
+                      </div>
+                      <p id="local-webui-pass-hint" class="settings-field-hint">监听 0.0.0.0 供手机或平板局域网访问时必须设置口令；未设置口令时将自动拦截非本机连接</p>
+                      <div id="local-webui-clear-row" class="settings-check-inline" hidden>
+                        <label class="dialog-inline-check">
+                          <input type="checkbox" name="server_clear_web_ui_password">
+                          <span>清除已保存的 Web UI 访问口令（恢复仅本机免密访问）</span>
+                        </label>
+                      </div>
                     </div>
                   </div>
                   <div class="settings-item is-stacked">

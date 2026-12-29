@@ -43,6 +43,8 @@ listen = "127.0.0.1:8788"
 enable_web_ui = true
 # 是否启用本地 WebDAV（/dav/）与外部播放器流媒体（/stream/）
 enable_webdav = true
+# 可选：外部浏览器 Web UI 访问口令（至少 8 位；监听 0.0.0.0 供局域网手机/平板访问时必须设置，本机 127.0.0.1 留空免密）
+web_ui_password = ""
 # 可选：为本地 WebDAV（/dav/）设置 Basic Auth 凭据；留空则本机免密访问
 webdav_username = ""
 webdav_password = ""

@@ -64,9 +64,13 @@ async function bootstrap() {
   }
   const sessionResp = sessionResult.status === "fulfilled" ? sessionResult.value : null;
   if (state.isLocalClient) {
-    if (sessionResp && sessionResp.status === 401) {
+    if (!sessionResp?.ok) {
       $("session-loading").hidden = true;
       $("login").hidden = false;
+      const errPayload = sessionResp ? await sessionResp.json().catch(() => ({})) : {};
+      if (errPayload?.code === "LAN_PASSWORD_REQUIRED" || state.config.lanPasswordMissing) {
+        ctx.notice(translate("检测到局域网非本机访问：请先在运行客户端的电脑上打开「设置 → 本地服务与桌面」设置外部 Web UI 访问口令。"), true);
+      }
       return;
     }
     state.authenticated = true;

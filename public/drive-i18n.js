@@ -760,6 +760,23 @@ const messages = new Map([
   ["已吊销全部已登录设备会话，请重新登录。",["All active sessions have been revoked. Please sign in again.","모든 기기의 로그인 세션이 취소되었습니다. 다시 로그인해 주세요.","すべてのログインセッションを無効化しました。再度ログインしてください。"]],
   ["服务暂不可用，请稍后重试",["Service is temporarily unavailable. Please try again shortly.","서비스를 일시적으로 사용할 수 없습니다. 잠시 후 다시 시도해 주세요.","サービスは一時的に利用できません。しばらくしてから再試行してください。"]],
   ["服务暂不可用，请稍后重试。",["Service is temporarily unavailable. Please try again shortly.","서비스를 일시적으로 사용할 수 없습니다. 잠시 후 다시 시도해 주세요.","サービスは一時的に利用できません。しばらくしてから再試行してください。"]],
+  ["外部 Web UI 访问口令",["External Web UI password","외부 Web UI 접근 비밀번호","外部 Web UI アクセスパスワード"]],
+  ["口令（至少 8 位；本机 127.0.0.1 留空免密）",["Password (8+ chars; leave blank for passwordless 127.0.0.1)","비밀번호 (8자 이상, 로컬 127.0.0.1은 비워두면 무비밀번호)","パスワード（8文字以上・ローカル 127.0.0.1 は空欄でパスワードなし）"]],
+  ["已设置访问口令（留空保持不变）",["Password configured (leave blank to keep current)","접근 비밀번호 설정됨 (유지하려면 비워두세요)","アクセスパスワード設定済み（変更しない場合は空欄）"]],
+  ["监听 0.0.0.0 供手机或平板局域网访问时必须设置口令；未设置口令时将自动拦截非本机连接",["Required when binding 0.0.0.0 for LAN phones or tablets; non-local connections are blocked automatically when unset","휴대폰·태블릿 LAN 접속용으로 0.0.0.0 바인딩 시 필수이며, 미설정 시 외부 접속이 자동 차단됩니다","スマホやタブレットからの LAN 接続用に 0.0.0.0 を指定する場合は必須です（未設定時はローカル以外の接続を自動遮断）"]],
+  ["当前监听地址对局域网开放，未设置访问口令时将自动拦截所有非本机 Web UI 访问",["This listen address is exposed to LAN; non-local Web UI connections will be blocked until a password is set","현재 수신 주소가 LAN에 열려 있어 비밀번호를 설정하기 전까지 외부 Web UI 접속이 자동 차단됩니다","現在の待受アドレスは LAN に公開されています。パスワード未設定時はローカル以外の Web UI 接続が自動遮断されます"]],
+  ["清除已保存的 Web UI 访问口令（恢复仅本机免密访问）",["Clear saved Web UI password (restore localhost-only passwordless access)","저장된 Web UI 비밀번호 지우기 (로컬 전용 무비밀번호 복원)","保存済みの Web UI パスワードを消去（ローカル限定のパスワードなしに戻す）"]],
+  ["外部 Web UI 访问口令至少 8 个字符（留空保持不变）",["External Web UI password must be at least 8 characters (or leave blank to keep current)","외부 Web UI 접근 비밀번호는 8자 이상이어야 합니다 (유지하려면 비워두세요)","外部 Web UI アクセスパスワードは 8 文字以上で入力してください（変更しない場合は空欄）"]],
+  ["本地访问验证",["Local client sign-in","로컬 클라이언트 인증","ローカルクライアント認証"]],
+  ["访问口令",["Access password","접근 비밀번호","アクセスパスワード"]],
+  ["输入外部 Web UI 访问口令",["Enter external Web UI password","외부 Web UI 접근 비밀번호 입력","外部 Web UI アクセスパスワードを入力"]],
+  ["口令由本机客户端「设置 → 本地服务与桌面」配置，至少 8 个字符。",["Configured under Settings → Local services & desktop on the host PC (at least 8 characters).","호스트 PC의 ‘설정 → 로컬 서비스 및 데스크톱’에서 설정한 비밀번호입니다 (8자 이상).","ホスト PC の「設定 → ローカルサービスとデスクトップ」で設定したパスワードです（8文字以上）。"]],
+  ["请输入外部 Web UI 访问口令",["Please enter the external Web UI password.","외부 Web UI 접근 비밀번호를 입력하세요.","外部 Web UI アクセスパスワードを入力してください。"]],
+  ["访问口令至少 8 个字符。",["The access password must be at least 8 characters.","접근 비밀번호는 8자 이상이어야 합니다.","アクセスパスワードは 8 文字以上必要です。"]],
+  ["外部 Web UI 访问口令错误",["Incorrect external Web UI password.","외부 Web UI 접근 비밀번호가 올바르지 않습니다.","外部 Web UI アクセスパスワードが正しくありません。"]],
+  ["检测到局域网非本机访问：请先在运行客户端的电脑上打开「设置 → 本地服务与桌面」设置外部 Web UI 访问口令。",["LAN access blocked: set an External Web UI password under Settings → Local services & desktop on the host computer first.","LAN 외부 접속 차단됨: 먼저 클라이언트가 실행 중인 PC의 ‘설정 → 로컬 서비스 및 데스크톱’에서 외부 Web UI 비밀번호를 설정하세요.","LAN からのアクセスは制限されています：先にクライアントを実行中の PC で「設定 → ローカルサービスとデスクトップ」から外部 Web UI パスワードを設定してください。"]],
+  ["出于安全考虑，仅允许在运行客户端的本机修改客户端配置。",["For security, client settings can only be modified on the host computer.","보안을 위해 클라이언트 설정은 호스트 컴퓨터에서만 변경할 수 있습니다.","セキュリティのため、クライアント設定は実行中のホスト PC からのみ変更できます。"]],
+  ["已复制临时流媒体地址（6 小时内有效）",["Temporary stream URL copied (valid for 6 hours)","임시 스트리밍 주소를 복사했습니다 (6시간 유효)","一時ストリーミング URL をコピーしました（6時間有効）"]],
 ]);
 
 function preferredLanguage() {
