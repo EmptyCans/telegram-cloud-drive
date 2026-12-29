@@ -59,6 +59,7 @@ type Manager struct {
 	opMu    sync.Mutex
 	baseCtx context.Context
 	cancel  context.CancelFunc
+	bgWg    sync.WaitGroup
 
 	mu                 sync.RWMutex
 	closed             bool
@@ -173,7 +174,72 @@ func (m *Manager) Start(ctx context.Context) error {
 	}
 
 	m.emitStateChange()
+	m.startProxyWatcher()
 	return nil
+}
+
+func isAutoProxyConfig(raw string) bool {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	return v == "" || v == "auto"
+}
+
+func (m *Manager) startProxyWatcher() {
+	m.mu.RLock()
+	bctx := m.baseCtx
+	m.mu.RUnlock()
+	if bctx == nil {
+		return
+	}
+	m.bgWg.Add(1)
+	go func() {
+		defer m.bgWg.Done()
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-bctx.Done():
+				return
+			case <-ticker.C:
+				m.mu.RLock()
+				if m.closed || m.cfg == nil || !isAutoProxyConfig(m.cfg.Proxy.URL) {
+					m.mu.RUnlock()
+					continue
+				}
+				rawProxy := m.cfg.Proxy.URL
+				prevEff := m.lastEffectiveProxy
+				cloudUsesProxy := m.cfg.Proxy.CloudProxyEnabled() && m.cfg.CloudConfigured()
+				tgConfigured := m.cfg.TelegramConfigured() && !m.opts.CloudOnly
+				cfgCopy := m.cfg.Clone()
+				m.mu.RUnlock()
+
+				curEff, src := tg.ResolveProxyURL(rawProxy)
+				if curEff == prevEff {
+					continue
+				}
+				m.opMu.Lock()
+				m.mu.Lock()
+				if m.closed || m.cfg == nil || !isAutoProxyConfig(m.cfg.Proxy.URL) || m.lastEffectiveProxy != prevEff {
+					m.mu.Unlock()
+					m.opMu.Unlock()
+					continue
+				}
+				m.lastEffectiveProxy = curEff
+				m.mu.Unlock()
+
+				log.Printf("[runtime] 检测到系统代理变更: %q -> %q (%s)，正在热切换连接...", prevEff, curEff, src)
+				if cloudUsesProxy {
+					m.rebuildCloudAndSync(cfgCopy, false)
+				}
+				if tgConfigured {
+					_ = m.restartMTProto(false)
+				} else {
+					m.pushRuntimeToWebServer()
+				}
+				m.opMu.Unlock()
+				m.emitStateChange()
+			}
+		}
+	}()
 }
 
 func (m *Manager) Close() error {
@@ -193,6 +259,8 @@ func (m *Manager) closeResourcesLocked() {
 	}
 	syncCancel := m.syncCancel
 	m.syncCancel = nil
+	oldCloud := m.cloud
+	m.cloud = nil
 	eng := m.engine
 	m.engine = nil
 	m.media = nil
@@ -231,6 +299,10 @@ func (m *Manager) closeResourcesLocked() {
 	if eng != nil {
 		_ = eng.Close()
 	}
+	if oldCloud != nil {
+		oldCloud.Close()
+	}
+	m.bgWg.Wait()
 	if st != nil {
 		_ = st.Close()
 	}
@@ -468,10 +540,17 @@ func (m *Manager) reconcileExternalServer(strict bool) error {
 }
 
 func resolveCloudProxy(cfg *config.Config) string {
+	if cfg == nil {
+		return ""
+	}
+	return resolveCloudProxyForURL(cfg, cfg.Cloud.BaseURL)
+}
+
+func resolveCloudProxyForURL(cfg *config.Config, targetURL string) string {
 	if cfg == nil || !cfg.Proxy.CloudProxyEnabled() {
 		return ""
 	}
-	eff, _ := tg.ResolveProxyURL(cfg.Proxy.URL)
+	eff, _ := tg.ResolveProxyURLForTarget(cfg.Proxy.URL, targetURL)
 	return eff
 }
 
@@ -479,12 +558,20 @@ func (m *Manager) rebuildCloudAndSync(cfg *config.Config, resetMirror bool) {
 	m.mu.Lock()
 	oldCancel := m.syncCancel
 	oldSyncer := m.syncer
+	oldCloud := m.cloud
 	m.syncCancel = nil
 	baseCtx := m.baseCtx
+	closed := m.closed
 	m.mu.Unlock()
 
 	if oldCancel != nil {
 		oldCancel()
+	}
+	if oldCloud != nil {
+		oldCloud.Close()
+	}
+	if closed || baseCtx == nil {
+		return
 	}
 
 	if resetMirror && m.store != nil {
@@ -514,7 +601,9 @@ func (m *Manager) rebuildCloudAndSync(cfg *config.Config, resetMirror bool) {
 	m.syncCancel = syncCancel
 	m.mu.Unlock()
 
+	m.bgWg.Add(1)
 	go func() {
+		defer m.bgWg.Done()
 		res, err := sy.SyncOnce(syncCtx)
 		if err != nil {
 			if syncCtx.Err() == nil {
@@ -692,7 +781,9 @@ func (m *Manager) startMTProtoAttempt(clearSession bool, resetAttempt bool) chan
 	m.pushRuntimeToWebServer()
 
 	doneCh := make(chan error, 1)
+	m.bgWg.Add(1)
 	go func() {
+		defer m.bgWg.Done()
 		err := eng.Start(baseCtx)
 		m.mu.Lock()
 		stale := m.closed || m.tgGen != gen
@@ -761,18 +852,9 @@ func (m *Manager) UpdateConfig(ctx context.Context, next *config.Config) (webui.
 		}
 	}
 
-	if err := updated.Save(); err != nil {
-		return m.RuntimeStatus(), fmt.Errorf("保存配置文件失败: %w", err)
-	}
-
-	newEffProxy, _ := tg.ResolveProxyURL(updated.Proxy.URL)
-	baseURLChanged := old.Cloud.BaseURL != "" && old.Cloud.BaseURL != updated.Cloud.BaseURL
-	cloudProxyChanged := old.Proxy.URL != updated.Proxy.URL || old.Proxy.CloudProxyEnabled() != updated.Proxy.CloudProxyEnabled()
-	cloudChanged := old.Cloud != updated.Cloud || cloudProxyChanged
-	syncChanged := cloudChanged || old.Sync != updated.Sync
 	clearSession := old.Telegram.BotToken != updated.Telegram.BotToken ||
-		(old.Telegram.APIID != 0 && old.Telegram.APIID != updated.Telegram.APIID) ||
-		(old.Telegram.APIHash != "" && old.Telegram.APIHash != updated.Telegram.APIHash)
+		old.Telegram.APIID != updated.Telegram.APIID ||
+		old.Telegram.APIHash != updated.Telegram.APIHash
 	externalChanged := old.Server.Listen != updated.Server.Listen ||
 		old.Server.WebUIEnabled() != updated.Server.WebUIEnabled() ||
 		old.Server.WebDAVEnabled() != updated.Server.WebDAVEnabled()
@@ -785,6 +867,37 @@ func (m *Manager) UpdateConfig(ctx context.Context, next *config.Config) (webui.
 	extCurrentlyListening := m.extListening
 	m.mu.Unlock()
 
+	wantExternal := updated.Server.WebUIEnabled() || updated.Server.WebDAVEnabled()
+	if externalChanged || (wantExternal && !extCurrentlyListening) {
+		if err := m.reconcileExternalServer(true); err != nil {
+			// Roll back in-memory config and restore previous external listener before touching disk.
+			m.mu.Lock()
+			m.cfg = old.Clone()
+			m.mu.Unlock()
+			_ = m.reconcileExternalServer(false)
+			m.pushRuntimeToWebServer()
+			m.emitStateChange()
+			return m.RuntimeStatus(), err
+		}
+	}
+
+	if err := updated.Save(); err != nil {
+		m.mu.Lock()
+		m.cfg = old.Clone()
+		m.mu.Unlock()
+		if externalChanged {
+			_ = m.reconcileExternalServer(false)
+		}
+		m.pushRuntimeToWebServer()
+		m.emitStateChange()
+		return m.RuntimeStatus(), fmt.Errorf("保存配置文件失败: %w", err)
+	}
+
+	newEffProxy, _ := tg.ResolveProxyURL(updated.Proxy.URL)
+	baseURLChanged := old.Cloud.BaseURL != "" && old.Cloud.BaseURL != updated.Cloud.BaseURL
+	cloudProxyChanged := old.Proxy.URL != updated.Proxy.URL || old.Proxy.CloudProxyEnabled() != updated.Proxy.CloudProxyEnabled()
+	cloudChanged := old.Cloud != updated.Cloud || cloudProxyChanged
+	syncChanged := cloudChanged || old.Sync != updated.Sync
 	if !cloudProxyChanged && updated.Proxy.CloudProxyEnabled() && newEffProxy != prevEffProxy {
 		syncChanged = true
 	}
@@ -805,14 +918,6 @@ func (m *Manager) UpdateConfig(ctx context.Context, next *config.Config) (webui.
 	}
 
 	m.pushRuntimeToWebServer()
-
-	wantExternal := updated.Server.WebUIEnabled() || updated.Server.WebDAVEnabled()
-	if externalChanged || (wantExternal && !extCurrentlyListening) {
-		if err := m.reconcileExternalServer(true); err != nil {
-			m.emitStateChange()
-			return m.RuntimeStatus(), err
-		}
-	}
 
 	// Give fast MTProto connects/errors a short window so immediate feedback appears in the UI.
 	if tgDone != nil {
@@ -855,7 +960,7 @@ func (m *Manager) TriggerSync(ctx context.Context, full bool) (syncer.Result, er
 }
 
 func (m *Manager) TestCloud(ctx context.Context, baseURL, adminToken string) (*webui.TestCloudResult, error) {
-	cl := cloud.NewWithProxy(baseURL, adminToken, resolveCloudProxy(m.Config()))
+	cl := cloud.NewWithProxy(baseURL, adminToken, resolveCloudProxyForURL(m.Config(), baseURL))
 	if err := cl.CheckSession(ctx); err != nil {
 		return nil, err
 	}

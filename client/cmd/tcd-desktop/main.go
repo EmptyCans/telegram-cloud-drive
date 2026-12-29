@@ -108,6 +108,8 @@ func main() {
 				tip += " · MTProto 已就绪"
 			} else if snap.RuntimeStatus.MTProtoState == "connecting" {
 				tip += " · MTProto 连接中"
+			} else if snap.RuntimeStatus.MTProtoState == "error" {
+				tip += " · MTProto 连接异常"
 			} else if !snap.Config.CloudConfigured() {
 				tip += " · 待配置"
 			}
@@ -195,14 +197,6 @@ func main() {
 		return
 	}
 
-	if err := sysopen.WriteIPCFile(mgr.Config().DataDir, sysopen.IPCInfo{
-		PID:    os.Getpid(),
-		Origin: mgr.InternalOrigin(),
-		Token:  mgr.InternalToken(),
-	}); err != nil {
-		log.Printf("[desktop] 写入进程通信文件失败: %v", err)
-	}
-
 	startHidden := (*minimized || mgr.Config().Desktop.StartMinimized) && initialDeepLink == nil
 	entryURL := mgr.DesktopEntryURL()
 	if initialDeepLink != nil {
@@ -271,6 +265,15 @@ func main() {
 		quitting.Store(true)
 		go app.Quit()
 	})
+
+	// Publish IPC endpoint only AFTER window and focus hooks are fully registered.
+	if err := sysopen.WriteIPCFile(mgr.Config().DataDir, sysopen.IPCInfo{
+		PID:    os.Getpid(),
+		Origin: mgr.InternalOrigin(),
+		Token:  mgr.InternalToken(),
+	}); err != nil {
+		log.Printf("[desktop] 写入进程通信文件失败: %v", err)
+	}
 
 	// Build native system tray & menu
 	tray = app.SystemTray.New()
@@ -382,22 +385,86 @@ func displayAddr(listen string) string {
 	return listen
 }
 
+const maxDesktopLogBytes = 5 * 1024 * 1024
+
+type rotatingLogFile struct {
+	mu      sync.Mutex
+	path    string
+	maxSize int64
+	file    *os.File
+	size    int64
+}
+
+func newRotatingLogFile(logPath string, maxSize int64) (*rotatingLogFile, error) {
+	r := &rotatingLogFile{path: logPath, maxSize: maxSize}
+	if info, err := os.Stat(logPath); err == nil && info.Size() >= maxSize {
+		_ = os.Remove(logPath + ".1")
+		_ = os.Rename(logPath, logPath+".1")
+	}
+	if err := r.openLocked(); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+func (r *rotatingLogFile) openLocked() error {
+	f, err := os.OpenFile(r.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	var sz int64
+	if info, serr := f.Stat(); serr == nil {
+		sz = info.Size()
+	}
+	r.file = f
+	r.size = sz
+	return nil
+}
+
+func (r *rotatingLogFile) Write(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.file == nil {
+		return 0, os.ErrClosed
+	}
+	if r.maxSize > 0 && r.size+int64(len(p)) > r.maxSize {
+		_ = r.file.Close()
+		r.file = nil
+		_ = os.Remove(r.path + ".1")
+		_ = os.Rename(r.path, r.path+".1")
+		if err := r.openLocked(); err != nil {
+			return 0, err
+		}
+	}
+	n, err := r.file.Write(p)
+	r.size += int64(n)
+	return n, err
+}
+
+func (r *rotatingLogFile) Close() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.file == nil {
+		return nil
+	}
+	err := r.file.Close()
+	r.file = nil
+	return err
+}
+
 func setupLogging(dataDir string) io.Closer {
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		return nopCloser{}
 	}
 	logPath := filepath.Join(dataDir, "desktop.log")
-	if info, err := os.Stat(logPath); err == nil && info.Size() > 5*1024*1024 {
-		_ = os.Remove(logPath)
-	}
-	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	rf, err := newRotatingLogFile(logPath, maxDesktopLogBytes)
 	if err != nil {
 		return nopCloser{}
 	}
-	log.SetOutput(bestEffortMultiWriter{file: f, stderr: os.Stderr})
+	log.SetOutput(bestEffortMultiWriter{file: rf, stderr: os.Stderr})
 	log.SetFlags(log.LstdFlags)
 	log.Printf("[desktop] Telegram Cloud Drive 桌面客户端启动")
-	return f
+	return rf
 }
 
 // bestEffortMultiWriter always writes to the log file even when stderr is

@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/innboom/telegram-cloud-drive/client/internal/config"
@@ -262,7 +263,18 @@ func openCacheStats(cfg *config.Config) (int, int64) {
 	return count, total
 }
 
+var openCachePruneMu sync.Mutex
+
+type openFlightCall struct {
+	done   chan struct{}
+	path   string
+	cached bool
+	err    error
+}
+
 func clearOpenCache(cfg *config.Config) {
+	openCachePruneMu.Lock()
+	defer openCachePruneMu.Unlock()
 	root := openCacheRoot(cfg)
 	if root == "" {
 		return
@@ -280,6 +292,8 @@ func pruneOpenCache(root, keepDir string, maxBytes int64) {
 	if root == "" || maxBytes <= 0 {
 		return
 	}
+	openCachePruneMu.Lock()
+	defer openCachePruneMu.Unlock()
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return
@@ -392,6 +406,22 @@ func (s *Server) handleOpenEntry(mode HandlerMode) http.HandlerFunc {
 			}
 
 			if playerExe != "" {
+				// Validate stream backend readiness before launching external player so users
+				// never get a broken player window when MTProto is disconnected or msgID is missing.
+				_, msgID := resolveEntryChatMsg(snap.cfg, entry)
+				canCloudFallback := entry.StorageMode == "direct" && snap.cloud != nil && entry.FileSize() <= 20*miBBytes
+				if snap.media == nil && !canCloudFallback {
+					snap = s.waitForMTProtoReady(r.Context(), snap)
+				}
+				if snap.media == nil && !canCloudFallback {
+					writeErr(w, http.StatusServiceUnavailable, "未启用或正在重连 Telegram MTProto 引擎，请稍后重试")
+					return
+				}
+				if !canCloudFallback && msgID <= 0 {
+					writeErr(w, http.StatusUnprocessableEntity, "文件缺少 Telegram 消息标识，无法流式播放")
+					return
+				}
+
 				origin := ""
 				if s.internalOriginFn != nil {
 					origin = strings.TrimRight(strings.TrimSpace(s.internalOriginFn()), "/")
@@ -447,6 +477,36 @@ func (s *Server) handleOpenEntry(mode HandlerMode) http.HandlerFunc {
 }
 
 func (s *Server) materializeEntryForOpen(ctx context.Context, snap runtimeSnapshot, entry *store.Entry) (string, bool, error) {
+	flightKey := fmt.Sprintf("%s_%d", entry.ID, entry.SyncSeq)
+	s.openFlightMu.Lock()
+	if s.openFlights == nil {
+		s.openFlights = make(map[string]*openFlightCall)
+	}
+	if existing, ok := s.openFlights[flightKey]; ok {
+		s.openFlightMu.Unlock()
+		select {
+		case <-existing.done:
+			return existing.path, true, existing.err
+		case <-ctx.Done():
+			return "", false, ctx.Err()
+		}
+	}
+	call := &openFlightCall{done: make(chan struct{})}
+	s.openFlights[flightKey] = call
+	s.openFlightMu.Unlock()
+
+	defer func() {
+		s.openFlightMu.Lock()
+		delete(s.openFlights, flightKey)
+		s.openFlightMu.Unlock()
+		close(call.done)
+	}()
+
+	call.path, call.cached, call.err = s.materializeEntryForOpenOnce(ctx, snap, entry)
+	return call.path, call.cached, call.err
+}
+
+func (s *Server) materializeEntryForOpenOnce(ctx context.Context, snap runtimeSnapshot, entry *store.Entry) (string, bool, error) {
 	root := openCacheRoot(snap.cfg)
 	if root == "" {
 		root = filepath.Join(os.TempDir(), "tcd-open-cache")

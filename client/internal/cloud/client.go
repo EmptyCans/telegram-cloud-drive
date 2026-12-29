@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -158,6 +159,7 @@ func buildTransport(baseURL, proxyURL string) *http.Transport {
 	}
 	u, err := url.Parse(p)
 	if err != nil {
+		log.Printf("[cloud] 代理地址 %q 解析失败，已回退直连: %v", p, err)
 		tr.Proxy = nil
 		return tr
 	}
@@ -175,11 +177,21 @@ func buildTransport(baseURL, proxyURL string) *http.Transport {
 					return d.Dial(network, addr)
 				}
 			}
+		} else {
+			log.Printf("[cloud] SOCKS5 代理 %q 初始化失败，已回退直连: %v", p, err)
+			tr.Proxy = nil
 		}
 	default:
+		log.Printf("[cloud] 不支持的代理协议 %q，已回退直连", u.Scheme)
 		tr.Proxy = nil
 	}
 	return tr
+}
+
+func (c *Client) Close() {
+	if c != nil && c.transport != nil {
+		c.transport.CloseIdleConnections()
+	}
 }
 
 func (c *Client) BaseURL() string {

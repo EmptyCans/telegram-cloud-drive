@@ -3,6 +3,7 @@ package tg
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"fmt"
 	"net"
@@ -36,6 +37,96 @@ func ResolveProxyURL(configured string) (resolved string, source string) {
 	default:
 		return normalizeProxyURL(v), "config"
 	}
+}
+
+// ResolveProxyURLForTarget resolves the proxy URL and honors NO_PROXY / Windows ProxyOverride
+// bypass lists when using automatic (environment or OS system) proxy detection.
+func ResolveProxyURLForTarget(configured, targetURL string) (resolved string, source string) {
+	resolved, source = ResolveProxyURL(configured)
+	if resolved == "" || source == "config" || source == "direct" {
+		return resolved, source
+	}
+	u, err := url.Parse(strings.TrimSpace(targetURL))
+	if err != nil || u.Hostname() == "" {
+		return resolved, source
+	}
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	for _, envKey := range []string{"NO_PROXY", "no_proxy"} {
+		if raw := strings.TrimSpace(os.Getenv(envKey)); raw != "" && matchProxyBypassList(host, port, raw, ",") {
+			return "", "bypass"
+		}
+	}
+	if source == "system" {
+		if override := strings.TrimSpace(detectOSSystemProxyBypass()); override != "" && matchProxyBypassList(host, port, override, ";") {
+			return "", "bypass"
+		}
+	}
+	return resolved, source
+}
+
+func matchProxyBypassList(host, port, rawList, sep string) bool {
+	for _, token := range strings.Split(rawList, sep) {
+		pat := strings.ToLower(strings.TrimSpace(token))
+		if pat == "" {
+			continue
+		}
+		if pat == "*" {
+			return true
+		}
+		if pat == "<local>" {
+			if !strings.Contains(host, ".") || host == "localhost" {
+				return true
+			}
+			if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+				return true
+			}
+			continue
+		}
+		if h, p, err := net.SplitHostPort(pat); err == nil && h != "" {
+			if port != "" && p != port {
+				continue
+			}
+			pat = strings.Trim(h, "[]")
+		} else {
+			pat = strings.Trim(pat, "[]")
+		}
+		if strings.Contains(pat, "*") {
+			if wildcardMatchHost(pat, host) {
+				return true
+			}
+			continue
+		}
+		if strings.HasPrefix(pat, ".") {
+			if host == pat[1:] || strings.HasSuffix(host, pat) {
+				return true
+			}
+			continue
+		}
+		if host == pat || strings.HasSuffix(host, "."+pat) {
+			return true
+		}
+	}
+	return false
+}
+
+func wildcardMatchHost(pattern, s string) bool {
+	parts := strings.Split(pattern, "*")
+	if len(parts) == 1 {
+		return pattern == s
+	}
+	if !strings.HasPrefix(s, parts[0]) {
+		return false
+	}
+	s = s[len(parts[0]):]
+	for i := 1; i < len(parts)-1; i++ {
+		idx := strings.Index(s, parts[i])
+		if idx < 0 {
+			return false
+		}
+		s = s[idx+len(parts[i]):]
+	}
+	return strings.HasSuffix(s, parts[len(parts)-1])
 }
 
 func normalizeProxyURL(raw string) string {
@@ -133,10 +224,20 @@ func BuildDialer(rawURL string) (dcs.DialFunc, error) {
 		}, nil
 
 	case "http", "https":
-		proxyAddr := u.Host
-		if proxyAddr == "" {
+		isTLS := strings.EqualFold(u.Scheme, "https")
+		proxyHost := u.Hostname()
+		if proxyHost == "" {
 			return nil, fmt.Errorf("proxy URL %q missing host", rawURL)
 		}
+		proxyPort := u.Port()
+		if proxyPort == "" {
+			if isTLS {
+				proxyPort = "443"
+			} else {
+				proxyPort = "80"
+			}
+		}
+		proxyAddr := net.JoinHostPort(proxyHost, proxyPort)
 		var proxyAuth string
 		if u.User != nil {
 			pwd, _ := u.User.Password()
@@ -144,9 +245,21 @@ func BuildDialer(rawURL string) (dcs.DialFunc, error) {
 			proxyAuth = "Basic " + creds
 		}
 		return func(ctx context.Context, network, addr string) (net.Conn, error) {
-			conn, err := baseDialer.DialContext(ctx, "tcp", proxyAddr)
+			rawConn, err := baseDialer.DialContext(ctx, "tcp", proxyAddr)
 			if err != nil {
-				return nil, fmt.Errorf("dial http proxy %s: %w", proxyAddr, err)
+				return nil, fmt.Errorf("dial %s proxy %s: %w", u.Scheme, proxyAddr, err)
+			}
+			conn := rawConn
+			if isTLS {
+				tlsConn := tls.Client(rawConn, &tls.Config{
+					ServerName: proxyHost,
+					MinVersion: tls.VersionTLS12,
+				})
+				if err := tlsConn.HandshakeContext(ctx); err != nil {
+					_ = rawConn.Close()
+					return nil, fmt.Errorf("tls handshake with https proxy %s: %w", proxyAddr, err)
+				}
+				conn = tlsConn
 			}
 			if dl, ok := ctx.Deadline(); ok {
 				_ = conn.SetDeadline(dl)

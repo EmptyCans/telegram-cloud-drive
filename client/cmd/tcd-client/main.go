@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -14,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/innboom/telegram-cloud-drive/client/internal/cloud"
@@ -51,7 +54,7 @@ func run(args []string) error {
 		return nil
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	if cmd == "serve" {
@@ -366,6 +369,18 @@ func runUpload(ctx context.Context, cfg *config.Config, st *store.Store, args []
 		}
 	}
 
+	// Preflight duplicate check BEFORE uploading gigabytes to MTProto when neither --overwrite nor --auto-rename is enabled.
+	fullDestPath := path.Join(targetDir, targetName)
+	if !*overwrite && !*autoRename {
+		if existing, rerr := st.ResolvePath(ctx, fullDestPath); rerr == nil && existing.Exists {
+			return fmt.Errorf("远端已存在同名项目 %s（如需覆盖请加 --overwrite，或加 --auto-rename 自动重命名）", fullDestPath)
+		}
+	} else if *overwrite {
+		if existing, rerr := st.ResolvePath(ctx, fullDestPath); rerr == nil && existing.Exists && existing.Entry.Kind == "folder" {
+			return fmt.Errorf("远端目标 %s 是目录，不能用文件覆盖目录", fullDestPath)
+		}
+	}
+
 	parentID, err := ensureRemoteFolderPath(ctx, cl, st, sy, targetDir)
 	if err != nil {
 		return err
@@ -437,25 +452,20 @@ func runUpload(ctx context.Context, cfg *config.Config, st *store.Store, args []
 		return fmt.Errorf("云端登记失败（已尝试回滚频道消息）: %w", err)
 	}
 
-	// Best-effort cleanup of overwritten messages via MTProto.
+	_, _ = sy.SyncOnce(ctx)
+
+	// Reclaim replaced messages safely after filtering any active WebDAV COPY references.
 	if len(regResp.Replaced) > 0 {
-		byChat := make(map[int64][]int)
-		for _, old := range regResp.Replaced {
-			if old.TelegramChatID == nil || old.TelegramMessageID == nil {
-				continue
+		candidates, excludedIDs := cloud.ReplacedTelegramRefs(regResp.Replaced, cfg.Telegram.StorageChatID)
+		if batches, ferr := st.FilterUnsharedTelegramRefs(ctx, candidates, excludedIDs, cfg.Telegram.StorageChatID); ferr == nil {
+			for cid, mids := range batches {
+				if cid != 0 && len(mids) > 0 {
+					_ = engine.DeleteMessages(ctx, cid, mids)
+				}
 			}
-			cid, err1 := strconv.ParseInt(*old.TelegramChatID, 10, 64)
-			mid, err2 := strconv.Atoi(*old.TelegramMessageID)
-			if err1 == nil && err2 == nil && mid > 0 {
-				byChat[cid] = append(byChat[cid], mid)
-			}
-		}
-		for cid, mids := range byChat {
-			_ = engine.DeleteMessages(ctx, cid, mids)
 		}
 	}
 
-	_, _ = sy.SyncOnce(ctx)
 	fmt.Printf("上传并登记成功！id=%s msg=%d sha256=%s 耗时=%s\n",
 		regResp.ID, upRes.MessageID, upRes.SHA256[:12], time.Since(start).Round(time.Millisecond))
 	return nil
@@ -534,11 +544,25 @@ func runDownload(ctx context.Context, cfg *config.Config, st *store.Store, args 
 	}
 	defer stream.Close()
 
-	out, err := os.Create(outPath)
+	outDir := filepath.Dir(outPath)
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return err
+	}
+	tmpOut, err := os.CreateTemp(outDir, ".tcd-dl-*.part")
 	if err != nil {
 		return err
 	}
-	defer out.Close()
+	tmpPath := tmpOut.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tmpOut.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	hasher := sha256.New()
+	expectedSHA256 := extractExpectedSHA256(entry.StorageMeta)
 
 	fmt.Printf("开始下载: %s (%s) -> %s\n", entry.Name, formatBytes(totalSize), outPath)
 	start := time.Now()
@@ -548,9 +572,10 @@ func runDownload(ctx context.Context, cfg *config.Config, st *store.Store, args 
 	for {
 		n, rerr := stream.Read(buf)
 		if n > 0 {
-			if _, werr := out.Write(buf[:n]); werr != nil {
+			if _, werr := tmpOut.Write(buf[:n]); werr != nil {
 				return werr
 			}
+			_, _ = hasher.Write(buf[:n])
 			written += int64(n)
 			if time.Since(lastPrint) >= 400*time.Millisecond || written >= totalSize {
 				lastPrint = time.Now()
@@ -569,8 +594,43 @@ func runDownload(ctx context.Context, cfg *config.Config, st *store.Store, args 
 			return rerr
 		}
 	}
-	fmt.Printf("\n下载完成: %s (%s, 耗时 %s)\n", outPath, formatBytes(written), time.Since(start).Round(time.Millisecond))
+	fmt.Println()
+	if totalSize > 0 && written != totalSize {
+		return fmt.Errorf("下载文件大小不完整: 实际 %d 字节，期望 %d 字节", written, totalSize)
+	}
+	actualSHA256 := hex.EncodeToString(hasher.Sum(nil))
+	if expectedSHA256 != "" && !strings.EqualFold(actualSHA256, expectedSHA256) {
+		return fmt.Errorf("SHA-256 完整性校验失败: 实际 %s，期望 %s", actualSHA256, expectedSHA256)
+	}
+	if err := tmpOut.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, outPath); err != nil {
+		_ = os.Remove(outPath)
+		if rerr := os.Rename(tmpPath, outPath); rerr != nil {
+			return rerr
+		}
+	}
+	committed = true
+	fmt.Printf("下载完成: %s (%s, sha256=%s, 耗时 %s)\n", outPath, formatBytes(written), actualSHA256[:12], time.Since(start).Round(time.Millisecond))
 	return nil
+}
+
+func extractExpectedSHA256(meta json.RawMessage) string {
+	if len(meta) == 0 {
+		return ""
+	}
+	var parsed struct {
+		SHA256 string `json:"sha256"`
+	}
+	if err := json.Unmarshal(meta, &parsed); err != nil {
+		return ""
+	}
+	s := strings.TrimSpace(parsed.SHA256)
+	if len(s) != 64 {
+		return ""
+	}
+	return s
 }
 
 func runRemove(ctx context.Context, cfg *config.Config, st *store.Store, args []string) error {

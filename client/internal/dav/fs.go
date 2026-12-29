@@ -159,6 +159,16 @@ func NewHandler(cfg Config) http.Handler {
 			}
 		}
 		switch r.Method {
+		case http.MethodGet, http.MethodHead:
+			// Pre-populate Content-Type from local SQLite metadata when extension is unknown
+			// so net/http.ServeContent never performs a 512-byte sniff read (which would trigger
+			// a 2.5 MiB MTProto prefetch on HEAD probes).
+			relPath := strings.TrimPrefix(r.URL.Path, cfg.Prefix)
+			if mime.TypeByExtension(filepath.Ext(relPath)) == "" && cfg.Store != nil {
+				if res, err := cfg.Store.ResolvePath(r.Context(), relPath); err == nil && res.Exists && !res.IsRoot && res.Entry.Kind == "file" {
+					w.Header().Set("Content-Type", res.Entry.MimeType())
+				}
+			}
 		case http.MethodPut:
 			if r.ContentLength > maxDavUploadBytes {
 				http.Error(w, fmt.Sprintf("file size exceeds %d MiB limit", maxDavUploadBytes/(1024*1024)), http.StatusRequestEntityTooLarge)
@@ -386,6 +396,7 @@ func (d *driveFS) OpenFile(ctx context.Context, name string, flag int, _ os.File
 	if res.IsRoot {
 		return &davDir{
 			fs:   d,
+			ctx:  ctx,
 			info: entryFileInfo{name: "/", isDir: true, modTime: time.Now().UTC()},
 		}, nil
 	}
@@ -393,6 +404,7 @@ func (d *driveFS) OpenFile(ctx context.Context, name string, flag int, _ os.File
 		id := res.Entry.ID
 		return &davDir{
 			fs:       d,
+			ctx:      ctx,
 			folderID: &id,
 			info:     entryToFileInfo(res.Entry),
 		}, nil
@@ -400,6 +412,7 @@ func (d *driveFS) OpenFile(ctx context.Context, name string, flag int, _ os.File
 	copyTracker, _ := ctx.Value(copyReadTrackerKey{}).(*copyReadTracker)
 	return &davReadFile{
 		fs:          d,
+		ctx:         ctx,
 		entry:       res.Entry,
 		info:        entryToFileInfo(res.Entry),
 		copyTracker: copyTracker,
@@ -458,6 +471,7 @@ func (fi entryFileInfo) ETag(_ context.Context) (string, error) {
 
 type davDir struct {
 	fs       *driveFS
+	ctx      context.Context
 	folderID *string
 	info     entryFileInfo
 	loaded   bool
@@ -472,7 +486,11 @@ func (d *davDir) Seek(int64, int) (int64, error)     { return 0, os.ErrInvalid }
 func (d *davDir) Stat() (os.FileInfo, error)         { return d.info, nil }
 func (d *davDir) Readdir(count int) ([]os.FileInfo, error) {
 	if !d.loaded {
-		children, err := d.fs.store.ListChildren(context.Background(), d.folderID)
+		rctx := d.ctx
+		if rctx == nil {
+			rctx = context.Background()
+		}
+		children, err := d.fs.store.ListChildren(rctx, d.folderID)
 		if err != nil {
 			return nil, err
 		}
@@ -501,6 +519,7 @@ func (d *davDir) Readdir(count int) ([]os.FileInfo, error) {
 
 type davReadFile struct {
 	fs          *driveFS
+	ctx         context.Context
 	entry       *store.Entry
 	info        entryFileInfo
 	copyTracker *copyReadTracker
@@ -520,8 +539,12 @@ func (f *davReadFile) ensureStreamLocked() error {
 	if f.stream != nil {
 		return nil
 	}
+	sctx := f.ctx
+	if sctx == nil {
+		sctx = context.Background()
+	}
 	if f.entry.FileSize() == 0 && (f.entry.TelegramMessageID == nil || *f.entry.TelegramMessageID == "") {
-		f.stream = tg.NewStreamReader(context.Background(), 0, 512*1024, 2, func(_ context.Context, _ int64, _ int) ([]byte, error) {
+		f.stream = tg.NewStreamReader(sctx, 0, 512*1024, 2, func(_ context.Context, _ int64, _ int) ([]byte, error) {
 			return nil, nil
 		})
 		return nil
@@ -542,7 +565,7 @@ func (f *davReadFile) ensureStreamLocked() error {
 	if msgID <= 0 {
 		return fmt.Errorf("文件 %q 缺少 telegram_message_id", f.entry.Name)
 	}
-	stream, _, err := f.fs.media.OpenStream(context.Background(), chatID, msgID, f.entry.FileSize())
+	stream, _, err := f.fs.media.OpenStream(sctx, chatID, msgID, f.entry.FileSize())
 	if err != nil {
 		return err
 	}

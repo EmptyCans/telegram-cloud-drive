@@ -154,6 +154,9 @@ type Server struct {
 	davLockSys  webdav.LockSystem
 	tempTracker *cache.TempTracker
 
+	openFlightMu sync.Mutex
+	openFlights  map[string]*openFlightCall
+
 	cmdMu          sync.Mutex
 	cmdSubs        map[chan sysopen.DesktopCommand]struct{}
 	pendingCmds    []sysopen.DesktopCommand
@@ -183,6 +186,7 @@ func NewServer(cfg *config.Config, st *store.Store, cl *cloud.Client, sy *syncer
 		thumbSem:         make(chan struct{}, 4),
 		davLockSys:       webdav.NewMemLS(),
 		tempTracker:      cache.NewTempTracker(),
+		openFlights:      make(map[string]*openFlightCall),
 	}
 	if cfg != nil && cfg.DataDir != "" {
 		s.tempTracker.CleanOrphans(filepath.Join(cfg.DataDir, "tmp"))
