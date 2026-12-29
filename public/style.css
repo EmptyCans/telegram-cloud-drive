@@ -2519,6 +2519,11 @@ mark.search-hit {
   font-weight: 500;
   line-height: 1.5;
 }
+.token-cap-chip.is-client {
+  color: var(--image-host-text);
+  background: var(--image-host-background);
+  border-color: var(--image-host-border);
+}
 
 .token-col-dir {
   display: flex;

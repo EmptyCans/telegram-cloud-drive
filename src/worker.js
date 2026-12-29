@@ -46,6 +46,8 @@ let cachedSessionVersion = null;
 let cachedSessionVersionUntil = 0;
 let cachedHmacSecret = null;
 let cachedHmacKeyPromise = null;
+const deviceTouchIntervalMs = 10 * 60 * 1000;
+const deviceLastTouchedCache = new Map();
 const filePathCache = new Map();
 const filePathTtlMs = 45 * 60 * 1000;
 const filePathMaxEntries = 512;
@@ -117,9 +119,10 @@ function imageLinkPayload(origin, code, name, mime) {
 }
 
 class HttpError extends Error {
-  constructor(status, message) {
+  constructor(status, message, code = undefined) {
     super(message);
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -519,14 +522,63 @@ async function revokeAllAdminSessions(request, db, env, url, adminAuth) {
   );
 }
 
-async function requireAdmin(request, env, db, url) {
+function touchDeviceTokenLastUsed(db, tokenRow, ctx = null) {
+  if (!tokenRow?.id) return;
+  const now = Date.now();
+  const cachedTouch = deviceLastTouchedCache.get(tokenRow.id) ?? 0;
+  if (now - cachedTouch < deviceTouchIntervalMs) return;
+  const persistedMs = tokenRow.last_used_at ? Date.parse(tokenRow.last_used_at) : NaN;
+  if (Number.isFinite(persistedMs) && now - persistedMs < deviceTouchIntervalMs) {
+    deviceLastTouchedCache.set(tokenRow.id, persistedMs);
+    return;
+  }
+  if (deviceLastTouchedCache.size >= 256) {
+    deviceLastTouchedCache.delete(deviceLastTouchedCache.keys().next().value);
+  }
+  deviceLastTouchedCache.set(tokenRow.id, now);
+  const updatePromise = db
+    .prepare("UPDATE api_tokens SET last_used_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1")
+    .bind(tokenRow.id)
+    .run()
+    .catch(() => {});
+  if (ctx?.waitUntil) ctx.waitUntil(updatePromise);
+}
+
+function assertRootAdmin(adminAuth) {
+  if (adminAuth?.principal !== "admin") {
+    throw new HttpError(
+      403,
+      "此操作需要云端主管理员密钥权限，当前设备专用凭证无权执行",
+      "ROOT_ADMIN_REQUIRED"
+    );
+  }
+}
+
+async function requireAdmin(request, env, db, url, ctx = null) {
   if (!env.ADMIN_TOKEN || env.ADMIN_TOKEN.length < 8) {
     throw new HttpError(503, "登录暂不可用，请联系管理员");
   }
   const provided = bearerToken(request);
   if (provided) {
-    if (!await sameSecret(provided, env.ADMIN_TOKEN)) throw new HttpError(401, "管理员密钥不正确");
-    return { authMode: "bearer", principal: "admin" };
+    if (await sameSecret(provided, env.ADMIN_TOKEN)) {
+      return { authMode: "bearer", principal: "admin", tokenRow: null };
+    }
+    if (provided.startsWith("tcd_")) {
+      const hash = await sha256Hex(provided);
+      const tokenRow = await db
+        .prepare("SELECT * FROM api_tokens WHERE token_hash = ?1 LIMIT 1")
+        .bind(hash)
+        .first();
+      if (tokenRow && tokenRow.status === "active" && Boolean(tokenRow.client_access)) {
+        touchDeviceTokenLastUsed(db, tokenRow, ctx);
+        return {
+          authMode: "bearer",
+          principal: "device",
+          tokenRow
+        };
+      }
+    }
+    throw new HttpError(401, "管理员密钥不正确");
   }
   const rawCookie = readCookie(request, sessionCookieName);
   if (!rawCookie) throw new HttpError(401, "请输入管理员密钥");
@@ -534,7 +586,7 @@ async function requireAdmin(request, env, db, url) {
   if (!verified) throw new HttpError(401, "登录已过期，请重新登录");
   const isSafeMethod = request.method === "GET" || request.method === "HEAD" || request.method === "OPTIONS";
   assertCookieSameOrigin(request, url, { requireExplicitOrigin: !isSafeMethod });
-  return { authMode: "cookie", principal: "admin", sessionVersion: verified.version };
+  return { authMode: "cookie", principal: "admin", sessionVersion: verified.version, tokenRow: null };
 }
 
 function validateConfig(value) {
@@ -636,6 +688,7 @@ const API_TOKENS_TABLE_SQL = `CREATE TABLE IF NOT EXISTS api_tokens (
     token_prefix TEXT NOT NULL,
     scope TEXT NOT NULL CHECK (scope IN ('none', 'image', 'all')) DEFAULT 'image',
     webdav_access TEXT NOT NULL CHECK (webdav_access IN ('none', 'read', 'readwrite')) DEFAULT 'none',
+    client_access INTEGER NOT NULL DEFAULT 0,
     default_folder_id TEXT REFERENCES entries(id),
     status TEXT NOT NULL CHECK (status IN ('active', 'revoked')) DEFAULT 'active',
     upload_count INTEGER NOT NULL DEFAULT 0,
@@ -716,11 +769,15 @@ const ENTRY_INCREMENTAL_COLUMNS = [
   ["sync_seq", "INTEGER NOT NULL DEFAULT 1"]
 ];
 
+const TOKEN_INCREMENTAL_COLUMNS = [
+  ["client_access", "INTEGER NOT NULL DEFAULT 0"]
+];
+
 function isMissingSchemaError(error) {
   const msg = error?.message ?? "";
   return (
     /no such table:\s*(?:entries|folder_file_links|api_tokens|sync_meta)\b/i.test(msg) ||
-    /no such column:\s*(?:\w+\.)?(?:telegram_chat_id|share_expires_at|share_code|allow_upload|image_host|image_code|referer_allowlist|image_blocked|image_views|image_last_viewed_at|storage_mode|storage_meta|sync_seq|webdav_access)\b/i.test(msg) ||
+    /no such column:\s*(?:\w+\.)?(?:telegram_chat_id|share_expires_at|share_code|allow_upload|image_host|image_code|referer_allowlist|image_blocked|image_views|image_last_viewed_at|storage_mode|storage_meta|sync_seq|webdav_access|client_access)\b/i.test(msg) ||
     /table\s+(?:entries|api_tokens)\s+has no column named\s+\w+/i.test(msg)
   );
 }
@@ -757,6 +814,16 @@ async function upgradeExistingDatabase(rawDb) {
   const tokenSql = tokenMeta?.sql ?? "";
   if (tokenSql && (!tokenSql.includes("webdav_access") || !tokenSql.includes("'none'"))) {
     await migrateLegacyApiTokens(rawDb);
+  }
+  const { results: tokenCols } = await rawDb.prepare("PRAGMA table_info(api_tokens)").all();
+  const existingTokenCols = new Set(tokenCols.map((col) => col.name));
+  for (const [column, definition] of TOKEN_INCREMENTAL_COLUMNS) {
+    if (existingTokenCols.has(column)) continue;
+    try {
+      await rawDb.prepare(`ALTER TABLE api_tokens ADD COLUMN ${column} ${definition}`).run();
+    } catch (err) {
+      if (!/duplicate column name/i.test(err?.message ?? "")) throw err;
+    }
   }
 }
 
@@ -2014,7 +2081,7 @@ async function syncEntries(db, url) {
   });
 }
 
-async function registerEntry(db, env, body, url) {
+async function registerEntry(db, env, body, url, tokenRow = null) {
   const parent = body?.parent === undefined || body?.parent === "" ? null : body.parent;
   if (parent !== null && (typeof parent !== "string" || !uuidPattern.test(parent))) {
     throw new HttpError(400, "目标目录标识无效");
@@ -2030,6 +2097,9 @@ async function registerEntry(db, env, body, url) {
   }
   if (storageMode === "direct" && size > downloadLimit) {
     throw new HttpError(413, "direct 模式单文件不能超过 20 MiB");
+  }
+  if (tokenRow) {
+    precheckTokenDailyQuota(tokenRow, size);
   }
   const rawMime = typeof body?.mime === "string" ? body.mime.trim() : "";
   const mime = rawMime ? rawMime.slice(0, 180) : "application/octet-stream";
@@ -2158,6 +2228,16 @@ async function registerEntry(db, env, body, url) {
     }
   }
 
+  if (tokenRow) {
+    if (!await recordTokenUpload(db, tokenRow, Number(inserted.size || 0))) {
+      await db.prepare(
+        `UPDATE entries SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), share_code = NULL, share_expires_at = NULL WHERE id = ?1`
+      ).bind(inserted.id).run().catch(() => {});
+      throw new HttpError(429, "该设备凭证今日上传额度已用尽");
+    }
+    deviceLastTouchedCache.set(tokenRow.id, Date.now());
+  }
+
   return json({
     id: inserted.id,
     parent_id: inserted.parent_id ?? null,
@@ -2187,6 +2267,7 @@ function formatTokenRecord(row, today = utcDateString()) {
     token_prefix: row.token_prefix,
     scope: row.scope,
     webdav_access: row.webdav_access ?? "none",
+    client_access: Boolean(row.client_access),
     default_folder_id: row.default_folder_id ?? null,
     default_folder_name: row.default_folder_name ?? null,
     default_folder_valid: !row.default_folder_id || !boundDeleted,
@@ -2535,7 +2616,7 @@ async function handleTokensApi(request, db, pathname) {
   const id = match[1];
   const rotate = Boolean(match[2]);
   const { method } = request;
-  const selectSql = `SELECT t.id, t.name, t.token_prefix, t.scope, t.webdav_access, t.default_folder_id, t.status,
+  const selectSql = `SELECT t.id, t.name, t.token_prefix, t.scope, t.webdav_access, t.client_access, t.default_folder_id, t.status,
       t.upload_count, t.total_bytes, t.daily_date, t.daily_upload_count, t.daily_bytes,
       t.daily_max_count, t.daily_max_bytes, t.last_used_at, t.created_at, t.revoked_at,
       f.name AS default_folder_name, f.deleted_at AS default_folder_deleted_at
@@ -2550,14 +2631,15 @@ async function handleTokensApi(request, db, pathname) {
     const body = await bodyJson(request);
     const name = typeof body?.name === "string" ? body.name.trim() : "";
     if (!name || name.length > 60) throw new HttpError(400, "凭证名称须为 1–60 字符");
-    const scope = body?.scope === undefined ? "image" : body.scope;
+    const clientAccess = Boolean(body?.client_access);
+    const scope = body?.scope === undefined ? (clientAccess ? "none" : "image") : body.scope;
     if (scope !== "none" && scope !== "image" && scope !== "all") throw new HttpError(400, "凭证权限范围无效");
     const webdavAccess = body?.webdav_access === undefined ? "none" : body.webdav_access;
     if (webdavAccess !== "none" && webdavAccess !== "read" && webdavAccess !== "readwrite") {
       throw new HttpError(400, "WebDAV 权限配置无效");
     }
-    if (scope === "none" && webdavAccess === "none") {
-      throw new HttpError(400, "请至少启用一项上传 API 或 WebDAV 权限");
+    if (!clientAccess && scope === "none" && webdavAccess === "none") {
+      throw new HttpError(400, "请至少启用一项客户端同步、上传 API 或 WebDAV 权限");
     }
     const defaultFolderId = await validateTokenFolder(db, body?.default_folder_id, scope);
     const quota = validateTokenQuotaInput(body);
@@ -2566,9 +2648,9 @@ async function handleTokensApi(request, db, pathname) {
     const hash = await sha256Hex(plaintext);
     const prefix = plaintext.slice(0, 12);
     await db.prepare(`INSERT INTO api_tokens
-      (id, name, token_hash, token_prefix, scope, webdav_access, default_folder_id, daily_max_count, daily_max_bytes)
-      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)`)
-      .bind(tokenId, name, hash, prefix, scope, webdavAccess, defaultFolderId, quota.daily_max_count ?? null, quota.daily_max_bytes ?? null)
+      (id, name, token_hash, token_prefix, scope, webdav_access, client_access, default_folder_id, daily_max_count, daily_max_bytes)
+      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)`)
+      .bind(tokenId, name, hash, prefix, scope, webdavAccess, clientAccess ? 1 : 0, defaultFolderId, quota.daily_max_count ?? null, quota.daily_max_bytes ?? null)
       .run();
     const row = await db.prepare(`${selectSql} WHERE t.id = ?1`).bind(tokenId).first();
     return json({ token: plaintext, record: formatTokenRecord(row) }, 201);
@@ -2602,8 +2684,11 @@ async function handleTokensApi(request, db, pathname) {
     if (nextWebdav !== "none" && nextWebdav !== "read" && nextWebdav !== "readwrite") {
       throw new HttpError(400, "WebDAV 权限配置无效");
     }
-    if (nextScope === "none" && nextWebdav === "none") {
-      throw new HttpError(400, "请至少启用一项上传 API 或 WebDAV 权限");
+    const nextClientAccess = body?.client_access !== undefined
+      ? Boolean(body.client_access)
+      : Boolean(existing.client_access);
+    if (!nextClientAccess && nextScope === "none" && nextWebdav === "none") {
+      throw new HttpError(400, "请至少启用一项客户端同步、上传 API 或 WebDAV 权限");
     }
     if (body?.scope !== undefined) {
       updates.push("scope = ?");
@@ -2612,6 +2697,10 @@ async function handleTokensApi(request, db, pathname) {
     if (body?.webdav_access !== undefined) {
       updates.push("webdav_access = ?");
       params.push(nextWebdav);
+    }
+    if (body?.client_access !== undefined) {
+      updates.push("client_access = ?");
+      params.push(nextClientAccess ? 1 : 0);
     }
     if (body?.default_folder_id !== undefined || body?.scope !== undefined) {
       const nextFolder = await validateTokenFolder(
@@ -2750,14 +2839,21 @@ async function handle(request, env, ctx) {
   if (pathname === "/api/session" && method === "POST") return createAdminSession(request, env, url);
   if (pathname === "/api/session" && method === "DELETE") return clearAdminSession(request, url);
   const db = await database(env);
-  const adminAuth = await requireAdmin(request, env, db, url);
+  const adminAuth = await requireAdmin(request, env, db, url, ctx);
   if (pathname === "/api/session" && method === "GET") {
-    return json({ ok: true, auth_mode: adminAuth.authMode, principal: adminAuth.principal });
+    return json({
+      ok: true,
+      auth_mode: adminAuth.authMode,
+      principal: adminAuth.principal,
+      ...(adminAuth.tokenRow ? { token_id: adminAuth.tokenRow.id, token_name: adminAuth.tokenRow.name } : {})
+    });
   }
   if (pathname === "/api/session/revoke-all" && method === "POST") {
+    assertRootAdmin(adminAuth);
     return revokeAllAdminSessions(request, db, env, url, adminAuth);
   }
   if (pathname === "/api/config" && method === "PUT") {
+    assertRootAdmin(adminAuth);
     const input = await bodyJson(request);
     const settings = validateConfig(input);
     try {
@@ -2770,7 +2866,10 @@ async function handle(request, env, ctx) {
     }
     return json({ ...settings, cookieAuth: true });
   }
-  if (tokenApiPath.test(pathname)) return handleTokensApi(request, db, pathname);
+  if (tokenApiPath.test(pathname)) {
+    assertRootAdmin(adminAuth);
+    return handleTokensApi(request, db, pathname);
+  }
   if (pathname === "/api/links" && method === "GET") {
     const offset = Math.max(0, Number.parseInt(url.searchParams.get("offset"), 10) || 0);
     const { results } = await db.prepare(`SELECT id, parent_id, name, kind, mime, share_code, share_expires_at, allow_upload, image_host
@@ -2787,7 +2886,7 @@ async function handle(request, env, ctx) {
   }
   if (pathname === "/api/sync" && method === "GET") return syncEntries(db, url);
   if (pathname === "/api/entries/register" && method === "POST") {
-    return registerEntry(db, env, await bodyJson(request, 65536), url);
+    return registerEntry(db, env, await bodyJson(request, 65536), url, adminAuth.tokenRow);
   }
   if (pathname === "/api/entries" && method === "GET") return list(db, url);
   if (pathname === "/api/folders" && method === "GET") {
@@ -2832,12 +2931,14 @@ async function handle(request, env, ctx) {
     const tags = normalizeTags(url.searchParams.get("tags"));
     const subpath = url.searchParams.get("subpath") || "";
     const parent = url.searchParams.get("parent") || null;
+    if (adminAuth.tokenRow) precheckTokenDailyQuota(adminAuth.tokenRow, 0);
     return upload(request, db, env, {
       name: url.searchParams.get("name"),
       parent,
       tags,
       subpath,
       allowCreateSubfolders: Boolean(subpath),
+      tokenRow: adminAuth.tokenRow,
       origin: url.origin
     });
   }
@@ -2861,6 +2962,7 @@ export default {
     cachedSessionVersionUntil = 0;
     cachedHmacSecret = null;
     cachedHmacKeyPromise = null;
+    deviceLastTouchedCache.clear();
     filePathCache.clear();
   },
   async fetch(request, env, ctx) {
@@ -2870,7 +2972,7 @@ export default {
       const pathname = new URL(request.url).pathname;
       const corsHeaders = pathname === "/api/image" || pathname.startsWith("/api/image/") ? imageApiCorsHeaders : undefined;
       const errRes = error instanceof HttpError
-        ? json({ error: error.message }, error.status, corsHeaders)
+        ? json(error.code ? { error: error.message, code: error.code } : { error: error.message }, error.status, corsHeaders)
         : json({ error: "服务暂不可用，请稍后重试" }, 500, corsHeaders);
       if (!(error instanceof HttpError)) {
         console.error(JSON.stringify({

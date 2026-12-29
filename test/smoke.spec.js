@@ -30,6 +30,7 @@ describe("Worker Vitest Harness & Migration Smoke Suite", () => {
 
     const { results: applied } = await env.DB.prepare("SELECT name FROM d1_migrations").all();
     expect(applied.map((r) => r.name)).toContain("0001_baseline_schema.sql");
+    expect(applied.map((r) => r.name)).toContain("0003_add_token_client_access.sql");
   });
 
   it("uploads, downloads with Range, and deletes via in-memory Telegram mock without real network", async () => {
@@ -134,13 +135,37 @@ describe("Worker Vitest Harness & Migration Smoke Suite", () => {
       "INSERT INTO entries (id, parent_id, kind, name, sync_seq) VALUES (?1, NULL, 'folder', 'LegacyDocs', 5)"
     ).bind(legacyFolderId).run();
 
-    // First admin load hits /api/entries and /api/folders -> must auto-add allow_upload and return 200 instead of 500
-    const [entriesRes, foldersRes] = await Promise.all([
+    // Also create a pre-0003 api_tokens table WITHOUT client_access column
+    await env.DB.prepare(`CREATE TABLE api_tokens (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      token_hash TEXT NOT NULL UNIQUE,
+      token_prefix TEXT NOT NULL,
+      scope TEXT NOT NULL CHECK (scope IN ('none', 'image', 'all')) DEFAULT 'image',
+      webdav_access TEXT NOT NULL CHECK (webdav_access IN ('none', 'read', 'readwrite')) DEFAULT 'none',
+      default_folder_id TEXT REFERENCES entries(id),
+      status TEXT NOT NULL CHECK (status IN ('active', 'revoked')) DEFAULT 'active',
+      upload_count INTEGER NOT NULL DEFAULT 0,
+      total_bytes INTEGER NOT NULL DEFAULT 0,
+      daily_date TEXT,
+      daily_upload_count INTEGER NOT NULL DEFAULT 0,
+      daily_bytes INTEGER NOT NULL DEFAULT 0,
+      daily_max_count INTEGER,
+      daily_max_bytes INTEGER,
+      last_used_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      revoked_at TEXT
+    )`).run();
+
+    // First admin load hits /api/entries, /api/folders, and /api/tokens -> must auto-add allow_upload & client_access
+    const [entriesRes, foldersRes, tokensRes] = await Promise.all([
       SELF.fetch(testUrl("/api/entries"), { headers: adminHeaders() }),
-      SELF.fetch(testUrl("/api/folders"), { headers: adminHeaders() })
+      SELF.fetch(testUrl("/api/folders"), { headers: adminHeaders() }),
+      SELF.fetch(testUrl("/api/tokens"), { headers: adminHeaders() })
     ]);
     expect(entriesRes.status).toBe(200);
     expect(foldersRes.status).toBe(200);
+    expect(tokensRes.status).toBe(200);
 
     const { entries } = await entriesRes.json();
     expect(entries).toHaveLength(1);

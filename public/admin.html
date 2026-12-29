@@ -7,9 +7,9 @@
   <meta name="referrer" content="same-origin">
   <title>云盘</title>
   <link rel="icon" type="image/svg+xml" href="/logo.svg">
-  <link rel="stylesheet" href="/style.css?v=20261229-1">
-  <script type="importmap">{"imports":{"/drive-i18n.js":"/drive-i18n.js?v=20261229-2","/ui-feedback.js":"/ui-feedback.js?v=20261227-4","/entry-format.js":"/entry-format.js?v=20261226-33","/media-preview.js":"/media-preview.js?v=20261227-17","/media-covers.js":"/media-covers.js?v=20261229-1","/image-bed.js":"/image-bed.js?v=20261226-6","/uploads.js":"/uploads.js?v=20261229-1","/modules/admin-context.js":"/modules/admin-context.js?v=20261229-2","/modules/links.js":"/modules/links.js?v=20261228-2","/modules/tokens.js":"/modules/tokens.js?v=20261228-2","/modules/local-settings.js":"/modules/local-settings.js?v=20261229-2","/modules/transfer-queue.js":"/modules/transfer-queue.js?v=20261229-1","/modules/deep-link.js":"/modules/deep-link.js?v=20261229-1","/modules/entries.js":"/modules/entries.js?v=20261229-1"}}</script>
-  <link rel="modulepreload" href="/drive-i18n.js?v=20261229-2">
+  <link rel="stylesheet" href="/style.css?v=20261229-3">
+  <script type="importmap">{"imports":{"/drive-i18n.js":"/drive-i18n.js?v=20261229-3","/ui-feedback.js":"/ui-feedback.js?v=20261227-4","/entry-format.js":"/entry-format.js?v=20261226-33","/media-preview.js":"/media-preview.js?v=20261227-17","/media-covers.js":"/media-covers.js?v=20261229-1","/image-bed.js":"/image-bed.js?v=20261226-6","/uploads.js":"/uploads.js?v=20261229-1","/modules/admin-context.js":"/modules/admin-context.js?v=20261229-2","/modules/links.js":"/modules/links.js?v=20261228-2","/modules/tokens.js":"/modules/tokens.js?v=20261229-3","/modules/local-settings.js":"/modules/local-settings.js?v=20261229-3","/modules/transfer-queue.js":"/modules/transfer-queue.js?v=20261229-1","/modules/deep-link.js":"/modules/deep-link.js?v=20261229-1","/modules/entries.js":"/modules/entries.js?v=20261229-1"}}</script>
+  <link rel="modulepreload" href="/drive-i18n.js?v=20261229-3">
   <link rel="modulepreload" href="/media-preview.js?v=20261227-17">
   <link rel="modulepreload" href="/media-types.js">
   <link rel="modulepreload" href="/media-covers.js?v=20261229-1">
@@ -21,8 +21,8 @@
   <link rel="modulepreload" href="/ui-feedback.js?v=20261227-4">
   <link rel="modulepreload" href="/modules/admin-context.js?v=20261229-2">
   <link rel="modulepreload" href="/modules/links.js?v=20261228-2">
-  <link rel="modulepreload" href="/modules/tokens.js?v=20261228-2">
-  <link rel="modulepreload" href="/modules/local-settings.js?v=20261229-2">
+  <link rel="modulepreload" href="/modules/tokens.js?v=20261229-3">
+  <link rel="modulepreload" href="/modules/local-settings.js?v=20261229-3">
   <link rel="modulepreload" href="/modules/transfer-queue.js?v=20261229-1">
   <link rel="modulepreload" href="/modules/deep-link.js?v=20261229-1">
   <link rel="modulepreload" href="/modules/entries.js?v=20261229-1">
@@ -358,7 +358,7 @@
         <div class="toolbar workspace-heading tokens-header">
           <div class="tokens-header-copy">
             <h2 id="tokens-title">API 凭证管理</h2>
-            <p class="tokens-subtitle">为外部上传工具（PicGo、ShareX）与 WebDAV 客户端签发独立分权密钥和日限额。</p>
+            <p class="tokens-subtitle">为桌面/CLI 客户端、上传工具（PicGo、ShareX）与 WebDAV 签发可独立作废的分权凭证和日限额。</p>
           </div>
           <div class="row tokens-header-actions">
             <button id="back-from-tokens" class="tokens-back-btn" type="button">返回文件</button>
@@ -411,7 +411,7 @@
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>
             </span>
             <strong class="tokens-empty-title">暂无 API 凭证</strong>
-            <p class="tokens-empty-desc">创建分权凭证后可用于 PicGo、ShareX 自动上传，或配合上方端点挂载 WebDAV。</p>
+            <p class="tokens-empty-desc">创建分权凭证后可用于桌面客户端连接、PicGo/ShareX 自动上传，或配合上方端点挂载 WebDAV。</p>
             <button id="tokens-empty-create" class="primary tokens-create-btn" type="button">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
               <span>新建凭证</span>
@@ -492,14 +492,15 @@
                   <input id="local-cloud-base-url" name="cloud_base_url" type="url" class="mono-input" placeholder="https://your-drive.example.com" autocomplete="off">
                 </div>
                 <div class="settings-field">
-                  <label class="settings-label" for="local-cloud-admin-token">管理员密钥</label>
+                  <label class="settings-label" for="local-cloud-admin-token">设备凭证 / 管理员密钥</label>
                   <div class="settings-input-action">
                     <div class="settings-secret-field">
-                      <input id="local-cloud-admin-token" name="cloud_admin_token" type="password" placeholder="与云端 ADMIN_TOKEN 一致" autocomplete="off">
+                      <input id="local-cloud-admin-token" name="cloud_admin_token" type="password" placeholder="填入云端签发的设备专用凭证（推荐）或 ADMIN_TOKEN" autocomplete="off">
                       <button type="button" class="dialog-secret-toggle" data-secret-toggle="cloud_admin_token" aria-label="显示密钥" title="显示密钥" aria-pressed="false"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/><path class="secret-eye-slash" d="m3 3 18 18"/></svg></button>
                     </div>
                     <button type="button" id="local-test-cloud" class="settings-btn">测试连接</button>
                   </div>
+                  <p class="settings-field-hint">可在云端后台「凭证 → 新建凭证」勾选客户端权限签发独立设备密钥，支持按设备查看活跃时间与随时单机吊销</p>
                   <p id="local-test-cloud-result" class="settings-inline-feedback" hidden></p>
                 </div>
               </div>
@@ -996,14 +997,21 @@
       <div class="dialog-body dialog-ledger">
         <label class="dialog-row">
           <span class="dialog-row-label">凭证名称</span>
-          <input name="name" required maxlength="60" placeholder="例如：博客 PicGo">
+          <input name="name" required maxlength="60" placeholder="例如：主力台式机 / 博客 PicGo">
         </label>
+        <div class="dialog-row is-top">
+          <span class="dialog-row-label">客户端权限</span>
+          <label class="dialog-inline-check">
+            <input id="token-client-access" name="client_access" type="checkbox">
+            <span>允许桌面与 CLI 客户端接入（目录镜像同步与文件管理，不含凭证管理与全局站点设置）</span>
+          </label>
+        </div>
         <label class="dialog-row">
           <span class="dialog-row-label">上传 API 权限</span>
           <select name="scope">
             <option value="image">仅限图床上传</option>
             <option value="all">全网盘外部上传（含图床）</option>
-            <option value="none">关闭上传 API（仅限 WebDAV）</option>
+            <option value="none">关闭上传 API（仅限客户端或 WebDAV）</option>
           </select>
         </label>
         <label class="dialog-row">

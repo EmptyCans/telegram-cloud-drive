@@ -1,5 +1,6 @@
 import { SELF, env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+import worker from "../src/worker.js";
 import {
   TEST_ADMIN_TOKEN,
   TEST_ORIGIN,
@@ -454,6 +455,174 @@ describe("Authentication Isolation & API Token Governance", () => {
     });
     expect(coverReval.status).toBe(304);
     expect((await coverReval.arrayBuffer()).byteLength).toBe(0);
+  });
+
+  it("issues revocable client_access device tokens with throttled last_used_at and blocks root admin endpoints", async () => {
+    // 1. Issue a pure desktop/CLI device credential (client_access: true, scope: 'none', webdav_access: 'none')
+    const { token: deviceToken, record } = await createApiToken({
+      name: "Windows 主力台式机",
+      client_access: true,
+      scope: "none",
+      webdav_access: "none"
+    });
+    expect(record.client_access).toBe(true);
+    expect(record.scope).toBe("none");
+    expect(record.webdav_access).toBe("none");
+    expect(record.last_used_at).toBeNull();
+
+    const deviceHeaders = (extra = {}) => ({
+      Authorization: `Bearer ${deviceToken}`,
+      ...extra
+    });
+
+    // 2. GET /api/session succeeds with principal='device' and initializes last_used_at
+    const sessionRes = await SELF.fetch(testUrl("/api/session"), {
+      headers: deviceHeaders()
+    });
+    expect(sessionRes.status).toBe(200);
+    expect(await sessionRes.json()).toEqual({
+      ok: true,
+      auth_mode: "bearer",
+      principal: "device",
+      token_id: record.id,
+      token_name: "Windows 主力台式机"
+    });
+
+    const afterFirstTouch = await env.DB.prepare("SELECT last_used_at FROM api_tokens WHERE id = ?1")
+      .bind(record.id)
+      .first();
+    expect(afterFirstTouch.last_used_at).toBeTruthy();
+
+    // 3. Throttled last_used_at: polling within 10 minutes does NOT overwrite last_used_at; >=10 minutes updates it
+    const recentIso = new Date(Date.now() - 2 * 60 * 1000).toISOString();
+    await env.DB.prepare("UPDATE api_tokens SET last_used_at = ?1 WHERE id = ?2")
+      .bind(recentIso, record.id)
+      .run();
+    worker.__resetTestCaches();
+
+    const syncWithinWindow = await SELF.fetch(testUrl("/api/sync?since_seq=0"), {
+      headers: deviceHeaders()
+    });
+    expect(syncWithinWindow.status).toBe(200);
+    const unchangedRow = await env.DB.prepare("SELECT last_used_at FROM api_tokens WHERE id = ?1")
+      .bind(record.id)
+      .first();
+    expect(unchangedRow.last_used_at).toBe(recentIso);
+
+    const staleIso = new Date(Date.now() - 15 * 60 * 1000).toISOString();
+    await env.DB.prepare("UPDATE api_tokens SET last_used_at = ?1 WHERE id = ?2")
+      .bind(staleIso, record.id)
+      .run();
+    worker.__resetTestCaches();
+
+    const syncAfterWindow = await SELF.fetch(testUrl("/api/sync?since_seq=0"), {
+      headers: deviceHeaders()
+    });
+    expect(syncAfterWindow.status).toBe(200);
+    const refreshedRow = await env.DB.prepare("SELECT last_used_at FROM api_tokens WHERE id = ?1")
+      .bind(record.id)
+      .first();
+    expect(refreshedRow.last_used_at).not.toBe(staleIso);
+
+    // 4. Device token can create folders, register MTProto files (accounting upload stats), list entries, and manage shares
+    const mkdirRes = await SELF.fetch(testUrl("/api/folders"), {
+      method: "POST",
+      headers: deviceHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ name: "DesktopMovies" })
+    });
+    expect(mkdirRes.status).toBe(201);
+    const folder = await mkdirRes.json();
+
+    const regRes = await SELF.fetch(testUrl("/api/entries/register"), {
+      method: "POST",
+      headers: deviceHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        parent: folder.id,
+        name: "4k-clip.mkv",
+        mime: "video/x-matroska",
+        size: 104857600,
+        storage_mode: "mtproto",
+        telegram_chat_id: "-1009876543210",
+        telegram_message_id: "77001"
+      })
+    });
+    expect(regRes.status).toBe(201);
+    const registered = await regRes.json();
+
+    const usageRow = await env.DB.prepare("SELECT upload_count, total_bytes FROM api_tokens WHERE id = ?1")
+      .bind(record.id)
+      .first();
+    expect(usageRow.upload_count).toBe(1);
+    expect(usageRow.total_bytes).toBe(104857600);
+
+    const patchRes = await SELF.fetch(testUrl(`/api/entries/${registered.id}`), {
+      method: "PATCH",
+      headers: deviceHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ share: true, duration: 3600 })
+    });
+    expect(patchRes.status).toBe(200);
+
+    const linksRes = await SELF.fetch(testUrl("/api/links"), { headers: deviceHeaders() });
+    expect(linksRes.status).toBe(200);
+
+    // 5. Strict privilege isolation: device token CANNOT mint a web session cookie, touch /api/tokens*, PUT /api/config, or revoke-all
+    const cookieEscalation = await SELF.fetch(testUrl("/api/session"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: TEST_ORIGIN },
+      body: JSON.stringify({ token: deviceToken })
+    });
+    expect(cookieEscalation.status).toBe(401);
+
+    for (const [method, path, body] of [
+      ["GET", "/api/tokens", undefined],
+      ["POST", "/api/tokens", { name: "Rogue", client_access: true }],
+      ["PATCH", `/api/tokens/${record.id}`, { name: "RenamedBySelf" }],
+      ["POST", `/api/tokens/${record.id}/rotate`, undefined],
+      ["DELETE", `/api/tokens/${record.id}`, undefined],
+      ["PUT", "/api/config", { title: "Hacked", description: "", maxUploadMiB: 20 }],
+      ["POST", "/api/session/revoke-all", {}]
+    ]) {
+      const forbiddenRes = await SELF.fetch(testUrl(path), {
+        method,
+        headers: deviceHeaders(body ? { "Content-Type": "application/json" } : {}),
+        ...(body ? { body: JSON.stringify(body) } : {})
+      });
+      expect(forbiddenRes.status).toBe(403);
+      const errBody = await forbiddenRes.json();
+      expect(errBody.code).toBe("ROOT_ADMIN_REQUIRED");
+    }
+
+    // Orthogonal capabilities remain closed when scope='none' and webdav_access='none'
+    const imgBlocked = await SELF.fetch(testUrl("/api/image?name=no.png"), {
+      method: "POST",
+      headers: deviceHeaders({ "Content-Type": "image/png" }),
+      body: TINY_PNG_BYTES
+    });
+    expect(imgBlocked.status).toBe(403);
+
+    const davBlocked = await SELF.fetch(testUrl("/dav"), {
+      method: "PROPFIND",
+      headers: basicAuthHeaders("drive", deviceToken, { Depth: "0" })
+    });
+    expect(davBlocked.status).toBe(403);
+
+    // 6. Independent device revocation immediately cuts off sync access without affecting root ADMIN_TOKEN
+    const revokeRes = await SELF.fetch(testUrl(`/api/tokens/${record.id}`), {
+      method: "PATCH",
+      headers: adminHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ status: "revoked" })
+    });
+    expect(revokeRes.status).toBe(200);
+
+    const syncAfterRevoke = await SELF.fetch(testUrl("/api/sync?since_seq=0"), {
+      headers: deviceHeaders()
+    });
+    expect(syncAfterRevoke.status).toBe(401);
+
+    const rootStillOk = await SELF.fetch(testUrl("/api/sync?since_seq=0"), {
+      headers: adminHeaders()
+    });
+    expect(rootStillOk.status).toBe(200);
   });
 
   // Known Audit Defect [02-audit §1.3]: Non-PUT WebDAV requests never update api_tokens.last_used_at

@@ -216,8 +216,9 @@ export async function seedFile(
 export async function createApiToken(payload = {}) {
   const body = {
     name: payload.name ?? "Test Token",
-    scope: payload.scope ?? "all",
+    scope: payload.scope ?? (payload.client_access ? "none" : "all"),
     webdav_access: payload.webdav_access ?? "none",
+    ...(payload.client_access !== undefined ? { client_access: Boolean(payload.client_access) } : {}),
     default_folder_id: payload.default_folder_id ?? null,
     daily_max_count: payload.daily_max_count ?? null,
     daily_max_bytes: payload.daily_max_bytes ?? null

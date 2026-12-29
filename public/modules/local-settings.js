@@ -216,7 +216,7 @@ export function initSettingsModule(ctx) {
     adminTokenInput.type = "password";
     adminTokenInput.placeholder = data.cloud?.has_admin_token
       ? translate("已配置（{masked}，留空保持不变）", { masked: data.cloud.admin_token_masked || "••••••" })
-      : translate("与云端 ADMIN_TOKEN 一致");
+      : translate("填入云端签发的设备专用凭证（推荐）或 ADMIN_TOKEN");
 
     form.elements.namedItem("tg_api_id").value = data.telegram?.api_id > 0 ? String(data.telegram.api_id) : "";
     const apiHashInput = form.elements.namedItem("tg_api_hash");

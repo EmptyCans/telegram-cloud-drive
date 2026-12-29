@@ -65,10 +65,19 @@ export function initTokensModule(ctx) {
     clearFormValidation(form, $("token-form-error"));
     localizeValue($("token-dialog-title"), () => translate(record ? "编辑 API 凭证" : "新建 API 凭证"));
     form.elements.namedItem("name").value = record?.name ?? "";
-    const scope = record?.scope ?? "image";
-    form.elements.namedItem("scope").value = scope;
-    form.elements.namedItem("webdav_access").value = record?.webdav_access ?? "none";
+    const clientAccess = Boolean(record?.client_access);
+    const clientField = form.elements.namedItem("client_access");
+    if (clientField) clientField.checked = clientAccess;
+    const scope = record?.scope ?? (clientAccess ? "none" : "image");
+    const scopeSelect = form.elements.namedItem("scope");
+    const webdavSelect = form.elements.namedItem("webdav_access");
+    scopeSelect.value = scope;
+    webdavSelect.value = record?.webdav_access ?? "none";
+    scopeSelect.dispatchEvent(new Event("change"));
+    webdavSelect.dispatchEvent(new Event("change"));
     populateTokenFolderOptions(scope, record?.default_folder_id ?? "", record?.default_folder_name ?? "");
+    const folderSelect = form.elements.namedItem("default_folder_id");
+    folderSelect.dispatchEvent(new Event("change"));
     form.elements.namedItem("daily_max_count").value = record?.daily_max_count ?? "";
     form.elements.namedItem("daily_max_mib").value = record?.daily_max_bytes
       ? Math.max(1, Math.round(record.daily_max_bytes / MiB))
@@ -174,11 +183,44 @@ export function initTokensModule(ctx) {
           : "本地全速挂载（支持 ≤2 GiB 读写与播放器拖动）"
       ));
     }
-    const [{ tokens, today_utc: todayUtc }] = await Promise.all([
-      api("/api/tokens"),
-      folderTree
-    ]);
+    let tokens;
+    let todayUtc;
+    try {
+      [{ tokens, today_utc: todayUtc }] = await Promise.all([
+        api("/api/tokens"),
+        folderTree
+      ]);
+    } catch (error) {
+      if (sequence !== tokensListing) return;
+      if (error?.code === "ROOT_ADMIN_REQUIRED") {
+        closeActiveActionMenu();
+        contextMenu.close(false);
+        tokenRecords = [];
+        $("tokens-list").replaceChildren();
+        if ($("tokens-count")) $("tokens-count").textContent = "";
+        if ($("tokens-heading")) $("tokens-heading").hidden = true;
+        $("create-token").hidden = true;
+        if ($("tokens-empty-create")) $("tokens-empty-create").hidden = true;
+        const emptyTitle = document.querySelector("#tokens-empty .tokens-empty-title");
+        const emptyDesc = document.querySelector("#tokens-empty .tokens-empty-desc");
+        if (emptyTitle) localizeValue(emptyTitle, () => translate("当前使用设备专用凭证连接"));
+        if (emptyDesc) {
+          localizeValue(emptyDesc, () => translate("出于安全隔离，设备专用凭证无法查看、签发或作废其他凭证；如需管理凭证，请使用主管理员密钥登录云端网页后台操作。"));
+        }
+        $("tokens-empty").hidden = false;
+        return;
+      }
+      throw error;
+    }
     if (sequence !== tokensListing) return;
+    $("create-token").hidden = false;
+    if ($("tokens-empty-create")) $("tokens-empty-create").hidden = false;
+    const emptyTitle = document.querySelector("#tokens-empty .tokens-empty-title");
+    const emptyDesc = document.querySelector("#tokens-empty .tokens-empty-desc");
+    if (emptyTitle) localizeValue(emptyTitle, () => translate("暂无 API 凭证"));
+    if (emptyDesc) {
+      localizeValue(emptyDesc, () => translate("创建分权凭证后可用于桌面客户端连接、PicGo/ShareX 自动上传，或配合上方端点挂载 WebDAV。"));
+    }
     closeActiveActionMenu();
     contextMenu.close(false);
     tokenRecords = tokens;
@@ -208,12 +250,20 @@ export function initTokensModule(ctx) {
 
       const caps = document.createElement("div");
       caps.className = "token-caps";
-      const scopeChip = document.createElement("span");
-      scopeChip.className = "token-cap-chip";
-      localizeValue(scopeChip, () => translate(
-        item.scope === "all" ? "全网盘" : item.scope === "none" ? "关闭上传 API" : "仅图床"
-      ));
-      caps.append(scopeChip);
+      if (item.client_access) {
+        const clientChip = document.createElement("span");
+        clientChip.className = "token-cap-chip is-client";
+        localizeValue(clientChip, () => translate("桌面 / CLI 客户端"));
+        caps.append(clientChip);
+      }
+      if (item.scope !== "none" || (!item.client_access && (!item.webdav_access || item.webdav_access === "none"))) {
+        const scopeChip = document.createElement("span");
+        scopeChip.className = "token-cap-chip";
+        localizeValue(scopeChip, () => translate(
+          item.scope === "all" ? "全网盘" : item.scope === "none" ? "关闭上传 API" : "仅图床"
+        ));
+        caps.append(scopeChip);
+      }
       if (item.webdav_access && item.webdav_access !== "none") {
         const davChip = document.createElement("span");
         davChip.className = "token-cap-chip";
@@ -331,10 +381,23 @@ export function initTokensModule(ctx) {
   $("token-form").elements.namedItem("scope").addEventListener("change", (event) => {
     populateTokenFolderOptions(event.target.value, $("token-form").elements.namedItem("default_folder_id").value);
   });
+  $("token-form").elements.namedItem("client_access")?.addEventListener("change", (event) => {
+    if (editingTokenId) return;
+    const scopeField = $("token-form").elements.namedItem("scope");
+    const webdavField = $("token-form").elements.namedItem("webdav_access");
+    if (event.target.checked && scopeField.value === "image" && webdavField.value === "none") {
+      scopeField.value = "none";
+      scopeField.dispatchEvent(new Event("change"));
+    } else if (!event.target.checked && scopeField.value === "none" && webdavField.value === "none") {
+      scopeField.value = "image";
+      scopeField.dispatchEvent(new Event("change"));
+    }
+  });
   $("token-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const form = event.target;
     const nameField = form.elements.namedItem("name");
+    const clientField = form.elements.namedItem("client_access");
     const scopeField = form.elements.namedItem("scope");
     const webdavField = form.elements.namedItem("webdav_access");
     const countField = form.elements.namedItem("daily_max_count");
@@ -349,12 +412,13 @@ export function initTokensModule(ctx) {
       nameField.focus();
       return;
     }
+    const clientAccess = Boolean(clientField?.checked);
     const scope = scopeField.value;
     const webdav = webdavField.value;
-    if (scope === "none" && webdav === "none") {
+    if (!clientAccess && scope === "none" && webdav === "none") {
       setFieldInvalid(scopeField, true);
       setFieldInvalid(webdavField, true);
-      setAlertBox(errorEl, translate("请至少启用一项上传 API 或 WebDAV 权限。"), { error: true });
+      setAlertBox(errorEl, translate("请至少启用一项客户端同步、上传 API 或 WebDAV 权限。"), { error: true });
       return;
     }
     const countRaw = countField.value.trim();
@@ -379,6 +443,7 @@ export function initTokensModule(ctx) {
     }
     const payload = {
       name: tokenName,
+      client_access: clientAccess,
       scope,
       webdav_access: webdav,
       default_folder_id: form.elements.namedItem("default_folder_id").value || null,

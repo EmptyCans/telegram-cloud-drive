@@ -6,8 +6,8 @@ data_dir = "./data"
 [cloud]
 # 云端 Worker 地址（本地联调可填 http://127.0.0.1:8787）
 base_url = "https://your-drive.example.com"
-# 与云端 ADMIN_TOKEN 一致
-admin_token = "replace-with-your-admin-token"
+# 推荐填入云端后台「凭证」页签发的「客户端权限」设备专用凭证（tcd_...，支持单设备查看活跃时间与独立作废），亦兼容云端 ADMIN_TOKEN
+admin_token = "replace-with-device-token-or-admin-token"
 
 [telegram]
 # 从 https://my.telegram.org 申请（仅客户端直连 MTProto 使用）

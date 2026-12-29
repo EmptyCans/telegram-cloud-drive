@@ -777,6 +777,22 @@ const messages = new Map([
   ["检测到局域网非本机访问：请先在运行客户端的电脑上打开「设置 → 本地服务与桌面」设置外部 Web UI 访问口令。",["LAN access blocked: set an External Web UI password under Settings → Local services & desktop on the host computer first.","LAN 외부 접속 차단됨: 먼저 클라이언트가 실행 중인 PC의 ‘설정 → 로컬 서비스 및 데스크톱’에서 외부 Web UI 비밀번호를 설정하세요.","LAN からのアクセスは制限されています：先にクライアントを実行中の PC で「設定 → ローカルサービスとデスクトップ」から外部 Web UI パスワードを設定してください。"]],
   ["出于安全考虑，仅允许在运行客户端的本机修改客户端配置。",["For security, client settings can only be modified on the host computer.","보안을 위해 클라이언트 설정은 호스트 컴퓨터에서만 변경할 수 있습니다.","セキュリティのため、クライアント設定は実行中のホスト PC からのみ変更できます。"]],
   ["已复制临时流媒体地址（6 小时内有效）",["Temporary stream URL copied (valid for 6 hours)","임시 스트리밍 주소를 복사했습니다 (6시간 유효)","一時ストリーミング URL をコピーしました（6時間有効）"]],
+  ["客户端权限",["Desktop / CLI access","클라이언트 권한","クライアント権限"]],
+  ["允许桌面与 CLI 客户端接入（目录镜像同步与文件管理，不含凭证管理与全局站点设置）",["Allow desktop and CLI client connection (directory sync and file management; excludes token management and global site settings)","데스크톱 및 CLI 클라이언트 연결 허용 (디렉터리 동기화 및 파일 관리, 토큰 관리 및 전역 사이트 설정 제외)","デスクトップおよび CLI クライアントの接続を許可（ディレクトリ同期とファイル管理のみ。トークン管理と全体設定は除外）"]],
+  ["桌面 / CLI 客户端",["Desktop / CLI client","데스크톱 / CLI 클라이언트","デスクトップ / CLI"]],
+  ["关闭上传 API（仅限客户端或 WebDAV）",["Disable upload API (client or WebDAV only)","업로드 API 비활성화 (클라이언트 또는 WebDAV 전용)","アップロード API 無効（クライアントまたは WebDAV 専用）"]],
+  ["例如：主力台式机 / 博客 PicGo",["e.g. Home Desktop / Blog PicGo","예: 메인 데스크톱 / 블로그 PicGo","例：メイン PC / ブログ PicGo"]],
+  ["为桌面/CLI 客户端、上传工具（PicGo、ShareX）与 WebDAV 签发可独立作废的分权凭证和日限额。",["Issue independently revocable scoped credentials and daily quotas for desktop/CLI clients, upload tools (PicGo, ShareX), and WebDAV.","데스크톱/CLI 클라이언트, 업로드 도구(PicGo, ShareX) 및 WebDAV용으로 개별 폐기 가능한 권한 분리 토큰과 일일 한도를 발급합니다.","デスクトップ/CLI クライアント、アップロードツール（PicGo、ShareX）、WebDAV 向けに個別失効可能な権限分離トークンと日次上限を発行します。"]],
+  ["创建分权凭证后可用于桌面客户端连接、PicGo/ShareX 自动上传，或配合上方端点挂载 WebDAV。",["Create scoped tokens for desktop client sync, PicGo/ShareX automated uploads, or mounting WebDAV above.","권한 분리 토큰을 생성해 데스크톱 클라이언트 연결, PicGo/ShareX 자동 업로드 또는 WebDAV 마운트에 사용하세요.","権限分離トークンを作成して、デスクトップクライアント接続、PicGo/ShareX 自動アップロード、または WebDAV マ운トに利用できます。"]],
+  ["请至少启用一项客户端同步、上传 API 或 WebDAV 权限。",["Enable at least one of Desktop/CLI access, Upload API, or WebDAV access.","클라이언트 동기화, 업로드 API 또는 WebDAV 권한 중 하나 이상을 활성화하세요.","クライアント同期、アップロード API、または WebDAV 権限のいずれか 1 つ以上を有効にしてください。"]],
+  ["请至少启用一项客户端同步、上传 API 或 WebDAV 权限",["Enable at least one of Desktop/CLI access, Upload API, or WebDAV access.","클라이언트 동기화, 업로드 API 또는 WebDAV 권한 중 하나 이상을 활성화하세요.","クライアント同期、アップロード API、または WebDAV 権限のいずれか 1 つ以上を有効にしてください。"]],
+  ["此操作需要云端主管理员密钥权限，当前设备专用凭证无权执行",["This action requires the root administrator key; device-scoped tokens are not permitted.","이 작업은 루트 관리자 키 권한이 필요하며 기기 전용 토큰으로는 실행할 수 없습니다.","この操作にはルート管理者キーが必要です。端末専用トークンでは実行できません。"]],
+  ["该设备凭证今日上传额度已用尽",["This device token has reached today's upload quota.","이 기기 토큰의 오늘 업로드 한도를 모두 사용했습니다.","この端末トークンの本日のアップロード上限に達しました。"]],
+  ["当前使用设备专用凭证连接",["Connected with a device-scoped credential","기기 전용 토큰으로 연결됨","端末専用トークンで接続中"]],
+  ["出于安全隔离，设备专用凭证无法查看、签发或作废其他凭证；如需管理凭证，请使用主管理员密钥登录云端网页后台操作。",["For security isolation, device-scoped tokens cannot view, issue, or revoke tokens. Sign in to the cloud web console with the root administrator key to manage credentials.","보안 격리를 위해 기기 전용 토큰으로는 다른 토큰을 조회·발급·폐기할 수 없습니다. 토큰을 관리하려면 루트 관리자 키로 클라우드 웹 콘솔에 로그인하세요.","セキュリティ分離のため、端末専用トークンでは他のトークンの閲覧・発行・失効はできません。トークンを管理するにはルート管理者キーでクラウド管理画面にログインしてください。"]],
+  ["设备凭证 / 管理员密钥",["Device token / Administrator key","기기 토큰 / 관리자 키","端末トークン / 管理者キー"]],
+  ["填入云端签发的设备专用凭证（推荐）或 ADMIN_TOKEN",["Enter a cloud-issued device token (recommended) or ADMIN_TOKEN","클라우드에서 발급한 기기 전용 토큰(권장) 또는 ADMIN_TOKEN 입력","クラウドで発行した端末専用トークン（推奨）または ADMIN_TOKEN を入力"]],
+  ["可在云端后台「凭证 → 新建凭证」勾选客户端权限签发独立设备密钥，支持按设备查看活跃时间与随时单机吊销",["Issue a dedicated device token under Tokens → New token (check Desktop/CLI access) in the cloud console for per-device activity tracking and instant revocation","클라우드 콘솔의 ‘토큰 → 새 토큰’에서 클라이언트 권한을 체크해 기기별 활성 시간 확인 및 개별 폐기가 가능한 전용 키를 발급할 수 있습니다","クラウド管理画面の「トークン → 新規作成」でクライアント権限を有効にすると、端末ごとの最終利用確認や個別失効が可能な専用キーを発行できます"]],
 ]);
 
 function preferredLanguage() {
