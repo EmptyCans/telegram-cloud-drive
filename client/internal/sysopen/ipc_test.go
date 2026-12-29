@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"testing"
+	"time"
 )
 
 func TestDesktopIPCRoundTripAndPIDGuard(t *testing.T) {
@@ -30,8 +31,11 @@ func TestDesktopIPCRoundTripAndPIDGuard(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	// Write IPC info with a different PID so SendCommandToRunning doesn't skip self.
-	otherPID := os.Getpid() + 100000
+	// Use the live parent test-runner PID so isProcessAlive passes without matching os.Getpid().
+	otherPID := os.Getppid()
+	if otherPID <= 0 || otherPID == os.Getpid() {
+		otherPID = 0
+	}
 	if err := WriteIPCFile(dir, IPCInfo{PID: otherPID, Origin: ts.URL, Token: tok}); err != nil {
 		t.Fatalf("WriteIPCFile failed: %v", err)
 	}
@@ -59,5 +63,30 @@ func TestDesktopIPCRoundTripAndPIDGuard(t *testing.T) {
 	RemoveIPCFile(dir, otherPID)
 	if _, err := ReadIPCFile(dir); !os.IsNotExist(err) {
 		t.Fatalf("expected file removed, got err=%v", err)
+	}
+}
+
+func TestSendCommandToRunningFastFailsAndCleansDeadPID(t *testing.T) {
+	dir := t.TempDir()
+	const deadPID = 99999991
+	if err := WriteIPCFile(dir, IPCInfo{
+		PID:    deadPID,
+		Origin: "http://127.0.0.1:1",
+		Token:  "stale-crash-token",
+	}); err != nil {
+		t.Fatalf("WriteIPCFile failed: %v", err)
+	}
+
+	start := time.Now()
+	ok, err := SendCommandToRunning(dir, DesktopCommand{Action: "focus"})
+	elapsed := time.Since(start)
+	if ok || err == nil {
+		t.Fatalf("expected SendCommandToRunning to fail for dead PID, got ok=%v err=%v", ok, err)
+	}
+	if elapsed > 250*time.Millisecond {
+		t.Fatalf("expected dead PID precheck to fast-fail without TCP timeout, took %s", elapsed)
+	}
+	if _, statErr := ReadIPCFile(dir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected stale IPC file to be removed automatically, got err=%v", statErr)
 	}
 }

@@ -3,10 +3,20 @@
 package sysopen
 
 import (
+	"errors"
 	"fmt"
 	"os/exec"
 	"runtime"
+	"syscall"
 )
+
+func isProcessAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	err := syscall.Kill(pid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
+}
 
 func ResolveDefaultMediaPlayer(_ string) (string, bool) {
 	return "", false

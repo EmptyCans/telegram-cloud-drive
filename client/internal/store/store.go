@@ -1,12 +1,14 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -127,26 +129,49 @@ type PathResolution struct {
 }
 
 type Store struct {
-	db *sql.DB
+	writeDB *sql.DB
+	readDB  *sql.DB
 }
 
 func Open(dbPath string) (*Store, error) {
-	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)", dbPath)
-	db, err := sql.Open("sqlite", dsn)
+	writeDSN := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)", dbPath)
+	writeDB, err := sql.Open("sqlite", writeDSN)
 	if err != nil {
-		return nil, fmt.Errorf("open sqlite: %w", err)
+		return nil, fmt.Errorf("open sqlite writer: %w", err)
 	}
-	db.SetMaxOpenConns(1)
-	s := &Store{db: db}
+	writeDB.SetMaxOpenConns(1)
+
+	s := &Store{writeDB: writeDB, readDB: writeDB}
 	if err := s.initSchema(context.Background()); err != nil {
-		_ = db.Close()
+		_ = writeDB.Close()
 		return nil, err
+	}
+
+	isMemory := dbPath == ":memory:" || strings.Contains(strings.ToLower(dbPath), "mode=memory")
+	if !isMemory {
+		readDSN := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=query_only(1)", dbPath)
+		readDB, err := sql.Open("sqlite", readDSN)
+		if err != nil {
+			_ = writeDB.Close()
+			return nil, fmt.Errorf("open sqlite reader: %w", err)
+		}
+		readDB.SetMaxOpenConns(4)
+		readDB.SetMaxIdleConns(4)
+		s.readDB = readDB
 	}
 	return s, nil
 }
 
 func (s *Store) Close() error {
-	return s.db.Close()
+	var readErr error
+	if s.readDB != nil && s.readDB != s.writeDB {
+		readErr = s.readDB.Close()
+	}
+	writeErr := s.writeDB.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	return readErr
 }
 
 func (s *Store) initSchema(ctx context.Context) error {
@@ -177,6 +202,9 @@ func (s *Store) initSchema(ctx context.Context) error {
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_entries_parent_active ON entries(parent_id, kind, name COLLATE NOCASE) WHERE deleted_at IS NULL`,
 		`CREATE INDEX IF NOT EXISTS idx_entries_parent_name_active ON entries(parent_id, name, created_at DESC, id) WHERE deleted_at IS NULL`,
+		`CREATE INDEX IF NOT EXISTS idx_entries_parent_kind_created_active ON entries(parent_id, kind DESC, created_at DESC, id) WHERE deleted_at IS NULL`,
+		`CREATE INDEX IF NOT EXISTS idx_entries_folders_active ON entries(kind, name COLLATE NOCASE, id) WHERE deleted_at IS NULL`,
+		`CREATE INDEX IF NOT EXISTS idx_entries_tg_msg_active ON entries(telegram_message_id) WHERE deleted_at IS NULL AND kind = 'file'`,
 		`CREATE INDEX IF NOT EXISTS idx_entries_sync_seq ON entries(sync_seq, id)`,
 		`CREATE TABLE IF NOT EXISTS sync_state (
 			key TEXT PRIMARY KEY,
@@ -199,29 +227,33 @@ func (s *Store) initSchema(ctx context.Context) error {
 		)`,
 	}
 	for _, stmt := range stmts {
-		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+		if _, err := s.writeDB.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("init schema: %w", err)
 		}
 	}
 	// Idempotent column migration for existing local mirror.db files.
-	if _, err := s.db.ExecContext(ctx, `ALTER TABLE entries ADD COLUMN allow_upload INTEGER NOT NULL DEFAULT 0`); err != nil {
+	if _, err := s.writeDB.ExecContext(ctx, `ALTER TABLE entries ADD COLUMN allow_upload INTEGER NOT NULL DEFAULT 0`); err != nil {
 		if !strings.Contains(strings.ToLower(err.Error()), "duplicate column name") {
 			return fmt.Errorf("migrate allow_upload column: %w", err)
 		}
+	}
+	// Purge historical soft-deleted tombstones accumulated by older versions.
+	if _, err := s.writeDB.ExecContext(ctx, `DELETE FROM entries WHERE deleted_at IS NOT NULL`); err != nil {
+		return fmt.Errorf("compact local tombstones: %w", err)
 	}
 	return nil
 }
 
 func (s *Store) GetSyncState(ctx context.Context) (SyncState, error) {
 	var st SyncState
-	err := s.db.QueryRowContext(ctx,
+	err := s.readDB.QueryRowContext(ctx,
 		`SELECT last_seq, last_id, head_seq, last_sync_at FROM sync_state WHERE key = 'main'`,
 	).Scan(&st.LastSeq, &st.LastID, &st.HeadSeq, &st.LastSyncAt)
 	return st, err
 }
 
 func (s *Store) GetKV(ctx context.Context, key string) (value string, updatedAt string, ok bool, err error) {
-	err = s.db.QueryRowContext(ctx, `SELECT value, updated_at FROM kv_cache WHERE key = ?`, key).Scan(&value, &updatedAt)
+	err = s.readDB.QueryRowContext(ctx, `SELECT value, updated_at FROM kv_cache WHERE key = ?`, key).Scan(&value, &updatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", "", false, nil
 	}
@@ -232,7 +264,7 @@ func (s *Store) GetKV(ctx context.Context, key string) (value string, updatedAt 
 }
 
 func (s *Store) SetKV(ctx context.Context, key, value string) error {
-	_, err := s.db.ExecContext(ctx,
+	_, err := s.writeDB.ExecContext(ctx,
 		`INSERT INTO kv_cache (key, value, updated_at) VALUES (?, ?, ?)
 		 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
 		key, value, time.Now().UTC().Format(time.RFC3339Nano),
@@ -241,12 +273,12 @@ func (s *Store) SetKV(ctx context.Context, key, value string) error {
 }
 
 func (s *Store) DeleteKV(ctx context.Context, key string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM kv_cache WHERE key = ?`, key)
+	_, err := s.writeDB.ExecContext(ctx, `DELETE FROM kv_cache WHERE key = ?`, key)
 	return err
 }
 
 func (s *Store) ResetSyncState(ctx context.Context) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.writeDB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -261,11 +293,17 @@ func (s *Store) ResetSyncState(ctx context.Context) error {
 }
 
 func (s *Store) ApplySyncBatch(ctx context.Context, entries []Entry, nextSeq int64, nextID string, headSeq int64, syncedAt string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.writeDB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+
+	delStmt, err := tx.PrepareContext(ctx, `DELETE FROM entries WHERE id = ?`)
+	if err != nil {
+		return err
+	}
+	defer delStmt.Close()
 
 	stmt, err := tx.PrepareContext(ctx, `INSERT INTO entries (
 		id, parent_id, kind, name, mime, size,
@@ -278,7 +316,7 @@ func (s *Store) ApplySyncBatch(ctx context.Context, entries []Entry, nextSeq int
 		?, ?, ?,
 		?, ?, ?, ?,
 		?, ?, ?, ?,
-		?, ?, ?, ?, ?
+		?, ?, ?, ?, NULL
 	) ON CONFLICT(id) DO UPDATE SET
 		parent_id = excluded.parent_id,
 		kind = excluded.kind,
@@ -300,13 +338,19 @@ func (s *Store) ApplySyncBatch(ctx context.Context, entries []Entry, nextSeq int
 		storage_meta = excluded.storage_meta,
 		sync_seq = excluded.sync_seq,
 		created_at = excluded.created_at,
-		deleted_at = excluded.deleted_at`)
+		deleted_at = NULL`)
 	if err != nil {
 		return err
 	}
 	defer stmt.Close()
 
 	for _, entry := range entries {
+		if entry.DeletedAt != nil && strings.TrimSpace(*entry.DeletedAt) != "" {
+			if _, err := delStmt.ExecContext(ctx, entry.ID); err != nil {
+				return err
+			}
+			continue
+		}
 		tagsJSON := "[]"
 		if len(entry.Tags) > 0 {
 			if b, err := json.Marshal(entry.Tags); err == nil {
@@ -332,7 +376,7 @@ func (s *Store) ApplySyncBatch(ctx context.Context, entries []Entry, nextSeq int
 			entry.TelegramFileID, entry.TelegramMessageID, entry.TelegramChatID,
 			tagsJSON, entry.ShareCode, entry.ShareExpiresAt, boolToInt(entry.AllowUpload),
 			boolToInt(entry.ImageHost), entry.ImageCode, allowlist, boolToInt(entry.ImageBlocked),
-			mode, meta, entry.SyncSeq, entry.CreatedAt, entry.DeletedAt,
+			mode, meta, entry.SyncSeq, entry.CreatedAt,
 		); err != nil {
 			return err
 		}
@@ -406,7 +450,7 @@ func scanEntry(scanner interface{ Scan(dest ...any) error }) (*Entry, error) {
 }
 
 func (s *Store) GetByID(ctx context.Context, id string) (*Entry, error) {
-	row := s.db.QueryRowContext(ctx,
+	row := s.readDB.QueryRowContext(ctx,
 		`SELECT `+entrySelectCols+` FROM entries WHERE id = ? AND deleted_at IS NULL LIMIT 1`, id)
 	e, err := scanEntry(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -419,12 +463,12 @@ func (s *Store) ListChildren(ctx context.Context, parentID *string) ([]Entry, er
 	var rows *sql.Rows
 	var err error
 	if parentID == nil || *parentID == "" {
-		rows, err = s.db.QueryContext(ctx,
+		rows, err = s.readDB.QueryContext(ctx,
 			`SELECT `+entrySelectCols+` FROM entries
 			 WHERE parent_id IS NULL AND deleted_at IS NULL
 			 ORDER BY created_at DESC, id DESC`)
 	} else {
-		rows, err = s.db.QueryContext(ctx,
+		rows, err = s.readDB.QueryContext(ctx,
 			`SELECT `+entrySelectCols+` FROM entries
 			 WHERE parent_id = ? AND deleted_at IS NULL
 			 ORDER BY created_at DESC, id DESC`, *parentID)
@@ -459,7 +503,7 @@ func (s *Store) Search(ctx context.Context, query string, limit int) ([]Entry, e
 		limit = 100
 	}
 	q := strings.TrimSpace(query)
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.readDB.QueryContext(ctx,
 		`SELECT `+entrySelectCols+` FROM entries
 		 WHERE deleted_at IS NULL AND (? = '' OR instr(lower(name), lower(?)) > 0)
 		 ORDER BY kind DESC, created_at DESC, id ASC LIMIT ?`, q, q, limit)
@@ -594,7 +638,7 @@ func (s *Store) QueryEntries(ctx context.Context, opt QueryOptions) (QueryResult
 	if opt.FocusID != "" {
 		focusParams := append(append([]any{}, params...), opt.FocusID)
 		var pos int
-		err := s.db.QueryRowContext(ctx,
+		err := s.readDB.QueryRowContext(ctx,
 			ctePrefix+`SELECT position FROM (
 				SELECT id, row_number() OVER (ORDER BY `+sortOrder+`) - 1 AS position
 				FROM entries WHERE `+where+`
@@ -610,7 +654,7 @@ func (s *Store) QueryEntries(ctx context.Context, opt QueryOptions) (QueryResult
 	}
 
 	queryParams := append(append([]any{}, params...), limit+1, offset)
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.readDB.QueryContext(ctx,
 		ctePrefix+`SELECT `+entrySelectCols+` FROM entries WHERE `+where+` ORDER BY `+sortOrder+` LIMIT ? OFFSET ?`,
 		queryParams...,
 	)
@@ -664,7 +708,7 @@ func buildTypeFilter(typ string) (string, []any) {
 }
 
 func (s *Store) ListFolders(ctx context.Context) ([]Entry, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.readDB.QueryContext(ctx,
 		`SELECT `+entrySelectCols+` FROM entries
 		 WHERE kind = 'folder' AND deleted_at IS NULL
 		 ORDER BY name COLLATE NOCASE, id`)
@@ -688,11 +732,11 @@ func (s *Store) IsInImageHost(ctx context.Context, folderID *string) (bool, erro
 		return false, nil
 	}
 	var hit int
-	err := s.db.QueryRowContext(ctx, `WITH RECURSIVE anc(id, parent_id, image_host) AS (
-		SELECT id, parent_id, image_host FROM entries WHERE id = ? AND kind = 'folder' AND deleted_at IS NULL
-		UNION ALL
-		SELECT e.id, e.parent_id, e.image_host FROM entries e JOIN anc a ON e.id = a.parent_id
-		WHERE e.kind = 'folder' AND e.deleted_at IS NULL
+	err := s.readDB.QueryRowContext(ctx, `WITH RECURSIVE anc(id, parent_id, image_host, depth) AS (
+		SELECT id, parent_id, image_host, 0 FROM entries WHERE id = ? AND kind = 'folder' AND deleted_at IS NULL
+		UNION
+		SELECT e.id, e.parent_id, e.image_host, a.depth + 1 FROM entries e JOIN anc a ON e.id = a.parent_id
+		WHERE e.kind = 'folder' AND e.deleted_at IS NULL AND a.depth < 64
 	) SELECT EXISTS (SELECT 1 FROM anc WHERE image_host = 1)`, *folderID).Scan(&hit)
 	return hit != 0, err
 }
@@ -705,12 +749,12 @@ func (s *Store) CollectUnsharedTelegramRefs(ctx context.Context, rootEntryID str
 	if rootEntryID == "" {
 		return nil, nil
 	}
-	rows, err := s.db.QueryContext(ctx, `WITH RECURSIVE subtree(id) AS (
-		SELECT id FROM entries WHERE id = ? AND deleted_at IS NULL
-		UNION ALL
-		SELECT e.id FROM entries e
+	rows, err := s.readDB.QueryContext(ctx, `WITH RECURSIVE subtree(id, depth) AS (
+		SELECT id, 0 FROM entries WHERE id = ? AND deleted_at IS NULL
+		UNION
+		SELECT e.id, sub.depth + 1 FROM entries e
 		JOIN subtree sub ON e.parent_id = sub.id
-		WHERE e.deleted_at IS NULL
+		WHERE e.deleted_at IS NULL AND sub.depth < 64
 	)
 	SELECT id, telegram_chat_id, telegram_message_id
 	FROM entries
@@ -755,14 +799,14 @@ func (s *Store) CollectChildFileTelegramRefs(ctx context.Context, parentID *stri
 		err  error
 	)
 	if parentID == nil || *parentID == "" {
-		rows, err = s.db.QueryContext(ctx,
+		rows, err = s.readDB.QueryContext(ctx,
 			`SELECT id, telegram_chat_id, telegram_message_id
 			 FROM entries
 			 WHERE parent_id IS NULL AND name = ? AND kind = 'file' AND deleted_at IS NULL`,
 			name,
 		)
 	} else {
-		rows, err = s.db.QueryContext(ctx,
+		rows, err = s.readDB.QueryContext(ctx,
 			`SELECT id, telegram_chat_id, telegram_message_id
 			 FROM entries
 			 WHERE parent_id = ? AND name = ? AND kind = 'file' AND deleted_at IS NULL`,
@@ -840,7 +884,7 @@ func (s *Store) FilterUnsharedTelegramRefs(ctx context.Context, candidates []Tel
 		for i, m := range chunk {
 			args[i] = m
 		}
-		rows, err := s.db.QueryContext(ctx,
+		rows, err := s.readDB.QueryContext(ctx,
 			`SELECT id, telegram_chat_id, telegram_message_id
 			 FROM entries
 			 WHERE deleted_at IS NULL
@@ -942,12 +986,12 @@ func (s *Store) ResolvePath(ctx context.Context, rawPath string) (PathResolution
 func (s *Store) findChildByName(ctx context.Context, parentID *string, name string) (*Entry, error) {
 	var row *sql.Row
 	if parentID == nil || *parentID == "" {
-		row = s.db.QueryRowContext(ctx,
+		row = s.readDB.QueryRowContext(ctx,
 			`SELECT `+entrySelectCols+` FROM entries
 			 WHERE parent_id IS NULL AND name = ? AND deleted_at IS NULL
 			 ORDER BY created_at DESC, id DESC LIMIT 1`, name)
 	} else {
-		row = s.db.QueryRowContext(ctx,
+		row = s.readDB.QueryRowContext(ctx,
 			`SELECT `+entrySelectCols+` FROM entries
 			 WHERE parent_id = ? AND name = ? AND deleted_at IS NULL
 			 ORDER BY created_at DESC, id DESC LIMIT 1`, *parentID, name)
@@ -981,7 +1025,7 @@ func (s *Store) EntryPath(ctx context.Context, id string) (string, error) {
 
 func (s *Store) Stats(ctx context.Context) (Stats, error) {
 	var st Stats
-	err := s.db.QueryRowContext(ctx, `SELECT
+	err := s.readDB.QueryRowContext(ctx, `SELECT
 		COALESCE(SUM(CASE WHEN kind = 'folder' THEN 1 ELSE 0 END), 0),
 		COALESCE(SUM(CASE WHEN kind = 'file' THEN 1 ELSE 0 END), 0),
 		COALESCE(SUM(CASE WHEN kind = 'file' AND storage_mode = 'direct' THEN 1 ELSE 0 END), 0),
@@ -995,7 +1039,7 @@ func (s *Store) Stats(ctx context.Context) (Stats, error) {
 
 func (s *Store) GetPeerAccessHash(ctx context.Context, chatID int64) (int64, bool, error) {
 	var hash int64
-	err := s.db.QueryRowContext(ctx, `SELECT access_hash FROM tg_peers WHERE chat_id = ?`, chatID).Scan(&hash)
+	err := s.readDB.QueryRowContext(ctx, `SELECT access_hash FROM tg_peers WHERE chat_id = ?`, chatID).Scan(&hash)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, false, nil
 	}
@@ -1006,7 +1050,7 @@ func (s *Store) GetPeerAccessHash(ctx context.Context, chatID int64) (int64, boo
 }
 
 func (s *Store) SavePeerAccessHash(ctx context.Context, chatID, accessHash int64, title string) error {
-	_, err := s.db.ExecContext(ctx,
+	_, err := s.writeDB.ExecContext(ctx,
 		`INSERT INTO tg_peers (chat_id, access_hash, title, updated_at)
 		 VALUES (?, ?, ?, ?)
 		 ON CONFLICT(chat_id) DO UPDATE SET access_hash = excluded.access_hash, title = excluded.title, updated_at = excluded.updated_at`,
@@ -1016,27 +1060,21 @@ func (s *Store) SavePeerAccessHash(ctx context.Context, chatID, accessHash int64
 }
 
 func sortEntries(items []Entry) {
-	// Insertion/simple sort: folders first, then case-insensitive name.
-	for i := 1; i < len(items); i++ {
-		cur := items[i]
-		j := i - 1
-		for j >= 0 && entryLess(cur, items[j]) {
-			items[j+1] = items[j]
-			j--
+	if len(items) < 2 {
+		return
+	}
+	slices.SortFunc(items, func(a, b Entry) int {
+		if a.Kind != b.Kind {
+			if a.Kind == "folder" {
+				return -1
+			}
+			return 1
 		}
-		items[j+1] = cur
-	}
-}
-
-func entryLess(a, b Entry) bool {
-	if a.Kind != b.Kind {
-		return a.Kind == "folder"
-	}
-	la, lb := strings.ToLower(a.Name), strings.ToLower(b.Name)
-	if la != lb {
-		return la < lb
-	}
-	return a.ID < b.ID
+		if c := cmp.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name)); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.ID, b.ID)
+	})
 }
 
 func nullStrPtr(ns sql.NullString) *string {

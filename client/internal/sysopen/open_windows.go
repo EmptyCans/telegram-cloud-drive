@@ -3,6 +3,7 @@
 package sysopen
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -13,18 +14,47 @@ import (
 )
 
 var (
-	modShlwapi          = syscall.NewLazyDLL("shlwapi.dll")
-	procAssocQueryStrW  = modShlwapi.NewProc("AssocQueryStringW")
-	modShell32          = syscall.NewLazyDLL("shell32.dll")
-	procShellExecuteW   = modShell32.NewProc("ShellExecuteW")
+	modShlwapi             = syscall.NewLazyDLL("shlwapi.dll")
+	procAssocQueryStrW     = modShlwapi.NewProc("AssocQueryStringW")
+	modShell32             = syscall.NewLazyDLL("shell32.dll")
+	procShellExecuteW      = modShell32.NewProc("ShellExecuteW")
+	modKernel32            = syscall.NewLazyDLL("kernel32.dll")
+	procOpenProcess        = modKernel32.NewProc("OpenProcess")
+	procGetExitCodeProcess = modKernel32.NewProc("GetExitCodeProcess")
 )
 
 const (
-	assocFNone          = 0x00000000
-	assocStrExecutable  = 2
-	swShowNormal        = 1
-	seErrNoAssoc        = 31
+	assocFNone                     = 0x00000000
+	assocStrExecutable             = 2
+	swShowNormal                   = 1
+	seErrNoAssoc                   = 31
+	processQueryLimitedInformation = 0x1000
+	stillActiveExitCode            = 259
+	winErrAccessDenied             = syscall.Errno(5)
 )
+
+func isProcessAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	h, _, err := procOpenProcess.Call(
+		uintptr(processQueryLimitedInformation),
+		0,
+		uintptr(uint32(pid)),
+	)
+	if h == 0 {
+		// ERROR_ACCESS_DENIED indicates the PID exists under higher privileges.
+		return errors.Is(err, winErrAccessDenied)
+	}
+	defer syscall.CloseHandle(syscall.Handle(h))
+
+	var exitCode uint32
+	r1, _, _ := procGetExitCodeProcess.Call(h, uintptr(unsafe.Pointer(&exitCode)))
+	if r1 == 0 {
+		return true
+	}
+	return exitCode == stillActiveExitCode
+}
 
 // ResolveDefaultMediaPlayer queries the Windows shell file association for ext
 // (e.g. ".mp4") and returns a desktop executable path if it appears capable of

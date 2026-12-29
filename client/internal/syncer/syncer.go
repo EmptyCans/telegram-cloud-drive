@@ -83,8 +83,8 @@ func (s *Syncer) syncLocked(ctx context.Context) (Result, error) {
 			seq, id = 0, ""
 			continue
 		}
-		if page.HasMore && page.NextSeq == seq && page.NextID == id {
-			return res, fmt.Errorf("sync cursor stalled at seq=%d id=%q", seq, id)
+		if page.NextSeq < seq || (page.HasMore && page.NextSeq == seq && page.NextID <= id) {
+			return res, fmt.Errorf("sync cursor failed to advance from seq=%d id=%q to next_seq=%d next_id=%q", seq, id, page.NextSeq, page.NextID)
 		}
 		syncedAt := page.ServerTime
 		if syncedAt == "" {

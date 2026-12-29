@@ -116,6 +116,10 @@ func SendCommandToRunning(dataDir string, cmd DesktopCommand) (bool, error) {
 	if info.PID > 0 && info.PID == os.Getpid() {
 		return false, errors.New("ipc file points to current process")
 	}
+	if info.PID > 0 && !isProcessAlive(info.PID) {
+		RemoveIPCFile(dataDir, info.PID)
+		return false, os.ErrProcessDone
+	}
 
 	AllowSetForegroundWindow(info.PID)
 
@@ -130,11 +134,15 @@ func SendCommandToRunning(dataDir string, cmd DesktopCommand) (bool, error) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Desktop-Token", info.Token)
 
-	// Explicitly bypass any system HTTP proxy when talking to 127.0.0.1.
+	// Explicitly bypass any system HTTP proxy when talking to 127.0.0.1 and keep
+	// loopback TCP dial fast so recycled PIDs on closed ports never stall startup.
 	client := &http.Client{
-		Timeout: 2 * time.Second,
+		Timeout: 1500 * time.Millisecond,
 		Transport: &http.Transport{
 			Proxy: nil,
+			DialContext: (&net.Dialer{
+				Timeout: 300 * time.Millisecond,
+			}).DialContext,
 		},
 	}
 	resp, err := client.Do(req)
