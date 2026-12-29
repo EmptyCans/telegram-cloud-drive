@@ -368,8 +368,7 @@ describe("Public Shares, Image Host Referer Guard & Streaming Edge Cases", () =>
     expect(res.status).toBe(416);
   });
 
-  // Known Audit Defect [02-audit §1.4]: /api/entries/:id/download and /api/share/:code/download only allow GET and reject HEAD with 404.
-  it.fails("supports HEAD probes on /api/entries/:id/download and /api/share/:code/download", async () => {
+  it("supports HEAD probes on /api/entries/:id/download and /api/share/:code/download", async () => {
     const file = await seedFile(env.DB, {
       name: "probe.bin",
       content: "0123456789",
@@ -382,10 +381,16 @@ describe("Public Shares, Image Host Referer Guard & Streaming Edge Cases", () =>
     });
     expect(adminHead.status).toBe(200);
     expect(adminHead.headers.get("Content-Length")).toBe("10");
+
+    const shareHead = await SELF.fetch(testUrl("/api/share/HeadShr12345/download"), {
+      method: "HEAD",
+      headers: { "Sec-Fetch-Site": "same-origin" }
+    });
+    expect(shareHead.status).toBe(200);
+    expect(shareHead.headers.get("Content-Length")).toBe("10");
   });
 
-  // Known Audit Defect [02-audit §1.4]: HEAD request with Range returns early before copying Content-Range header.
-  it.fails("preserves Content-Range header on HEAD requests with a valid Range", async () => {
+  it("preserves Content-Range header on HEAD requests with a valid Range", async () => {
     const folder = await seedFolder(env.DB, { name: "ImgHead", imageHost: true });
     await seedFile(env.DB, {
       parentId: folder.id,

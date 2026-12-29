@@ -1,10 +1,13 @@
 import { SELF, env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import {
+  TEST_ADMIN_TOKEN,
+  TEST_ORIGIN,
   TINY_PNG_BYTES,
   adminHeaders,
   basicAuthHeaders,
   createApiToken,
+  readResponseText,
   seedFile,
   seedFolder,
   testUrl
@@ -33,6 +36,164 @@ describe("Authentication Isolation & API Token Governance", () => {
       });
       expect(apiTokenAsAdmin.status).toBe(401);
     }
+  });
+
+  it("issues signed HttpOnly session cookies, enforces CSRF origin checks on Cookie mutations, and supports global revoke-all", async () => {
+    // 1. Wrong secret on POST /api/session -> 401 without Set-Cookie
+    const badLogin = await SELF.fetch(testUrl("/api/session"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: TEST_ORIGIN },
+      body: JSON.stringify({ token: "wrong-admin-secret" })
+    });
+    expect(badLogin.status).toBe(401);
+    expect(badLogin.headers.get("Set-Cookie")).toBeNull();
+
+    // 2. Non-persistent login omits Max-Age; persistent (remember: true) sets 30-day Max-Age + HttpOnly + SameSite=Lax + Secure
+    const sessionLogin = await SELF.fetch(testUrl("/api/session"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: TEST_ORIGIN },
+      body: JSON.stringify({ token: TEST_ADMIN_TOKEN, remember: false })
+    });
+    expect(sessionLogin.status).toBe(200);
+    const sessionSetCookie = sessionLogin.headers.get("Set-Cookie");
+    expect(sessionSetCookie).toContain("tcd_session=v1.1.");
+    expect(sessionSetCookie).toContain("HttpOnly");
+    expect(sessionSetCookie).toContain("SameSite=Lax");
+    expect(sessionSetCookie).toContain("Secure");
+    expect(sessionSetCookie).not.toContain("Max-Age=");
+
+    const rememberLogin = await SELF.fetch(testUrl("/api/session"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: TEST_ORIGIN },
+      body: JSON.stringify({ token: TEST_ADMIN_TOKEN, remember: true })
+    });
+    expect(rememberLogin.status).toBe(200);
+    expect(await rememberLogin.json()).toMatchObject({
+      ok: true,
+      auth_mode: "cookie",
+      principal: "admin",
+      persistent: true
+    });
+    const rememberSetCookie = rememberLogin.headers.get("Set-Cookie");
+    expect(rememberSetCookie).toContain("Max-Age=2592000");
+    const cookiePair = rememberSetCookie.split(";")[0];
+
+    // 3. Cookie authenticates GET /api/session, GET /api/entries, and Range media streaming without Authorization header
+    const checkSession = await SELF.fetch(testUrl("/api/session"), {
+      headers: { Cookie: cookiePair }
+    });
+    expect(checkSession.status).toBe(200);
+    expect(await checkSession.json()).toEqual({
+      ok: true,
+      auth_mode: "cookie",
+      principal: "admin"
+    });
+
+    const media = await seedFile(env.DB, {
+      name: "clip.mp4",
+      mime: "video/mp4",
+      content: "0123456789abcdef"
+    });
+    const rangeMedia = await SELF.fetch(testUrl(`/api/entries/${media.id}/download?preview=1`), {
+      headers: { Cookie: cookiePair, Range: "bytes=0-3" }
+    });
+    expect(rangeMedia.status).toBe(206);
+    expect(rangeMedia.headers.get("Vary")).toContain("Cookie");
+    expect(await readResponseText(rangeMedia)).toBe("0123");
+
+    // Cross-site forced GET download via SameSite=Lax top-level navigation is blocked by Sec-Fetch-Site
+    const crossSiteGet = await SELF.fetch(testUrl(`/api/entries/${media.id}/download`), {
+      headers: { Cookie: cookiePair, "Sec-Fetch-Site": "cross-site" }
+    });
+    expect(crossSiteGet.status).toBe(403);
+
+    // 4. Cookie state-changing requests enforce strict same-origin CSRF checks
+    const csrfNoOrigin = await SELF.fetch(testUrl("/api/folders"), {
+      method: "POST",
+      headers: { Cookie: cookiePair, "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "CsrfBlockedNoOrigin" })
+    });
+    expect(csrfNoOrigin.status).toBe(403);
+
+    const csrfEvilOrigin = await SELF.fetch(testUrl("/api/folders"), {
+      method: "POST",
+      headers: {
+        Cookie: cookiePair,
+        Origin: "https://evil.example",
+        "Sec-Fetch-Site": "cross-site",
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ name: "CsrfBlockedEvil" })
+    });
+    expect(csrfEvilOrigin.status).toBe(403);
+
+    const sameOriginMutation = await SELF.fetch(testUrl("/api/folders"), {
+      method: "POST",
+      headers: {
+        Cookie: cookiePair,
+        Origin: TEST_ORIGIN,
+        "Sec-Fetch-Site": "same-origin",
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ name: "CookieCreatedDir" })
+    });
+    expect(sameOriginMutation.status).toBe(201);
+
+    // Explicit bad Bearer header must NOT fall back to valid Cookie
+    const explicitBadBearer = await SELF.fetch(testUrl("/api/entries"), {
+      headers: { Authorization: "Bearer invalid-token", Cookie: cookiePair }
+    });
+    expect(explicitBadBearer.status).toBe(401);
+
+    // Tampered signature is rejected with 401
+    const tamperedCookie = cookiePair.slice(0, -2) + (cookiePair.endsWith("AA") ? "BB" : "AA");
+    const tamperedRes = await SELF.fetch(testUrl("/api/entries"), {
+      headers: { Cookie: tamperedCookie }
+    });
+    expect(tamperedRes.status).toBe(401);
+
+    // 5. POST /api/session/revoke-all bumps session_version, invalidating old cookies while keeping Bearer clients working
+    const secondLogin = await SELF.fetch(testUrl("/api/session"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: TEST_ORIGIN },
+      body: JSON.stringify({ token: TEST_ADMIN_TOKEN, remember: true })
+    });
+    const secondCookie = secondLogin.headers.get("Set-Cookie").split(";")[0];
+
+    const revokeRes = await SELF.fetch(testUrl("/api/session/revoke-all"), {
+      method: "POST",
+      headers: {
+        Cookie: cookiePair,
+        Origin: TEST_ORIGIN,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ keep_current: true, remember: true })
+    });
+    expect(revokeRes.status).toBe(200);
+    const freshAfterRevokeCookie = revokeRes.headers.get("Set-Cookie").split(";")[0];
+    expect(freshAfterRevokeCookie).toContain("tcd_session=v1.2.");
+
+    // Both v1.1 cookies are now rejected immediately, while kept v1.2 cookie and Bearer ADMIN_TOKEN remain valid
+    expect(
+      (await SELF.fetch(testUrl("/api/session"), { headers: { Cookie: cookiePair } })).status
+    ).toBe(401);
+    expect(
+      (await SELF.fetch(testUrl("/api/session"), { headers: { Cookie: secondCookie } })).status
+    ).toBe(401);
+    expect(
+      (await SELF.fetch(testUrl("/api/session"), { headers: { Cookie: freshAfterRevokeCookie } })).status
+    ).toBe(200);
+    expect(
+      (await SELF.fetch(testUrl("/api/session"), { headers: adminHeaders() })).status
+    ).toBe(200);
+
+    // 6. DELETE /api/session clears cookie with Max-Age=0
+    const logoutRes = await SELF.fetch(testUrl("/api/session"), {
+      method: "DELETE",
+      headers: { Cookie: freshAfterRevokeCookie, Origin: TEST_ORIGIN }
+    });
+    expect(logoutRes.status).toBe(200);
+    expect(logoutRes.headers.get("Set-Cookie")).toContain("Max-Age=0");
   });
 
   it("validates token creation constraints and enforces scope × webdav_access matrix", async () => {

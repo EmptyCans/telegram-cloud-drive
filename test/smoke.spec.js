@@ -15,7 +15,8 @@ describe("Worker Vitest Harness & Migration Smoke Suite", () => {
     expect(await cfgRes.json()).toEqual({
       title: "云盘",
       description: "",
-      maxUploadMiB: 20
+      maxUploadMiB: 20,
+      cookieAuth: true
     });
 
     const unauthRes = await SELF.fetch(testUrl("/api/session"));
@@ -25,7 +26,7 @@ describe("Worker Vitest Harness & Migration Smoke Suite", () => {
       headers: adminHeaders()
     });
     expect(authRes.status).toBe(200);
-    expect(await authRes.json()).toEqual({ ok: true });
+    expect(await authRes.json()).toEqual({ ok: true, auth_mode: "bearer", principal: "admin" });
 
     const { results: applied } = await env.DB.prepare("SELECT name FROM d1_migrations").all();
     expect(applied.map((r) => r.name)).toContain("0001_baseline_schema.sql");

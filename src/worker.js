@@ -38,6 +38,14 @@ const imageApiCorsHeaders = {
 let cachedConfig = null;
 let cachedConfigUntil = 0;
 const configCacheMs = 20_000;
+const sessionCookieName = "tcd_session";
+const sessionDefaultTtlSec = 24 * 3600;
+const sessionRememberTtlSec = 30 * 24 * 3600;
+const sessionVersionCacheMs = 15_000;
+let cachedSessionVersion = null;
+let cachedSessionVersionUntil = 0;
+let cachedHmacSecret = null;
+let cachedHmacKeyPromise = null;
 const filePathCache = new Map();
 const filePathTtlMs = 45 * 60 * 1000;
 const filePathMaxEntries = 512;
@@ -288,13 +296,245 @@ async function sameSecret(provided, expected) {
   return crypto.subtle.timingSafeEqual(actual, required);
 }
 
-async function requireAdmin(request, env) {
+function toBase64Url(bytes) {
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function fromBase64Url(str) {
+  if (typeof str !== "string" || !str || !/^[A-Za-z0-9_-]+$/.test(str)) return null;
+  const pad = str.length % 4 === 0 ? "" : "=".repeat(4 - (str.length % 4));
+  try {
+    const bin = atob(str.replace(/-/g, "+").replace(/_/g, "/") + pad);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+function randomHex(byteLength = 16) {
+  const buf = new Uint8Array(byteLength);
+  crypto.getRandomValues(buf);
+  return Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function getAdminHmacKey(secret) {
+  if (cachedHmacKeyPromise && cachedHmacSecret === secret) return cachedHmacKeyPromise;
+  cachedHmacSecret = secret;
+  cachedHmacKeyPromise = crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign", "verify"]
+  );
+  return cachedHmacKeyPromise;
+}
+
+function readCookie(request, name) {
+  const raw = request.headers.get("Cookie");
+  if (!raw) return null;
+  for (const part of raw.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq <= 0) continue;
+    if (part.slice(0, eq).trim() === name) {
+      return part.slice(eq + 1).trim();
+    }
+  }
+  return null;
+}
+
+function formatSessionSetCookie(value, url, { maxAgeSec = null } = {}) {
+  const attrs = [
+    `${sessionCookieName}=${value}`,
+    "HttpOnly",
+    "SameSite=Lax",
+    "Path=/"
+  ];
+  if (url.protocol === "https:") attrs.push("Secure");
+  if (maxAgeSec !== null) attrs.push(`Max-Age=${maxAgeSec}`);
+  return attrs.join("; ");
+}
+
+function assertCookieSameOrigin(request, url, { requireExplicitOrigin = false } = {}) {
+  const secSite = (request.headers.get("Sec-Fetch-Site") ?? "").trim().toLowerCase();
+  if (secSite && secSite !== "same-origin" && (requireExplicitOrigin || secSite !== "none")) {
+    throw new HttpError(403, "已拒绝跨站请求");
+  }
+  const rawOrigin = (request.headers.get("Origin") ?? "").trim();
+  let matchedOrigin = false;
+  if (rawOrigin) {
+    if (rawOrigin.toLowerCase() === "null") throw new HttpError(403, "已拒绝跨站请求");
+    let parsedOrigin = null;
+    try {
+      parsedOrigin = new URL(rawOrigin).origin;
+    } catch {}
+    if (parsedOrigin !== url.origin) throw new HttpError(403, "已拒绝跨站请求");
+    matchedOrigin = true;
+  }
+  if (requireExplicitOrigin && !matchedOrigin && secSite !== "same-origin") {
+    const rawReferer = (request.headers.get("Referer") ?? "").trim();
+    let refererMatched = false;
+    if (rawReferer) {
+      try {
+        refererMatched = new URL(rawReferer).origin === url.origin;
+      } catch {}
+    }
+    if (!refererMatched) {
+      throw new HttpError(403, "缺少同源校验头，已拒绝 Cookie 写请求");
+    }
+  }
+}
+
+async function getSessionVersion(db, fresh = false) {
+  const now = Date.now();
+  if (!fresh && cachedSessionVersion !== null && now < cachedSessionVersionUntil) {
+    return cachedSessionVersion;
+  }
+  const row = await db.prepare("SELECT value FROM sync_meta WHERE key = 'session_version'").first();
+  const ver = Number.isSafeInteger(Number(row?.value)) && Number(row?.value) >= 1 ? Number(row.value) : 1;
+  cachedSessionVersion = ver;
+  cachedSessionVersionUntil = now + sessionVersionCacheMs;
+  return ver;
+}
+
+async function bumpSessionVersion(db) {
+  const row = await db.prepare(
+    `INSERT INTO sync_meta (key, value) VALUES ('session_version', 2)
+     ON CONFLICT(key) DO UPDATE SET value = value + 1
+     RETURNING value`
+  ).first();
+  const nextVer = Number(row?.value ?? 2);
+  cachedSessionVersion = nextVer;
+  cachedSessionVersionUntil = Date.now() + sessionVersionCacheMs;
+  return nextVer;
+}
+
+async function signSessionToken(secret, sessionVersion, expSec) {
+  const nonce = randomHex(16);
+  const signingInput = `tcd-web-session-v1.${sessionVersion}.${expSec}.${nonce}`;
+  const key = await getAdminHmacKey(secret);
+  const sigBuf = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(signingInput));
+  return `v1.${sessionVersion}.${expSec}.${nonce}.${toBase64Url(new Uint8Array(sigBuf))}`;
+}
+
+async function verifySessionToken(rawCookie, secret, db) {
+  if (typeof rawCookie !== "string" || rawCookie.length > 256) return null;
+  const parts = rawCookie.split(".");
+  if (parts.length !== 5 || parts[0] !== "v1") return null;
+  const [, verRaw, expRaw, nonce, sigRaw] = parts;
+  if (!/^\d+$/.test(verRaw) || !/^\d+$/.test(expRaw) || !/^[a-f0-9]{16,64}$/i.test(nonce)) return null;
+  const ver = Number(verRaw);
+  const expSec = Number(expRaw);
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (!Number.isSafeInteger(ver) || ver < 1 || !Number.isSafeInteger(expSec) || expSec <= nowSec) {
+    return null;
+  }
+  const sigBytes = fromBase64Url(sigRaw);
+  if (!sigBytes || sigBytes.byteLength !== 32) return null;
+  const key = await getAdminHmacKey(secret);
+  const signingInput = `tcd-web-session-v1.${ver}.${expSec}.${nonce}`;
+  const validSig = await crypto.subtle.verify("HMAC", key, sigBytes, new TextEncoder().encode(signingInput));
+  if (!validSig) return null;
+  const currentVer = await getSessionVersion(db);
+  if (ver !== currentVer) return null;
+  return { version: ver, expSec };
+}
+
+async function createAdminSession(request, env, url) {
+  if (!env.ADMIN_TOKEN || env.ADMIN_TOKEN.length < 8) {
+    throw new HttpError(503, "登录暂不可用，请联系管理员");
+  }
+  assertCookieSameOrigin(request, url, { requireExplicitOrigin: false });
+  const body = await bodyJson(request);
+  const provided = typeof body?.token === "string" ? body.token.trim() : "";
+  if (!provided) throw new HttpError(401, "请输入管理员密钥");
+  if (!await sameSecret(provided, env.ADMIN_TOKEN)) throw new HttpError(401, "管理员密钥不正确");
+
+  const remember = Boolean(body?.remember);
+  const ttlSec = remember
+    ? (body?.ttl_days === 7 ? 7 * 86400 : sessionRememberTtlSec)
+    : sessionDefaultTtlSec;
+  const expSec = Math.floor(Date.now() / 1000) + ttlSec;
+  const db = await database(env);
+  const version = await getSessionVersion(db);
+  const cookieToken = await signSessionToken(env.ADMIN_TOKEN, version, expSec);
+  return json(
+    {
+      ok: true,
+      auth_mode: "cookie",
+      principal: "admin",
+      persistent: remember,
+      expires_at: new Date(expSec * 1000).toISOString()
+    },
+    200,
+    {
+      "Set-Cookie": formatSessionSetCookie(cookieToken, url, {
+        maxAgeSec: remember ? ttlSec : null
+      })
+    }
+  );
+}
+
+function clearAdminSession(request, url) {
+  assertCookieSameOrigin(request, url, { requireExplicitOrigin: false });
+  return json(
+    { ok: true },
+    200,
+    { "Set-Cookie": formatSessionSetCookie("", url, { maxAgeSec: 0 }) }
+  );
+}
+
+async function revokeAllAdminSessions(request, db, env, url, adminAuth) {
+  let keepCurrent = false;
+  let remember = false;
+  const contentLength = Number(request.headers.get("Content-Length") ?? "0");
+  if (contentLength > 0 || request.headers.get("Content-Type")?.includes("application/json")) {
+    const body = await bodyJson(request).catch(() => ({}));
+    keepCurrent = Boolean(body?.keep_current);
+    remember = Boolean(body?.remember);
+  }
+  const nextVersion = await bumpSessionVersion(db);
+  if (keepCurrent && adminAuth.authMode === "cookie") {
+    const ttlSec = remember ? sessionRememberTtlSec : sessionDefaultTtlSec;
+    const expSec = Math.floor(Date.now() / 1000) + ttlSec;
+    const freshToken = await signSessionToken(env.ADMIN_TOKEN, nextVersion, expSec);
+    return json(
+      { ok: true, session_version: nextVersion, kept_current: true },
+      200,
+      {
+        "Set-Cookie": formatSessionSetCookie(freshToken, url, {
+          maxAgeSec: remember ? ttlSec : null
+        })
+      }
+    );
+  }
+  return json(
+    { ok: true, session_version: nextVersion, kept_current: false },
+    200,
+    { "Set-Cookie": formatSessionSetCookie("", url, { maxAgeSec: 0 }) }
+  );
+}
+
+async function requireAdmin(request, env, db, url) {
   if (!env.ADMIN_TOKEN || env.ADMIN_TOKEN.length < 8) {
     throw new HttpError(503, "登录暂不可用，请联系管理员");
   }
   const provided = bearerToken(request);
-  if (!provided) throw new HttpError(401, "请输入管理员密钥");
-  if (!await sameSecret(provided, env.ADMIN_TOKEN)) throw new HttpError(401, "管理员密钥不正确");
+  if (provided) {
+    if (!await sameSecret(provided, env.ADMIN_TOKEN)) throw new HttpError(401, "管理员密钥不正确");
+    return { authMode: "bearer", principal: "admin" };
+  }
+  const rawCookie = readCookie(request, sessionCookieName);
+  if (!rawCookie) throw new HttpError(401, "请输入管理员密钥");
+  const verified = await verifySessionToken(rawCookie, env.ADMIN_TOKEN, db);
+  if (!verified) throw new HttpError(401, "登录已过期，请重新登录");
+  const isSafeMethod = request.method === "GET" || request.method === "HEAD" || request.method === "OPTIONS";
+  assertCookieSameOrigin(request, url, { requireExplicitOrigin: !isSafeMethod });
+  return { authMode: "cookie", principal: "admin", sessionVersion: verified.version };
 }
 
 function validateConfig(value) {
@@ -1059,7 +1299,7 @@ async function streamTelegramItem(request, env, item, { inlineType = null, publi
     } : {
       "Cross-Origin-Resource-Policy": "same-origin",
       "X-Frame-Options": "SAMEORIGIN",
-      "Vary": "Authorization"
+      "Vary": "Authorization, Cookie"
     }),
     "X-Content-Type-Options": "nosniff",
     "Content-Security-Policy": publicCache ? "default-src 'none'; sandbox" : "default-src 'none'; sandbox; frame-ancestors 'self'"
@@ -1115,6 +1355,10 @@ async function streamTelegramItem(request, env, item, { inlineType = null, publi
       headers.set("Content-Length", String(item.size));
     }
   }
+  if (upstream.status === 206) {
+    const contentRange = upstream.headers.get("Content-Range");
+    if (contentRange) headers.set("Content-Range", contentRange);
+  }
   if (request.method === "HEAD") {
     await upstream.body.cancel().catch(() => {});
     return new Response(null, { status: upstream.status, headers });
@@ -1130,10 +1374,6 @@ async function streamTelegramItem(request, env, item, { inlineType = null, publi
     const cachePut = edgeCache.put(cacheKey, new Response(cacheBody, { status: 200, headers: cacheHeaders })).catch(() => {});
     if (ctx?.waitUntil) ctx.waitUntil(cachePut);
     return new Response(clientBody, { status: 200, headers });
-  }
-  if (upstream.status === 206) {
-    const contentRange = upstream.headers.get("Content-Range");
-    if (contentRange) headers.set("Content-Range", contentRange);
   }
   return new Response(upstream.body, { status: upstream.status, headers });
 }
@@ -2416,7 +2656,9 @@ async function handle(request, env, ctx) {
   const url = new URL(request.url);
   const { pathname } = url;
   const { method } = request;
-  if (pathname === "/api/config" && method === "GET") return json(await getConfig(env));
+  if (pathname === "/api/config" && method === "GET") {
+    return json({ ...(await getConfig(env)), cookieAuth: true });
+  }
   if (pathname === "/api/public-shares" && method === "GET") return publicShares(await database(env), url);
   if (pathname === "/api/health" && method === "GET") return json({ status: "ok" });
   if (pathname === "/dav" || pathname.startsWith("/dav/")) {
@@ -2460,7 +2702,7 @@ async function handle(request, env, ctx) {
     return directImage(request, await database(env), env, ctx, directImg[1], url);
   }
   const shortShare = pathname.match(shortSharePath);
-  if (shortShare && method === "GET") {
+  if (shortShare && (method === "GET" || method === "HEAD")) {
     if (url.searchParams.has("file") || url.searchParams.has("folder")) {
       throw new HttpError(404, "分享链接已失效，请索取新的短链接");
     }
@@ -2480,7 +2722,7 @@ async function handle(request, env, ctx) {
     return content(request, db, env, "share_code", code, false);
   }
   const sharedFile = pathname.match(shareDownloadPath);
-  if (sharedFile && method === "GET") {
+  if (sharedFile && (method === "GET" || method === "HEAD")) {
     assertEmbedProtected(request, url);
     const code = sharedFile[1];
     const mediaInline = url.searchParams.get("preview") === "1";
@@ -2505,8 +2747,16 @@ async function handle(request, env, ctx) {
     throw new HttpError(404, "分享链接已失效，请索取新的短链接");
   }
   if (!pathname.startsWith("/api/")) throw new HttpError(404, "地址不存在");
-  await requireAdmin(request, env);
-  if (pathname === "/api/session" && method === "GET") return json({ ok: true });
+  if (pathname === "/api/session" && method === "POST") return createAdminSession(request, env, url);
+  if (pathname === "/api/session" && method === "DELETE") return clearAdminSession(request, url);
+  const db = await database(env);
+  const adminAuth = await requireAdmin(request, env, db, url);
+  if (pathname === "/api/session" && method === "GET") {
+    return json({ ok: true, auth_mode: adminAuth.authMode, principal: adminAuth.principal });
+  }
+  if (pathname === "/api/session/revoke-all" && method === "POST") {
+    return revokeAllAdminSessions(request, db, env, url, adminAuth);
+  }
   if (pathname === "/api/config" && method === "PUT") {
     const input = await bodyJson(request);
     const settings = validateConfig(input);
@@ -2518,9 +2768,8 @@ async function handle(request, env, ctx) {
       if (/429|rate.limit/i.test(error?.message ?? "")) throw new HttpError(429, "配置保存过于频繁，请稍后重试");
       throw error;
     }
-    return json(settings);
+    return json({ ...settings, cookieAuth: true });
   }
-  const db = await database(env);
   if (tokenApiPath.test(pathname)) return handleTokensApi(request, db, pathname);
   if (pathname === "/api/links" && method === "GET") {
     const offset = Math.max(0, Number.parseInt(url.searchParams.get("offset"), 10) || 0);
@@ -2594,7 +2843,7 @@ async function handle(request, env, ctx) {
   }
   const entry = pathname.match(/^\/api\/entries\/([a-f0-9-]{36})(\/(?:preview|download))?$/);
   if (entry) {
-    if (entry[2] && method === "GET") {
+    if (entry[2] && (method === "GET" || method === "HEAD")) {
       const isPreview = entry[2] === "/preview";
       return content(request, db, env, "id", entry[1], isPreview, null, isPreview || url.searchParams.get("preview") === "1");
     }
@@ -2608,6 +2857,10 @@ export default {
   __resetTestCaches() {
     cachedConfig = null;
     cachedConfigUntil = 0;
+    cachedSessionVersion = null;
+    cachedSessionVersionUntil = 0;
+    cachedHmacSecret = null;
+    cachedHmacKeyPromise = null;
     filePathCache.clear();
   },
   async fetch(request, env, ctx) {
@@ -2616,14 +2869,21 @@ export default {
     } catch (error) {
       const pathname = new URL(request.url).pathname;
       const corsHeaders = pathname === "/api/image" || pathname.startsWith("/api/image/") ? imageApiCorsHeaders : undefined;
-      if (error instanceof HttpError) return json({ error: error.message }, error.status, corsHeaders);
-      console.error(JSON.stringify({
-        message: "unhandled_worker_error",
-        method: request.method,
-        path: pathname,
-        error: error instanceof Error ? error.message : String(error)
-      }));
-      return json({ error: "服务暂不可用，请稍后重试" }, 500, corsHeaders);
+      const errRes = error instanceof HttpError
+        ? json({ error: error.message }, error.status, corsHeaders)
+        : json({ error: "服务暂不可用，请稍后重试" }, 500, corsHeaders);
+      if (!(error instanceof HttpError)) {
+        console.error(JSON.stringify({
+          message: "unhandled_worker_error",
+          method: request.method,
+          path: pathname,
+          error: error instanceof Error ? error.message : String(error)
+        }));
+      }
+      if (request.method === "HEAD") {
+        return new Response(null, { status: errRes.status, headers: errRes.headers });
+      }
+      return errRes;
     }
   }
 };
