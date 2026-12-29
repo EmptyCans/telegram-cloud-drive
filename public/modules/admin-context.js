@@ -1,4 +1,5 @@
 import { isClientOnlyFile } from "../media-types.js";
+import { configureDiagnosticsRuntime, isDiagnosticsEnabled } from "../diagnostics.js";
 import { clearCoverCache } from "../media-covers.js";
 import { clearSavedMediaProgress } from "../media-controls.js";
 import { localizeValue, translate } from "../drive-i18n.js";
@@ -340,6 +341,11 @@ export function createAdminContext() {
     state.config = value;
     state.isLocalClient = Boolean(value.localClient);
     state.isDesktopApp = Boolean(value.desktopApp);
+    configureDiagnosticsRuntime({
+      isLocalClient: state.isLocalClient,
+      isDesktopApp: state.isDesktopApp,
+      serverEnabled: typeof value.diagnosticsEnabled === "boolean" ? value.diagnosticsEnabled : undefined
+    });
     const pickPlayerBtn = $("local-pick-player");
     if (pickPlayerBtn) pickPlayerBtn.hidden = !state.isDesktopApp;
     const pickFFmpegBtn = $("local-pick-ffmpeg");
@@ -375,6 +381,9 @@ export function createAdminContext() {
   async function api(path, options = {}, responseType = "json") {
     const headers = new Headers(options.headers);
     if (state.token) headers.set("Authorization", "Bearer " + state.token);
+    if (isDiagnosticsEnabled() && !path.startsWith("/api/local/diag")) {
+      headers.set("X-TCD-Debug", "1");
+    }
     if (options.json !== undefined) {
       headers.set("Content-Type", "application/json");
       options.body = JSON.stringify(options.json);

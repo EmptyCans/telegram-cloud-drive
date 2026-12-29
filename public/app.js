@@ -1,4 +1,5 @@
-import { localizeDrive } from "./drive-i18n.js";
+import { localizeDrive, localizeValue, translate } from "./drive-i18n.js";
+import { mountDiagnosticsConsole } from "./diagnostics.js";
 import { enhanceSelects, syncHeaderHeight } from "./ui-feedback.js";
 import { bindAuthForm, createAdminContext } from "./modules/admin-context.js";
 import { initLinksModule } from "./modules/links.js";
@@ -35,6 +36,11 @@ initWorkspaceRouter(ctx);
 initEntriesModule(ctx);
 bindAuthForm(ctx);
 updateUploadLimitText();
+mountDiagnosticsConsole({
+  translate,
+  localizeValue,
+  onNotify: (msg, isErr = false) => ctx.notice(msg, isErr)
+});
 
 $("open-help").addEventListener("click", () => $("help-dialog").showModal());
 $("help-dialog").addEventListener("click", (event) => {

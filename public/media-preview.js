@@ -257,11 +257,17 @@ export function createMediaPreview(dialog, { load, download, address, openTab, o
         content.append(frame);
         return;
       }
+      const tFetch0 = performance.now();
       const blob = await load(item, type, controller.signal);
+      const fetchMs = Math.max(0.5, Math.round((performance.now() - tFetch0) * 10) / 10);
       if (controller.signal.aborted || !dialog.open) return;
       url = URL.createObjectURL(blob.slice(0, blob.size, type));
       const viewer = createImageViewer(url, {
         alt: item.name,
+        entryId: item.id || "",
+        fileSize: blob.size || item.size || 0,
+        fetchMs,
+        isLocalMode: Boolean(isLocalMode()),
         translate,
         onLoad: ({ width, height }) => {
           if (controller.signal.aborted) return;

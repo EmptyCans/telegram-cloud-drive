@@ -11,6 +11,7 @@ import {
 import { createMediaPreview } from "./media-preview.js";
 import { bindListActionsSync, createScrollLineBox, entryExtension, formatEntryDate, formatEntryKind, formatEntrySize, populateDisplayName } from "./entry-format.js";
 import { localizeDrive, localizeValue, translate } from "./drive-i18n.js";
+import { mountDiagnosticsConsole } from "./diagnostics.js";
 import { bindViewSwitch } from "./view-switch.js";
 import { copyTextSafely, createContextMenuController, createFloatingActionMenuController, createMoreIcon, createToastManager, enhanceSelects, joinMenuGroups, runVisualRefresh, syncHeaderHeight } from "./ui-feedback.js";
 
@@ -19,6 +20,11 @@ localizeDrive();
 enhanceSelects();
 syncHeaderHeight();
 const toasts = createToastManager(translate);
+mountDiagnosticsConsole({
+  translate,
+  localizeValue,
+  onNotify: (msg, isErr = false) => toasts.show(msg, { level: isErr ? "error" : "success" })
+});
 let contextMenu;
 const actionMenus = createFloatingActionMenuController({ onBeforeOpen: () => contextMenu?.close(false) });
 contextMenu = createContextMenuController({ onBeforeOpen: () => actionMenus.close() });

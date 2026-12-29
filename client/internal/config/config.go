@@ -68,10 +68,11 @@ type ServerConfig struct {
 }
 
 type DesktopConfig struct {
-	CloseToTray    *bool  `toml:"close_to_tray"`
-	StartMinimized bool   `toml:"start_minimized"`
-	ExternalPlayer string `toml:"external_player"`
-	FFmpegPath     string `toml:"ffmpeg_path"`
+	CloseToTray        *bool  `toml:"close_to_tray"`
+	StartMinimized     bool   `toml:"start_minimized"`
+	ExternalPlayer     string `toml:"external_player"`
+	FFmpegPath         string `toml:"ffmpeg_path"`
+	DiagnosticsEnabled bool   `toml:"diagnostics_enabled"`
 }
 
 func BoolPtr(v bool) *bool {

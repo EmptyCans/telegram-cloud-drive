@@ -12,6 +12,7 @@ import {
 import { fileIcon } from "./file-icons.js";
 import { bindListActionsSync, createScrollLineBox, entryExtension, formatEntryDate, formatEntryKind, formatEntrySize, populateDisplayName } from "./entry-format.js";
 import { clearLocalizedValue, localizeDrive, localizeValue, translate } from "./drive-i18n.js";
+import { mountDiagnosticsConsole } from "./diagnostics.js";
 import { bindViewSwitch } from "./view-switch.js";
 import { createUploadFeedback, droppedItems, pastedFiles, selectedDirectoryItems, uploadDirectories, uploadFile } from "./uploads.js";
 import { bindAddDock, bindFilterDrawer, bindSidebarTreeToggle, copyTextSafely, createContextMenuController, createFloatingActionMenuController, createMoreIcon, createToastManager, enhanceSelects, joinMenuGroups, promptInput, runVisualRefresh, setAlertBox, syncHeaderHeight } from "./ui-feedback.js";
@@ -21,6 +22,11 @@ localizeDrive();
 enhanceSelects();
 syncHeaderHeight();
 const toasts = createToastManager(translate);
+mountDiagnosticsConsole({
+  translate,
+  localizeValue,
+  onNotify: (msg, isErr = false) => toasts.show(msg, { level: isErr ? "error" : "success" })
+});
 let contextMenu;
 const actionMenus = createFloatingActionMenuController({ onBeforeOpen: () => contextMenu?.close(false) });
 let folderCode = folderCodeFromPath(location.pathname);

@@ -12,6 +12,8 @@ import (
 
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
+
+	"github.com/innboom/telegram-cloud-drive/client/internal/diag"
 )
 
 const (
@@ -56,6 +58,7 @@ func chunkDiskPrefix(chatID int64, messageID int) string {
 type ChunkCache struct {
 	mu       sync.Mutex
 	maxItems int
+	curBytes int64
 	ll       *list.List
 	items    map[chunkCacheKey]*list.Element
 
@@ -93,6 +96,17 @@ func (c *ChunkCache) getDiskStore() PersistentChunkStore {
 	return d
 }
 
+func (c *ChunkCache) MemoryStats() (items int, bytes int64) {
+	if c == nil {
+		return 0, 0
+	}
+	c.mu.Lock()
+	items = c.ll.Len()
+	bytes = c.curBytes
+	c.mu.Unlock()
+	return items, bytes
+}
+
 func (c *ChunkCache) ClearMemory() {
 	if c == nil {
 		return
@@ -100,6 +114,7 @@ func (c *ChunkCache) ClearMemory() {
 	c.mu.Lock()
 	c.ll.Init()
 	c.items = make(map[chunkCacheKey]*list.Element, c.maxItems)
+	c.curBytes = 0
 	c.mu.Unlock()
 }
 
@@ -120,10 +135,16 @@ func (c *ChunkCache) PurgeMessages(chatID int64, messageIDs []int) {
 	for k, el := range c.items {
 		if k.chatID == chatID {
 			if _, match := idSet[k.messageID]; match {
+				if entry, ok := el.Value.(*chunkCacheEntry); ok {
+					c.curBytes -= int64(len(entry.data))
+				}
 				c.ll.Remove(el)
 				delete(c.items, k)
 			}
 		}
+	}
+	if c.curBytes < 0 {
+		c.curBytes = 0
 	}
 	c.mu.Unlock()
 
@@ -176,18 +197,26 @@ func (c *ChunkCache) PutMemory(chatID int64, messageID int, offset int64, data [
 	defer c.mu.Unlock()
 	if el, ok := c.items[key]; ok {
 		c.ll.MoveToFront(el)
-		el.Value.(*chunkCacheEntry).data = data
+		entry := el.Value.(*chunkCacheEntry)
+		c.curBytes += int64(len(data)) - int64(len(entry.data))
+		entry.data = data
 		return
 	}
 	el := c.ll.PushFront(&chunkCacheEntry{key: key, data: data})
 	c.items[key] = el
+	c.curBytes += int64(len(data))
 	for c.ll.Len() > c.maxItems {
 		back := c.ll.Back()
 		if back == nil {
 			break
 		}
+		evicted := back.Value.(*chunkCacheEntry)
+		c.curBytes -= int64(len(evicted.data))
 		c.ll.Remove(back)
-		delete(c.items, back.Value.(*chunkCacheEntry).key)
+		delete(c.items, evicted.key)
+	}
+	if c.curBytes < 0 {
+		c.curBytes = 0
 	}
 }
 
@@ -224,6 +253,9 @@ type StreamReader struct {
 	shared       *ChunkCache
 	sharedChatID int64
 	sharedMsgID  int
+	dcID         int
+	sessionKey   string
+	origin       string
 
 	mu       sync.Mutex
 	offset   int64
@@ -265,6 +297,11 @@ func NewStreamReaderWithSharedCache(
 	if ahead > 4 {
 		ahead = 4
 	}
+	var sessKey string
+	if messageID > 0 {
+		sessKey = fmt.Sprintf("%d:%d", chatID, messageID)
+	}
+	origin := diag.OriginFromContext(ctx)
 	rctx, cancel := context.WithCancel(ctx)
 	return &StreamReader{
 		ctx:           rctx,
@@ -277,6 +314,8 @@ func NewStreamReaderWithSharedCache(
 		shared:        shared,
 		sharedChatID:  chatID,
 		sharedMsgID:   messageID,
+		sessionKey:    sessKey,
+		origin:        origin,
 		cache:         make(map[int64][]byte, maxCachedChunks),
 		prefetch:      make(map[int64]*inflightChunk),
 	}
@@ -286,8 +325,20 @@ func (r *StreamReader) Size() int64 {
 	return r.size
 }
 
+// SetPrefetchAhead overrides the speculative prefetch window (e.g. 0 for single-frame
+// background probes so FFmpeg/metadata seeks do not trigger multi-chunk bursts).
+func (r *StreamReader) SetPrefetchAhead(ahead int) {
+	if ahead < 0 {
+		ahead = 0
+	}
+	r.mu.Lock()
+	r.prefetchAhead = ahead
+	r.mu.Unlock()
+}
+
 func (r *StreamReader) Close() error {
 	r.mu.Lock()
+	wasClosed := r.closed
 	r.closed = true
 	r.cache = nil
 	r.lruOrder = nil
@@ -299,6 +350,9 @@ func (r *StreamReader) Close() error {
 	}
 	r.mu.Unlock()
 	r.cancel()
+	if !wasClosed && r.sessionKey != "" {
+		diag.CloseStreamSession(r.sessionKey)
+	}
 	return nil
 }
 
@@ -339,13 +393,21 @@ func (r *StreamReader) Seek(offset int64, whence int) (int64, error) {
 	// Cancel speculative out-of-window prefetches so far seeks immediately free prefetch slots & RPC connections.
 	targetIdx := next / r.chunkSize
 	maxKeepIdx := targetIdx + int64(r.prefetchAhead)
+	canceled := 0
 	for idx, inf := range r.prefetch {
 		if inf.waiters == 0 && (idx < targetIdx || idx > maxKeepIdx) {
 			delete(r.prefetch, idx)
+			canceled++
 			if inf.cancel != nil {
 				inf.cancel()
 			}
 		}
+	}
+	if diag.Enabled() && r.sessionKey != "" {
+		if canceled > 0 {
+			diag.RecordPrefetchCanceled(r.sessionKey, canceled)
+		}
+		diag.UpdateStreamCursor(r.sessionKey, next)
 	}
 	return next, nil
 }
@@ -392,6 +454,9 @@ func (r *StreamReader) Read(p []byte) (int, error) {
 		r.offset += int64(n)
 	}
 	r.mu.Unlock()
+	if diag.Enabled() && r.sessionKey != "" {
+		diag.UpdateStreamCursor(r.sessionKey, curOffset+int64(n))
+	}
 
 	// Trigger pipelined multi-chunk background prefetch to hide proxy RTT latency.
 	for step := int64(1); step <= int64(r.prefetchAhead); step++ {
@@ -416,12 +481,14 @@ func (r *StreamReader) getChunk(idx int64) ([]byte, error) {
 	if data, ok := r.cache[idx]; ok {
 		r.touchLocked(idx)
 		r.mu.Unlock()
+		diag.RecordChunkCacheHit(r.sessionKey, "local", offset, r.size, len(data))
 		return data, nil
 	}
 	if r.shared != nil && r.sharedMsgID > 0 {
 		if data, ok := r.shared.GetMemory(r.sharedChatID, r.sharedMsgID, offset); ok && len(data) == expected {
 			r.storeLocalLocked(idx, data)
 			r.mu.Unlock()
+			diag.RecordChunkCacheHit(r.sessionKey, "l1", offset, r.size, len(data))
 			return data, nil
 		}
 	}
@@ -458,6 +525,7 @@ func (r *StreamReader) maybePrefetch(idx int64) {
 	if r.shared != nil && r.sharedMsgID > 0 {
 		if data, ok := r.shared.GetMemory(r.sharedChatID, r.sharedMsgID, offset); ok && len(data) == expected {
 			r.storeLocalLocked(idx, data)
+			diag.RecordChunkCacheHit(r.sessionKey, "l1", offset, r.size, len(data))
 			return
 		}
 	}
@@ -492,6 +560,17 @@ func (r *StreamReader) startFetchLocked(idx int64, initialWaiters int) *inflight
 	limit := int(r.chunkSize)
 
 	expected := r.expectedChunkLen(idx)
+	sessKey := r.sessionKey
+	totalSize := r.size
+	dcID := r.dcID
+	chunkOrigin := r.origin
+	if chunkOrigin == "" {
+		chunkOrigin = "play"
+	}
+	if initialWaiters == 0 && chunkOrigin != "sprite" && chunkOrigin != "backfill" {
+		chunkOrigin = "prefetch"
+	}
+	isBgProbe := chunkOrigin == "sprite" || chunkOrigin == "backfill"
 	go func() {
 		defer cancel()
 		var (
@@ -503,11 +582,34 @@ func (r *StreamReader) startFetchLocked(idx int64, initialWaiters int) *inflight
 			if cached, ok := r.shared.GetDisk(r.sharedChatID, r.sharedMsgID, offset); ok && len(cached) == expected {
 				data = cached
 				fromDisk = true
+				diag.RecordChunkCacheHit(sessKey, "l2", offset, totalSize, len(cached))
 			}
 		}
 		if err == nil && !fromDisk {
 			if err = fctx.Err(); err == nil {
-				data, err = r.fetch(fctx, offset, limit)
+				diagOn := diag.Enabled()
+				var t0 time.Time
+				var trace *diag.ChunkCallTrace
+				callCtx := fctx
+				if diagOn {
+					t0 = time.Now()
+					callCtx, trace = diag.WithChunkTrace(fctx)
+					diag.Global().InflightDL.Add(1)
+					if isBgProbe {
+						diag.Global().InflightBgDL.Add(1)
+					}
+					diag.SetStreamChunkState(sessKey, offset, totalSize, diag.BucketInFlight)
+				}
+				data, err = r.fetch(callCtx, offset, limit)
+				if diagOn {
+					diag.Global().InflightDL.Add(-1)
+					if isBgProbe {
+						diag.Global().InflightBgDL.Add(-1)
+					}
+					if !errors.Is(err, context.Canceled) {
+						diag.RecordRemoteChunkFetch(sessKey, chunkOrigin, dcID, offset, totalSize, len(data), time.Since(t0), trace, err)
+					}
+				}
 			}
 			if err == nil {
 				if len(data) < expected {
@@ -576,23 +678,17 @@ func (e *Engine) OpenStream(ctx context.Context, chatID int64, messageID int, fa
 			d := curDoc
 			locMu.RUnlock()
 
-			invoker, err := e.client.FileDC(fctx, d.dcID)
-			if err != nil {
-				return nil, fmt.Errorf("connect file DC %d: %w", d.dcID, err)
-			}
-			fileAPI := tg.NewClient(invoker)
-
-			var resp tg.UploadFileClass
-			err = withRPCRetry(fctx, func() error {
-				var gerr error
-				resp, gerr = fileAPI.UploadGetFile(fctx, &tg.UploadGetFileRequest{
-					Precise:  true,
-					Location: d.location,
-					Offset:   offset,
-					Limit:    limit,
-				})
-				return gerr
+			resp, actualDC, err := e.invokeUploadGetFile(fctx, d.dcID, &tg.UploadGetFileRequest{
+				Precise:  true,
+				Location: d.location,
+				Offset:   offset,
+				Limit:    limit,
 			})
+			if actualDC > 0 && actualDC != d.dcID {
+				locMu.Lock()
+				curDoc.dcID = actualDC
+				locMu.Unlock()
+			}
 			if err != nil {
 				if attempt == 0 && (tgerr.Is(err, "FILE_REFERENCE_EXPIRED") || tgerr.Is(err, "FILE_REFERENCE_INVALID")) {
 					refreshed, rerr := e.resolveDocument(fctx, chatID, messageID, true)
@@ -618,7 +714,12 @@ func (e *Engine) OpenStream(ctx context.Context, chatID int64, messageID int, fa
 		return nil, errors.New("failed to fetch file chunk after file_reference refresh")
 	}
 
-	return NewStreamReaderWithSharedCache(ctx, size, downloadChunkSize, maxCached, fetcher, e.chunkCache, chatID, messageID), size, nil
+	sr := NewStreamReaderWithSharedCache(ctx, size, downloadChunkSize, maxCached, fetcher, e.chunkCache, chatID, messageID)
+	sr.dcID = doc.dcID
+	if sr.sessionKey != "" {
+		diag.OpenStreamSession(sr.sessionKey, size, downloadChunkSize, doc.dcID)
+	}
+	return sr, size, nil
 }
 
 // PrefetchDocuments warms docCache for a batch of message IDs using a single
@@ -936,11 +1037,6 @@ func (e *Engine) FetchThumbnail(ctx context.Context, chatID int64, messageID int
 
 	curDoc := doc
 	for attempt := 0; attempt < 2; attempt++ {
-		invoker, err := e.client.FileDC(ctx, curDoc.dcID)
-		if err != nil {
-			return nil, "", fmt.Errorf("connect file DC %d: %w", curDoc.dcID, err)
-		}
-		fileAPI := tg.NewClient(invoker)
 		loc := &tg.InputDocumentFileLocation{
 			ID:            curDoc.location.ID,
 			AccessHash:    curDoc.location.AccessHash,
@@ -951,17 +1047,16 @@ func (e *Engine) FetchThumbnail(ctx context.Context, chatID int64, messageID int
 		var offset int64
 		var fetchErr error
 		for offset < 2*1024*1024 {
-			var resp tg.UploadFileClass
-			fetchErr = withRPCRetry(ctx, func() error {
-				var gerr error
-				resp, gerr = fileAPI.UploadGetFile(ctx, &tg.UploadGetFileRequest{
-					Precise:  true,
-					Location: loc,
-					Offset:   offset,
-					Limit:    downloadChunkSize,
-				})
-				return gerr
+			resp, actualDC, gerr := e.invokeUploadGetFile(ctx, curDoc.dcID, &tg.UploadGetFileRequest{
+				Precise:  true,
+				Location: loc,
+				Offset:   offset,
+				Limit:    downloadChunkSize,
 			})
+			if actualDC > 0 {
+				curDoc.dcID = actualDC
+			}
+			fetchErr = gerr
 			if fetchErr != nil {
 				break
 			}

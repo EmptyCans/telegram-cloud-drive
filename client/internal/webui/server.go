@@ -34,6 +34,7 @@ import (
 	"github.com/innboom/telegram-cloud-drive/client/internal/cloud"
 	"github.com/innboom/telegram-cloud-drive/client/internal/config"
 	"github.com/innboom/telegram-cloud-drive/client/internal/dav"
+	"github.com/innboom/telegram-cloud-drive/client/internal/diag"
 	"github.com/innboom/telegram-cloud-drive/client/internal/mediameta"
 	"github.com/innboom/telegram-cloud-drive/client/internal/store"
 	"github.com/innboom/telegram-cloud-drive/client/internal/syncer"
@@ -212,9 +213,11 @@ func NewServer(cfg *config.Config, st *store.Store, cl *cloud.Client, sy *syncer
 }
 
 type thumbFlightResult struct {
-	data []byte
-	ct   string
-	ok   bool
+	data   []byte
+	ct     string
+	ok     bool
+	branch string
+	phases []diag.PhaseSpan
 }
 
 type thumbFlightCall struct {
@@ -226,6 +229,13 @@ func (s *Server) UpdateRuntime(cfg *config.Config, cl *cloud.Client, sy *syncer.
 	cfgCopy := cfg.Clone()
 	if cfgCopy != nil {
 		mediameta.SetConfiguredFFmpegPath(cfgCopy.Desktop.FFmpegPath)
+		if cfgCopy.DataDir != "" {
+			diag.Configure(filepath.Join(cfgCopy.DataDir, "diag"), cfgCopy.Desktop.DiagnosticsEnabled)
+		} else {
+			diag.Configure("", cfgCopy.Desktop.DiagnosticsEnabled)
+		}
+	} else {
+		diag.Configure("", false)
 	}
 	s.rtMu.Lock()
 	var thumbC, mediaC *cache.DiskCache
@@ -378,6 +388,12 @@ func (s *Server) HandlerWithMode(mode HandlerMode) http.Handler {
 	mux.HandleFunc("/api/local/detect-ffmpeg", s.handleDetectFFmpeg(mode))
 	mux.HandleFunc("/api/local/events", s.handleDesktopEvents(mode))
 	mux.HandleFunc("/api/local/sprites/", s.handleLocalSprites)
+	mux.HandleFunc("/api/local/diag/snapshot", s.handleDiagSnapshot(mode))
+	mux.HandleFunc("/api/local/diag/stream", s.handleDiagStream(mode))
+	mux.HandleFunc("/api/local/diag/toggle", s.handleDiagToggle(mode))
+	mux.HandleFunc("/api/local/diag/clear", s.handleDiagClear(mode))
+	mux.HandleFunc("/api/local/diag/export", s.handleDiagExport(mode))
+	mux.HandleFunc("/api/local/diag/client-events", s.handleDiagClientEvents(mode))
 
 	// Unified public/ frontend pages & static assets
 	fileServer := http.FileServer(http.FS(s.webFS))
@@ -940,6 +956,7 @@ func (s *Server) configPayload(ctx context.Context, mode HandlerMode, r *http.Re
 		"mtprotoError":         rtStatus.MTProtoError,
 		"channelBound":         channelBound,
 		"ffmpegAvailable":      mediameta.DetectFFmpeg() != "",
+		"diagnosticsEnabled":   snap.cfg != nil && snap.cfg.Desktop.DiagnosticsEnabled,
 		"proxyEnabled":         effectiveProxy != "",
 		"proxySource":          proxySource,
 		"sync":                 state,
@@ -1272,6 +1289,7 @@ func (s *Server) buildLocalConfigView(ctx context.Context, snap runtimeSnapshot)
 			"ffmpeg_effective":   effFF,
 			"ffmpeg_detected":    detFF,
 			"ffmpeg_source":      srcFF,
+			"diagnostics_on":     diag.Enabled(),
 			"effective_proxy":    effectiveProxy,
 			"proxy_source":       proxySource,
 			"external_listening": rtStatus.ExternalListening,
@@ -1316,10 +1334,11 @@ func (s *Server) buildLocalConfigView(ctx context.Context, snap runtimeSnapshot)
 			"media_cache_max_mib":  cfg.Server.MediaCacheMaxMiB,
 		},
 		"desktop": map[string]any{
-			"close_to_tray":   cfg.Desktop.CloseToTrayEnabled(),
-			"start_minimized": cfg.Desktop.StartMinimized,
-			"external_player": cfg.Desktop.ExternalPlayer,
-			"ffmpeg_path":     cfg.Desktop.FFmpegPath,
+			"close_to_tray":       cfg.Desktop.CloseToTrayEnabled(),
+			"start_minimized":     cfg.Desktop.StartMinimized,
+			"external_player":     cfg.Desktop.ExternalPlayer,
+			"ffmpeg_path":         cfg.Desktop.FFmpegPath,
+			"diagnostics_enabled": cfg.Desktop.DiagnosticsEnabled,
 		},
 	}
 }
@@ -1359,10 +1378,11 @@ type localConfigPatch struct {
 		MediaCacheMaxMiB    *int    `json:"media_cache_max_mib"`
 	} `json:"server"`
 	Desktop *struct {
-		CloseToTray    *bool   `json:"close_to_tray"`
-		StartMinimized *bool   `json:"start_minimized"`
-		ExternalPlayer *string `json:"external_player"`
-		FFmpegPath     *string `json:"ffmpeg_path"`
+		CloseToTray        *bool   `json:"close_to_tray"`
+		StartMinimized     *bool   `json:"start_minimized"`
+		ExternalPlayer     *string `json:"external_player"`
+		FFmpegPath         *string `json:"ffmpeg_path"`
+		DiagnosticsEnabled *bool   `json:"diagnostics_enabled"`
 	} `json:"desktop"`
 }
 
@@ -1519,6 +1539,9 @@ func (s *Server) handleLocalConfig(mode HandlerMode) http.HandlerFunc {
 				}
 				if patch.Desktop.ExternalPlayer != nil {
 					next.Desktop.ExternalPlayer = strings.TrimSpace(*patch.Desktop.ExternalPlayer)
+				}
+				if patch.Desktop.DiagnosticsEnabled != nil {
+					next.Desktop.DiagnosticsEnabled = *patch.Desktop.DiagnosticsEnabled
 				}
 				if patch.Desktop.FFmpegPath != nil {
 					rawFF := strings.Trim(strings.TrimSpace(*patch.Desktop.FFmpegPath), `"'`)
@@ -2101,6 +2124,12 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	tempDir := filepath.Join(snap.cfg.DataDir, "tmp")
+	tUploadStart := time.Now()
+	var heapStartMiB float64
+	if diag.Enabled() {
+		heapStartMiB = diag.CurrentHeapAllocMiB()
+	}
+	tRecvStart := tUploadStart
 	upBuf, err := readUploadWithMemorySpill(fileReader, tempDir, s.tempTracker, uploadMemoryThreshold, maxBytes)
 	if errors.Is(err, errUploadTooLarge) {
 		msg := fmt.Sprintf("单文件不能超过 %d MiB", maxLocalUploadMiB)
@@ -2114,6 +2143,8 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer upBuf.Close()
+	recvDurMs := roundDiagMs(time.Since(tRecvStart))
+	recvSpoolMode := upBuf.SpoolMode()
 
 	size := upBuf.Size()
 	payloadReader, err := upBuf.RewindReader()
@@ -2122,6 +2153,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	tMetaStart := time.Now()
 	metaInfo := extractAndMergeUploadMediaMeta(payloadReader, size, name, r.Header)
 	var spriteCachePayload []byte
 	if size > 0 && mediameta.IsVideoFileName(name) && mediameta.DetectFFmpeg() != "" {
@@ -2161,6 +2193,13 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	metaDurMs := roundDiagMs(time.Since(tMetaStart))
+	diagPhases := []diag.PhaseSpan{
+		{Name: "receive", DurMs: recvDurMs, Meta: recvSpoolMode},
+	}
+	if metaDurMs >= 0.5 {
+		diagPhases = append(diagPhases, diag.PhaseSpan{Name: "mediameta", DurMs: metaDurMs})
+	}
 	payloadReader, err = upBuf.RewindReader()
 	if err != nil {
 		markTransferErr(err.Error())
@@ -2199,13 +2238,13 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusRequestEntityTooLarge, msg)
 			return
 		}
-		s.proxySmallUploadToCloud(w, r, snap, payloadReader, size, reqContentType, txID, parentID, name, overwrite, nil)
+		s.proxySmallUploadToCloud(w, r, snap, payloadReader, size, reqContentType, txID, parentID, name, overwrite, tUploadStart, diagPhases, nil)
 		return
 	}
 
 	if !forceMTProto && size > 0 && size <= int64(cloudLimitMiB)*miBBytes {
 		injectMediaHeadersForCloudProxy(r.Header, metaInfo)
-		if s.proxySmallUploadToCloud(w, r, snap, payloadReader, size, reqContentType, txID, parentID, name, overwrite, cacheUploadedArtifacts) {
+		if s.proxySmallUploadToCloud(w, r, snap, payloadReader, size, reqContentType, txID, parentID, name, overwrite, tUploadStart, diagPhases, cacheUploadedArtifacts) {
 			return
 		}
 		return
@@ -2242,6 +2281,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			}
 		})
 	}
+	tMTStart := time.Now()
 	var upRes *tg.UploadResult
 	if richUp, ok := snap.media.(tg.RichMediaUploader); ok && metaInfo != nil && len(metaInfo.CoverJPEG) > 0 {
 		upRes, err = richUp.UploadStreamWithOptions(r.Context(), snap.cfg.Telegram.StorageChatID, name, mimeType, payloadReader, size, tg.UploadOptions{
@@ -2250,8 +2290,23 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	} else {
 		upRes, err = snap.media.UploadStream(r.Context(), snap.cfg.Telegram.StorageChatID, name, mimeType, payloadReader, size, onProg)
 	}
+	mtDurMs := roundDiagMs(time.Since(tMTStart))
 	if err != nil {
 		markTransferErr(err.Error())
+		if diag.Enabled() {
+			phases := append(append([]diag.PhaseSpan(nil), diagPhases...), diag.PhaseSpan{Name: "mtproto_upload", DurMs: mtDurMs})
+			diag.RecordEvent(diag.Event{
+				Kind:   "upload",
+				Level:  "error",
+				Name:   name,
+				Size:   size,
+				Status: http.StatusBadGateway,
+				DurMs:  roundDiagMs(time.Since(tUploadStart)),
+				Source: "mtproto",
+				Detail: err.Error(),
+				Phases: phases,
+			})
+		}
 		writeErr(w, http.StatusBadGateway, "MTProto 上传失败: "+err.Error())
 		return
 	}
@@ -2261,6 +2316,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		t.Status = "registering"
 	})
 
+	tRegStart := time.Now()
 	var tags []string
 	for _, t := range strings.Split(rawTags, ",") {
 		if trimmed := strings.TrimSpace(t); trimmed != "" {
@@ -2296,6 +2352,23 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			t.Status = "error"
 			t.Error = err.Error()
 		})
+		if diag.Enabled() {
+			regDurMs := roundDiagMs(time.Since(tRegStart))
+			phases := append(append([]diag.PhaseSpan(nil), diagPhases...),
+				diag.PhaseSpan{Name: "mtproto_upload", DurMs: mtDurMs},
+				diag.PhaseSpan{Name: "cloud_register", DurMs: regDurMs},
+			)
+			diag.RecordEvent(diag.Event{
+				Kind:   "upload",
+				Level:  "error",
+				Name:   name,
+				Size:   size,
+				DurMs:  roundDiagMs(time.Since(tUploadStart)),
+				Source: "mtproto",
+				Detail: err.Error(),
+				Phases: phases,
+			})
+		}
 		writeCloudError(w, err)
 		return
 	}
@@ -2312,9 +2385,37 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			s.deleteTelegramBatches(r.Context(), snap.media, batches)
 		}
 	}
+	regDurMs := roundDiagMs(time.Since(tRegStart))
 	s.updateTransfer(txID, func(t *TransferState) {
 		t.Status = "done"
 	})
+	if diag.Enabled() {
+		phases := append(append([]diag.PhaseSpan(nil), diagPhases...),
+			diag.PhaseSpan{Name: "mtproto_upload", DurMs: mtDurMs},
+			diag.PhaseSpan{Name: "cloud_register", DurMs: regDurMs},
+		)
+		if st := formatServerTimingPhases(phases); st != "" {
+			w.Header().Set("Server-Timing", st)
+		}
+		var entryID string
+		if regResp != nil {
+			entryID = regResp.ID
+		}
+		heapEndMiB := diag.CurrentHeapAllocMiB()
+		diag.RecordEvent(diag.Event{
+			Kind:    "upload",
+			Level:   "info",
+			Origin:  "upload",
+			EntryID: entryID,
+			Name:    name,
+			Size:    size,
+			Status:  http.StatusCreated,
+			DurMs:   roundDiagMs(time.Since(tUploadStart)),
+			Source:  "mtproto",
+			Detail:  fmt.Sprintf("spool=%s · heap %.1f->%.1f MiB", upBuf.SpoolMode(), heapStartMiB, heapEndMiB),
+			Phases:  phases,
+		})
+	}
 	writeJSON(w, http.StatusCreated, regResp)
 }
 
@@ -2350,11 +2451,26 @@ func (p *progressReader) Read(b []byte) (int, error) {
 var errUploadTooLarge = errors.New("upload exceeds maximum allowed size")
 
 type uploadSpillBuffer struct {
-	mem     []byte
-	tmp     *os.File
-	tmpPath string
-	tracker *cache.TempTracker
-	size    int64
+	mem        []byte
+	trackedMem int64
+	tmp        *os.File
+	tmpPath    string
+	tracker    *cache.TempTracker
+	size       int64
+}
+
+func (b *uploadSpillBuffer) SpoolMode() string {
+	if b != nil && b.tmp != nil {
+		return "disk_spool"
+	}
+	return "mem_buf"
+}
+
+func (b *uploadSpillBuffer) releaseTrackedMem() {
+	if b != nil && b.trackedMem > 0 {
+		diag.Global().UploadMemBytes.Add(-b.trackedMem)
+		b.trackedMem = 0
+	}
 }
 
 func readUploadWithMemorySpill(r io.Reader, tempDir string, tracker *cache.TempTracker, memThreshold int64, maxBytes int64) (*uploadSpillBuffer, error) {
@@ -2375,9 +2491,13 @@ func readUploadWithMemorySpill(r io.Reader, tempDir string, tracker *cache.TempT
 		return nil, errUploadTooLarge
 	}
 	if n <= memThreshold {
+		if n > 0 {
+			diag.Global().UploadMemBytes.Add(n)
+		}
 		return &uploadSpillBuffer{
-			mem:  memBuf.Bytes(),
-			size: n,
+			mem:        memBuf.Bytes(),
+			trackedMem: n,
+			size:       n,
 		}, nil
 	}
 
@@ -2466,11 +2586,13 @@ func (b *uploadSpillBuffer) EnsureLocalFile(tempDir string, tracker *cache.TempT
 	b.tmpPath = tmpPath
 	b.tracker = tracker
 	b.mem = nil
+	b.releaseTrackedMem()
 	return tmpPath, nil
 }
 
 func (b *uploadSpillBuffer) Close() error {
 	b.mem = nil
+	b.releaseTrackedMem()
 	if b.tmp != nil {
 		_ = b.tmp.Close()
 		b.tmp = nil
@@ -2485,7 +2607,7 @@ func (b *uploadSpillBuffer) Close() error {
 	return nil
 }
 
-func (s *Server) proxySmallUploadToCloud(w http.ResponseWriter, r *http.Request, snap runtimeSnapshot, payload io.Reader, size int64, contentType string, txID string, parentID *string, name string, overwrite bool, onCreated func(id string, syncSeq int64)) bool {
+func (s *Server) proxySmallUploadToCloud(w http.ResponseWriter, r *http.Request, snap runtimeSnapshot, payload io.Reader, size int64, contentType string, txID string, parentID *string, name string, overwrite bool, tUploadStart time.Time, basePhases []diag.PhaseSpan, onCreated func(id string, syncSeq int64)) bool {
 	var (
 		overwriteCandidates []store.TelegramRef
 		overwriteIDs        []string
@@ -2509,23 +2631,32 @@ func (s *Server) proxySmallUploadToCloud(w http.ResponseWriter, r *http.Request,
 		clone.Header.Set("Content-Type", "application/octet-stream")
 	}
 	var body io.Reader = payload
-	if txID != "" && size > 0 {
+	if size > 0 {
+		var prevUploaded int64
 		body = &progressReader{
 			r:     payload,
 			total: size,
 			onRead: func(uploaded, total int64) {
-				s.updateTransfer(txID, func(t *TransferState) {
-					t.Uploaded = uploaded
-					t.Size = total
-					if total > 0 && uploaded >= total {
-						t.Status = "registering"
-					}
-				})
+				if delta := uploaded - prevUploaded; delta > 0 {
+					prevUploaded = uploaded
+					diag.AddUploadBytes(delta)
+				}
+				if txID != "" {
+					s.updateTransfer(txID, func(t *TransferState) {
+						t.Uploaded = uploaded
+						t.Size = total
+						if total > 0 && uploaded >= total {
+							t.Status = "registering"
+						}
+					})
+				}
 			},
 		}
 	}
+	tProxyStart := time.Now()
 	rec := newBodyRecorder()
 	status, err := snap.cloud.ProxyRequest(rec, clone, body, size)
+	proxyDurMs := roundDiagMs(time.Since(tProxyStart))
 	if err != nil {
 		if txID != "" {
 			s.updateTransfer(txID, func(t *TransferState) {
@@ -2533,9 +2664,25 @@ func (s *Server) proxySmallUploadToCloud(w http.ResponseWriter, r *http.Request,
 				t.Error = err.Error()
 			})
 		}
+		if diag.Enabled() {
+			phases := append(append([]diag.PhaseSpan(nil), basePhases...), diag.PhaseSpan{Name: "cloud_proxy", DurMs: proxyDurMs})
+			diag.RecordEvent(diag.Event{
+				Kind:   "upload",
+				Level:  "error",
+				Name:   name,
+				Size:   size,
+				Status: http.StatusBadGateway,
+				DurMs:  roundDiagMs(time.Since(tUploadStart)),
+				Source: "cloud",
+				Detail: err.Error(),
+				Phases: phases,
+			})
+		}
 		writeErr(w, http.StatusBadGateway, "上传到云端失败: "+err.Error())
 		return true
 	}
+	var createdID string
+	var syncDurMs float64
 	if status >= 200 && status < 300 {
 		if txID != "" {
 			s.updateTransfer(txID, func(t *TransferState) {
@@ -2543,14 +2690,17 @@ func (s *Server) proxySmallUploadToCloud(w http.ResponseWriter, r *http.Request,
 				t.Status = "registering"
 			})
 		}
+		tSyncStart := time.Now()
 		if snap.syncer != nil {
 			_, _ = snap.syncer.SyncOnce(r.Context())
 		}
-		if onCreated != nil {
-			var created struct {
-				ID string `json:"id"`
-			}
-			if json.Unmarshal(rec.body.Bytes(), &created) == nil && created.ID != "" && s.store != nil {
+		syncDurMs = roundDiagMs(time.Since(tSyncStart))
+		var created struct {
+			ID string `json:"id"`
+		}
+		if json.Unmarshal(rec.body.Bytes(), &created) == nil && created.ID != "" {
+			createdID = created.ID
+			if onCreated != nil && s.store != nil {
 				if synced, gerr := s.store.GetByID(r.Context(), created.ID); gerr == nil && synced != nil {
 					onCreated(synced.ID, synced.SyncSeq)
 				}
@@ -2571,6 +2721,33 @@ func (s *Server) proxySmallUploadToCloud(w http.ResponseWriter, r *http.Request,
 		s.updateTransfer(txID, func(t *TransferState) {
 			t.Status = "error"
 			t.Error = fmt.Sprintf("HTTP %d", status)
+		})
+	}
+	if diag.Enabled() {
+		phases := append(append([]diag.PhaseSpan(nil), basePhases...), diag.PhaseSpan{Name: "cloud_proxy", DurMs: proxyDurMs})
+		if syncDurMs >= 0.5 {
+			phases = append(phases, diag.PhaseSpan{Name: "local_sync", DurMs: syncDurMs})
+		}
+		if st := formatServerTimingPhases(phases); st != "" {
+			rec.Header().Set("Server-Timing", st)
+		}
+		lvl := "info"
+		det := ""
+		if status >= 400 {
+			lvl = "error"
+			det = fmt.Sprintf("HTTP %d", status)
+		}
+		diag.RecordEvent(diag.Event{
+			Kind:    "upload",
+			Level:   lvl,
+			EntryID: createdID,
+			Name:    name,
+			Size:    size,
+			Status:  status,
+			DurMs:   roundDiagMs(time.Since(tUploadStart)),
+			Source:  "cloud",
+			Detail:  det,
+			Phases:  phases,
 		})
 	}
 	rec.writeTo(w)
@@ -2713,7 +2890,7 @@ func writeThumbBytes(w http.ResponseWriter, r *http.Request, etag, ct string, da
 	}
 }
 
-func (s *Server) doThumbSingleflight(ctx context.Context, key string, fn func(context.Context) thumbFlightResult) (thumbFlightResult, bool) {
+func (s *Server) doThumbSingleflight(ctx context.Context, key string, fn func(context.Context) thumbFlightResult) (thumbFlightResult, bool, bool) {
 	s.thumbMu.Lock()
 	if s.thumbFlights == nil {
 		s.thumbFlights = make(map[string]*thumbFlightCall)
@@ -2722,9 +2899,9 @@ func (s *Server) doThumbSingleflight(ctx context.Context, key string, fn func(co
 		s.thumbMu.Unlock()
 		select {
 		case <-call.done:
-			return call.res, true
+			return call.res, true, true
 		case <-ctx.Done():
-			return thumbFlightResult{}, false
+			return thumbFlightResult{}, false, true
 		}
 	}
 	call := &thumbFlightCall{done: make(chan struct{})}
@@ -2743,25 +2920,31 @@ func (s *Server) doThumbSingleflight(ctx context.Context, key string, fn func(co
 
 	select {
 	case <-call.done:
-		return call.res, true
+		return call.res, true, false
 	case <-ctx.Done():
-		return thumbFlightResult{}, false
+		return thumbFlightResult{}, false, false
 	}
 }
 
-func (s *Server) generateThumbBounded(ctx context.Context, raw []byte, maxDim int) ([]byte, bool) {
+func (s *Server) generateThumbBounded(ctx context.Context, raw []byte, maxDim int) ([]byte, float64, float64, bool) {
+	var semWaitMs float64
 	if s.thumbSem != nil {
+		tWait := time.Now()
 		select {
 		case s.thumbSem <- struct{}{}:
+			semWaitMs = roundDiagMs(time.Since(tWait))
 			defer func() { <-s.thumbSem }()
 		case <-ctx.Done():
-			return nil, false
+			return nil, roundDiagMs(time.Since(tWait)), 0, false
 		}
 	}
-	return cache.GenerateThumbJPEG(raw, maxDim)
+	tScale := time.Now()
+	out, ok := cache.GenerateThumbJPEG(raw, maxDim)
+	return out, semWaitMs, roundDiagMs(time.Since(tScale)), ok
 }
 
 func (s *Server) serveEntryThumb(w http.ResponseWriter, r *http.Request, snap runtimeSnapshot, entry *store.Entry) bool {
+	tThumbStart := time.Now()
 	etag := fmt.Sprintf(`"thumb-%s-%d"`, entry.ID, entry.SyncSeq)
 	if etagMatches(r.Header.Get("If-None-Match"), etag) {
 		w.Header().Set("ETag", etag)
@@ -2773,28 +2956,44 @@ func (s *Server) serveEntryThumb(w http.ResponseWriter, r *http.Request, snap ru
 	cacheKey := fmt.Sprintf("%s-%d", entry.ID, entry.SyncSeq)
 	if snap.thumbCache != nil {
 		if data, ok := snap.thumbCache.Get(cacheKey); ok {
+			if diag.Enabled() {
+				diag.RecordThumbCacheHit()
+				w.Header().Set("Server-Timing", fmt.Sprintf(`thumb_cache;dur=%.1f;desc="disk_hit"`, roundDiagMs(time.Since(tThumbStart))))
+			}
 			writeThumbBytes(w, r, etag, "", data)
 			return true
 		}
 	}
 
-	res, completed := s.doThumbSingleflight(r.Context(), cacheKey, func(sfCtx context.Context) thumbFlightResult {
+	res, completed, shared := s.doThumbSingleflight(r.Context(), cacheKey, func(baseSfCtx context.Context) thumbFlightResult {
+		sfCtx := diag.WithOrigin(baseSfCtx, "thumb")
 		if snap.thumbCache != nil {
 			if data, ok := snap.thumbCache.Get(cacheKey); ok {
-				return thumbFlightResult{data: data, ok: true}
+				return thumbFlightResult{data: data, ok: true, branch: "disk_hit"}
 			}
 		}
 
 		chatID, msgID := resolveEntryChatMsg(snap.cfg, entry)
+		if diag.Enabled() && msgID > 0 {
+			diag.BindMessageEntry(fmt.Sprintf("%d:%d", chatID, msgID), entry.ID, entry.Name)
+		}
 
 		// 1. Fastest path: Telegram's native small JPEG thumbnail (~10-30 KiB, 1 RPC).
 		if snap.media != nil && msgID > 0 {
 			if tf, ok := snap.media.(ThumbnailFetcher); ok {
+				tNative := time.Now()
 				if data, ct, err := tf.FetchThumbnail(sfCtx, chatID, msgID); err == nil && len(data) > 0 {
+					nativeMs := roundDiagMs(time.Since(tNative))
 					if snap.thumbCache != nil {
 						snap.thumbCache.Put(cacheKey, data)
 					}
-					return thumbFlightResult{data: data, ct: ct, ok: true}
+					return thumbFlightResult{
+						data:   data,
+						ct:     ct,
+						ok:     true,
+						branch: "tg_native",
+						phases: []diag.PhaseSpan{{Name: "tg_thumb", DurMs: nativeMs}},
+					}
 				}
 			}
 		}
@@ -2808,7 +3007,9 @@ func (s *Server) serveEntryThumb(w http.ResponseWriter, r *http.Request, snap ru
 			}
 		}
 		if snap.media != nil && msgID > 0 && (strings.HasPrefix(effMime, "audio/") || isInspectableMediaExt(entry.Name)) {
+			tTag := time.Now()
 			if stream, streamSize, err := snap.media.OpenStream(sfCtx, chatID, msgID, entry.FileSize()); err == nil {
+				stream.SetPrefetchAhead(0)
 				info := mediameta.Inspect(stream, streamSize, entry.Name)
 				_ = stream.Close()
 				if info != nil && !info.IsEmpty() {
@@ -2817,7 +3018,13 @@ func (s *Server) serveEntryThumb(w http.ResponseWriter, r *http.Request, snap ru
 						if snap.thumbCache != nil {
 							snap.thumbCache.Put(cacheKey, info.CoverJPEG)
 						}
-						return thumbFlightResult{data: info.CoverJPEG, ct: "image/jpeg", ok: true}
+						return thumbFlightResult{
+							data:   info.CoverJPEG,
+							ct:     "image/jpeg",
+							ok:     true,
+							branch: "audio_tag",
+							phases: []diag.PhaseSpan{{Name: "audio_tag", DurMs: roundDiagMs(time.Since(tTag))}},
+						}
 					}
 				}
 			}
@@ -2831,6 +3038,7 @@ func (s *Server) serveEntryThumb(w http.ResponseWriter, r *http.Request, snap ru
 			if knownMeta != nil {
 				knownDur = knownMeta.Duration
 			}
+			tFF := time.Now()
 			var extractedJPG []byte
 			var extractedHash string
 			s.withEphemeralLoopbackStream(sfCtx, entry, func(streamURL string) {
@@ -2840,26 +3048,35 @@ func (s *Server) serveEntryThumb(w http.ResponseWriter, r *http.Request, snap ru
 				}
 			})
 			if len(extractedJPG) > 0 {
+				ffMs := roundDiagMs(time.Since(tFF))
 				if snap.thumbCache != nil {
 					snap.thumbCache.Put(cacheKey, extractedJPG)
 				}
 				if extractedHash != "" && (knownMeta == nil || knownMeta.ThumbHash == "") {
 					s.mergeEntryThumbHashAsync(snap, entry, knownMeta, extractedHash)
 				}
-				return thumbFlightResult{data: extractedJPG, ct: "image/jpeg", ok: true}
+				return thumbFlightResult{
+					data:   extractedJPG,
+					ct:     "image/jpeg",
+					ok:     true,
+					branch: "ffmpeg_frame",
+					phases: []diag.PhaseSpan{{Name: "ffmpeg_cover", DurMs: ffMs}},
+				}
 			}
 		}
 		if !strings.HasPrefix(effMime, "image/") {
-			return thumbFlightResult{}
+			return thumbFlightResult{branch: "miss"}
 		}
 
 		// 2. Fallback for images without Telegram native thumbnails (e.g. large PNGs):
 		// fetch full image once (<=20 MiB), store full image in LRU mediaCache, and
 		// downscale locally under concurrency semaphore into thumbCache.
 		if entry.FileSize() <= 0 || entry.FileSize() > 20*miBBytes {
-			return thumbFlightResult{}
+			return thumbFlightResult{branch: "skip_gt20m"}
 		}
 
+		tFullFetch := time.Now()
+		fetchSrc := "media_cache"
 		var raw []byte
 		var rawCT string
 		if snap.mediaCache != nil {
@@ -2871,6 +3088,7 @@ func (s *Server) serveEntryThumb(w http.ResponseWriter, r *http.Request, snap ru
 			if data, ct, err := snap.cloud.FetchEntryMedia(sfCtx, entry.ID, true, 20*miBBytes); err == nil && len(data) > 0 {
 				raw = data
 				rawCT = ct
+				fetchSrc = "cloud_edge"
 			}
 		}
 		if len(raw) == 0 && snap.media != nil && msgID > 0 {
@@ -2879,6 +3097,7 @@ func (s *Server) serveEntryThumb(w http.ResponseWriter, r *http.Request, snap ru
 				_ = stream.Close()
 				if rerr == nil && len(data) > 0 && int64(len(data)) <= 20*miBBytes {
 					raw = data
+					fetchSrc = "mtproto_full"
 				}
 			}
 		}
@@ -2886,20 +3105,37 @@ func (s *Server) serveEntryThumb(w http.ResponseWriter, r *http.Request, snap ru
 			if data, ct, err := snap.cloud.FetchEntryMedia(sfCtx, entry.ID, true, 20*miBBytes); err == nil && len(data) > 0 {
 				raw = data
 				rawCT = ct
+				fetchSrc = "cloud_edge"
 			}
 		}
+		fetchMs := roundDiagMs(time.Since(tFullFetch))
 		if len(raw) == 0 {
-			return thumbFlightResult{}
+			return thumbFlightResult{
+				branch: "fetch_failed",
+				phases: []diag.PhaseSpan{{Name: "full_fetch", DurMs: fetchMs, Meta: "empty"}},
+			}
 		}
 
-		if snap.mediaCache != nil {
+		if snap.mediaCache != nil && fetchSrc != "media_cache" {
 			snap.mediaCache.Put(cacheKey, raw)
 		}
-		if thumb, ok := s.generateThumbBounded(sfCtx, raw, 360); ok && len(thumb) > 0 {
+		thumb, semWaitMs, scaleMs, ok := s.generateThumbBounded(sfCtx, raw, 360)
+		phases := []diag.PhaseSpan{{Name: "full_fetch", DurMs: fetchMs, Meta: fetchSrc}}
+		if semWaitMs >= 0.5 {
+			phases = append(phases, diag.PhaseSpan{Name: "sem_wait", DurMs: semWaitMs})
+		}
+		phases = append(phases, diag.PhaseSpan{Name: "cpu_scale", DurMs: scaleMs})
+		if ok && len(thumb) > 0 {
 			if snap.thumbCache != nil {
 				snap.thumbCache.Put(cacheKey, thumb)
 			}
-			return thumbFlightResult{data: thumb, ct: "image/jpeg", ok: true}
+			return thumbFlightResult{
+				data:   thumb,
+				ct:     "image/jpeg",
+				ok:     true,
+				branch: "full_downscale",
+				phases: phases,
+			}
 		}
 		// Undecodable format (e.g. WebP/AVIF): cache directly if small enough.
 		if snap.thumbCache != nil && len(raw) <= 2*miBBytes {
@@ -2908,8 +3144,49 @@ func (s *Server) serveEntryThumb(w http.ResponseWriter, r *http.Request, snap ru
 		if rawCT == "" {
 			rawCT = entry.MimeType()
 		}
-		return thumbFlightResult{data: raw, ct: rawCT, ok: true}
+		return thumbFlightResult{
+			data:   raw,
+			ct:     rawCT,
+			ok:     true,
+			branch: "raw_fallback",
+			phases: phases,
+		}
 	})
+	totalThumbMs := roundDiagMs(time.Since(tThumbStart))
+	if diag.Enabled() {
+		phases := res.phases
+		if shared {
+			phases = []diag.PhaseSpan{{Name: "singleflight_wait", DurMs: totalThumbMs, Meta: res.branch}}
+		}
+		if len(phases) > 0 {
+			w.Header().Set("Server-Timing", formatServerTimingPhases(phases))
+		}
+		isHeavyBranch := res.branch == "full_downscale" || res.branch == "ffmpeg_frame" || res.branch == "audio_tag" || res.branch == "raw_fallback"
+		if !shared && (isHeavyBranch || totalThumbMs >= 350 || (!res.ok && res.branch == "fetch_failed")) {
+			lvl := "info"
+			if !res.ok || totalThumbMs >= 1000 {
+				lvl = "warn"
+			}
+			detail := fmt.Sprintf("branch=%s", res.branch)
+			if res.branch == "full_downscale" || res.branch == "raw_fallback" {
+				detail = fmt.Sprintf("branch=%s · src %.1f MiB · heap %.1f MiB", res.branch, float64(entry.FileSize())/float64(miBBytes), diag.CurrentHeapAllocMiB())
+			}
+			diag.RecordEvent(diag.Event{
+				Kind:    "thumb",
+				Level:   lvl,
+				Origin:  "thumb",
+				EntryID: entry.ID,
+				Name:    entry.Name,
+				Method:  "GET ?thumb=1",
+				Status:  map[bool]int{true: http.StatusOK, false: http.StatusNoContent}[res.ok],
+				Size:    int64(len(res.data)),
+				DurMs:   totalThumbMs,
+				Source:  "mtproto",
+				Detail:  detail,
+				Phases:  phases,
+			})
+		}
+	}
 	if !completed || !res.ok {
 		return false
 	}
@@ -2999,11 +3276,52 @@ func (s *Server) serveEntryMediaInternal(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
+	tStreamStart := time.Now()
 	cacheKey := fmt.Sprintf("%s-%d", entry.ID, entry.SyncSeq)
 	if snap.mediaCache != nil {
 		if f, _, ok := snap.mediaCache.Open(cacheKey); ok {
 			defer f.Close()
 			setMediaHeaders()
+			if diag.Enabled() && !backgroundProbe {
+				diskOpenMs := roundDiagMs(time.Since(tStreamStart))
+				w.Header().Set("Server-Timing", fmt.Sprintf(`local_disk;dur=%.1f;desc="HIT"`, diskOpenMs))
+				recW := &streamDiagResponseWriter{ResponseWriter: w}
+				http.ServeContent(recW, r, entry.Name, entry.CreatedTime(), f)
+				if recW.bytesWritten > 0 {
+					diag.AddDownloadBytes(recW.bytesWritten)
+				}
+				if r.Method == http.MethodGet && (r.Header.Get("Range") == "" || strings.HasPrefix(r.Header.Get("Range"), "bytes=0-")) {
+					totalMs := roundDiagMs(time.Since(tStreamStart))
+					origin := "download"
+					if inline {
+						if strings.HasPrefix(ctype, "image/") {
+							origin = "image"
+						} else {
+							origin = "play"
+						}
+					}
+					status := recW.status
+					if status == 0 {
+						status = http.StatusOK
+					}
+					diag.RecordEvent(diag.Event{
+						Kind:    "stream",
+						Level:   "info",
+						Origin:  origin,
+						EntryID: entry.ID,
+						Name:    entry.Name,
+						Method:  r.Method,
+						Status:  status,
+						Size:    recW.bytesWritten,
+						DurMs:   totalMs,
+						TTFBMs:  diskOpenMs,
+						Source:  "local_disk",
+						Detail:  "mediaCache HIT",
+						Phases:  []diag.PhaseSpan{{Name: "local_disk", DurMs: totalMs, Meta: "HIT"}},
+					})
+				}
+				return
+			}
 			http.ServeContent(w, r, entry.Name, entry.CreatedTime(), f)
 			return
 		}
@@ -3012,11 +3330,31 @@ func (s *Server) serveEntryMediaInternal(w http.ResponseWriter, r *http.Request,
 	// Optional fast path: <=20 MiB direct files prefer Cloudflare edge egress when enabled.
 	if r.Method == http.MethodGet && snap.cfg.Server.PreferCloudPreview && entry.StorageMode == "direct" && snap.cloud != nil &&
 		entry.FileSize() > 0 && entry.FileSize() <= 20*miBBytes && r.Header.Get("Range") == "" {
+		tCloudStart := time.Now()
 		if data, _, cerr := snap.cloud.FetchEntryMedia(r.Context(), entry.ID, inline, 20*miBBytes); cerr == nil && len(data) > 0 {
+			cloudMs := roundDiagMs(time.Since(tCloudStart))
 			if snap.mediaCache != nil {
 				snap.mediaCache.Put(cacheKey, data)
 			}
 			setMediaHeaders()
+			if diag.Enabled() && !backgroundProbe {
+				diag.AddDownloadBytes(int64(len(data)))
+				phases := []diag.PhaseSpan{{Name: "cloud_edge", DurMs: cloudMs, Meta: "DIRECT"}}
+				w.Header().Set("Server-Timing", formatServerTimingPhases(phases))
+				diag.RecordEvent(diag.Event{
+					Kind:    "stream",
+					Level:   "info",
+					EntryID: entry.ID,
+					Name:    entry.Name,
+					Method:  r.Method,
+					Status:  http.StatusOK,
+					Size:    int64(len(data)),
+					DurMs:   roundDiagMs(time.Since(tStreamStart)),
+					TTFBMs:  cloudMs,
+					Source:  "cloud",
+					Phases:  phases,
+				})
+			}
 			http.ServeContent(w, r, entry.Name, entry.CreatedTime(), bytes.NewReader(data))
 			return
 		}
@@ -3036,8 +3374,27 @@ func (s *Server) serveEntryMediaInternal(w http.ResponseWriter, r *http.Request,
 	}
 
 	chatID, msgID := resolveEntryChatMsg(snap.cfg, entry)
+	if !backgroundProbe && msgID > 0 {
+		diag.BindMessageEntry(fmt.Sprintf("%d:%d", chatID, msgID), entry.ID, entry.Name)
+	}
+	streamOrigin := diag.OriginFromContext(r.Context())
+	if streamOrigin == "" {
+		if backgroundProbe {
+			streamOrigin = "sprite"
+		} else if inline {
+			if strings.HasPrefix(ctype, "image/") {
+				streamOrigin = "image"
+			} else {
+				streamOrigin = "play"
+			}
+		} else {
+			streamOrigin = "download"
+		}
+	}
+	streamCtx := diag.WithOrigin(r.Context(), streamOrigin)
 
 	var reader io.ReadSeekCloser
+	var openDurMs float64
 	if entry.FileSize() == 0 && msgID == 0 {
 		reader = nopReadSeekCloser{strings.NewReader("")}
 	} else {
@@ -3049,11 +3406,34 @@ func (s *Server) serveEntryMediaInternal(w http.ResponseWriter, r *http.Request,
 			writeErr(w, http.StatusUnprocessableEntity, "文件缺少 telegram_message_id")
 			return
 		}
-		stream, _, err := snap.media.OpenStream(r.Context(), chatID, msgID, entry.FileSize())
+		tOpenStart := time.Now()
+		stream, _, err := snap.media.OpenStream(streamCtx, chatID, msgID, entry.FileSize())
+		openDurMs = roundDiagMs(time.Since(tOpenStart))
 		if err != nil {
 			log.Printf("[stream] open %s failed: %v", entry.ID, err)
+			if diag.Enabled() && !backgroundProbe {
+				diag.RecordEvent(diag.Event{
+					Kind:    "stream",
+					Level:   "error",
+					Origin:  streamOrigin,
+					EntryID: entry.ID,
+					Name:    entry.Name,
+					Method:  r.Method,
+					Status:  http.StatusBadGateway,
+					Size:    0,
+					DurMs:   roundDiagMs(time.Since(tStreamStart)),
+					Source:  "mtproto",
+					Detail:  err.Error(),
+					Phases:  []diag.PhaseSpan{{Name: "mtproto_open", DurMs: openDurMs}},
+				})
+			}
 			writeErr(w, http.StatusBadGateway, "读取 Telegram 文件失败: "+err.Error())
 			return
+		}
+		// Background metadata/keyframe probes do random point-seeks; disable speculative
+		// multi-chunk prefetching so each seek fetches 1 chunk instead of 5.
+		if backgroundProbe {
+			stream.SetPrefetchAhead(0)
 		}
 		// Stream inline small previews (<=20 MiB) immediately for low TTFB while teeing
 		// contiguous bytes into local disk LRU when the full payload finishes reading.
@@ -3073,17 +3453,155 @@ func (s *Server) serveEntryMediaInternal(w http.ResponseWriter, r *http.Request,
 	}
 
 	setMediaHeaders()
-	http.ServeContent(w, r, entry.Name, entry.CreatedTime(), reader)
+	diagActive := diag.Enabled() && !backgroundProbe
+	if diagActive {
+		openPhases := []diag.PhaseSpan{{Name: "mtproto_open", DurMs: openDurMs}}
+		w.Header().Set("Server-Timing", formatServerTimingPhases(openPhases))
+	}
+
+	if !diagActive {
+		http.ServeContent(w, r, entry.Name, entry.CreatedTime(), reader)
+		return
+	}
+
+	recW := &streamDiagResponseWriter{ResponseWriter: w}
+	trackR := &errTrackReadSeekCloser{ReadSeekCloser: reader}
+	http.ServeContent(recW, r, entry.Name, entry.CreatedTime(), trackR)
+
+	status := recW.status
+	if status == 0 {
+		status = http.StatusOK
+	}
+	if r.Method == http.MethodHead && status < 400 && openDurMs < 300 {
+		return
+	}
+	totalDurMs := roundDiagMs(time.Since(tStreamStart))
+	ttfbMs := openDurMs
+	if !recW.firstByteAt.IsZero() {
+		ttfbMs = roundDiagMs(recW.firstByteAt.Sub(tStreamStart))
+	}
+	firstReadMs := max(0, roundDiagMs(time.Duration((ttfbMs-openDurMs)*float64(time.Millisecond))))
+	transferMs := max(0, roundDiagMs(time.Duration((totalDurMs-ttfbMs)*float64(time.Millisecond))))
+
+	endReason := "eof"
+	if r.Context().Err() != nil {
+		endReason = "client_abort"
+	} else if trackR.lastErr != nil && !errors.Is(trackR.lastErr, io.EOF) {
+		endReason = "read_err"
+	}
+
+	lvl := "info"
+	if status >= 500 || endReason == "read_err" {
+		lvl = "error"
+	} else if status >= 400 || ttfbMs >= 1200 {
+		lvl = "warn"
+	}
+
+	rngHdr := strings.TrimSpace(r.Header.Get("Range"))
+	detailParts := make([]string, 0, 3)
+	if rngHdr != "" {
+		detailParts = append(detailParts, rngHdr)
+	}
+	detailParts = append(detailParts, endReason)
+	if endReason == "read_err" && trackR.lastErr != nil {
+		detailParts = append(detailParts, trackR.lastErr.Error())
+	}
+
+	phases := []diag.PhaseSpan{
+		{Name: "mtproto_open", DurMs: openDurMs},
+		{Name: "first_byte", DurMs: firstReadMs},
+	}
+	if transferMs >= 0.5 || recW.bytesWritten > 0 {
+		phases = append(phases, diag.PhaseSpan{Name: "transfer", DurMs: transferMs, Meta: endReason})
+	}
+	diag.RecordEvent(diag.Event{
+		Kind:    "stream",
+		Level:   lvl,
+		Origin:  streamOrigin,
+		EntryID: entry.ID,
+		Name:    entry.Name,
+		Method:  r.Method,
+		Status:  status,
+		Size:    recW.bytesWritten,
+		DurMs:   totalDurMs,
+		TTFBMs:  ttfbMs,
+		Source:  "mtproto",
+		Detail:  strings.Join(detailParts, " · "),
+		Phases:  phases,
+	})
+}
+
+type streamDiagResponseWriter struct {
+	http.ResponseWriter
+	status       int
+	bytesWritten int64
+	firstByteAt  time.Time
+}
+
+func (w *streamDiagResponseWriter) WriteHeader(code int) {
+	if w.status == 0 {
+		w.status = code
+	}
+	if w.firstByteAt.IsZero() && (code == http.StatusNotModified || code >= 400) {
+		w.firstByteAt = time.Now()
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *streamDiagResponseWriter) Write(p []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	if w.firstByteAt.IsZero() && len(p) > 0 {
+		w.firstByteAt = time.Now()
+	}
+	n, err := w.ResponseWriter.Write(p)
+	if n > 0 {
+		w.bytesWritten += int64(n)
+	}
+	return n, err
+}
+
+func (w *streamDiagResponseWriter) Flush() {
+	if fl, ok := w.ResponseWriter.(http.Flusher); ok {
+		fl.Flush()
+	}
+}
+
+type errTrackReadSeekCloser struct {
+	io.ReadSeekCloser
+	lastErr error
+}
+
+func (r *errTrackReadSeekCloser) Read(p []byte) (int, error) {
+	n, err := r.ReadSeekCloser.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		r.lastErr = err
+	}
+	return n, err
 }
 
 type cachingReadSeekCloser struct {
-	inner     io.ReadSeekCloser
-	totalSize int64
-	disk      *cache.DiskCache
-	cacheKey  string
-	pos       int64
-	buf       bytes.Buffer
-	aborted   bool
+	inner      io.ReadSeekCloser
+	totalSize  int64
+	disk       *cache.DiskCache
+	cacheKey   string
+	pos        int64
+	buf        bytes.Buffer
+	trackedMem int64
+	aborted    bool
+}
+
+func (c *cachingReadSeekCloser) syncTrackedMem() {
+	cur := int64(c.buf.Cap())
+	if c.buf.Len() == 0 && c.aborted {
+		cur = 0
+	}
+	delta := cur - c.trackedMem
+	if delta != 0 {
+		diag.Global().InlineBufBytes.Add(delta)
+		c.trackedMem = cur
+	}
 }
 
 func newCachingReadSeekCloser(inner io.ReadSeekCloser, totalSize int64, disk *cache.DiskCache, cacheKey string) *cachingReadSeekCloser {
@@ -3095,6 +3613,7 @@ func newCachingReadSeekCloser(inner io.ReadSeekCloser, totalSize int64, disk *ca
 	}
 	if totalSize > 0 && totalSize <= 20*miBBytes {
 		c.buf.Grow(int(totalSize))
+		c.syncTrackedMem()
 	}
 	return c
 }
@@ -3104,9 +3623,11 @@ func (c *cachingReadSeekCloser) Read(p []byte) (int, error) {
 	if n > 0 {
 		if !c.aborted && c.pos == int64(c.buf.Len()) && int64(c.buf.Len()+n) <= c.totalSize {
 			_, _ = c.buf.Write(p[:n])
+			c.syncTrackedMem()
 		} else {
 			c.aborted = true
 			c.buf.Reset()
+			c.syncTrackedMem()
 		}
 		c.pos += int64(n)
 	}
@@ -3127,6 +3648,10 @@ func (c *cachingReadSeekCloser) Close() error {
 		c.disk.Put(c.cacheKey, data)
 	}
 	c.buf.Reset()
+	if c.trackedMem != 0 {
+		diag.Global().InlineBufBytes.Add(-c.trackedMem)
+		c.trackedMem = 0
+	}
 	return c.inner.Close()
 }
 
@@ -3415,9 +3940,35 @@ func (s *Server) runMediaBackfillLoop() {
 		if err == nil && entry != nil && !entryHasMediaMeta(entry.StorageMeta) {
 			chatID, msgID := resolveEntryChatMsg(snap.cfg, entry)
 			if chatID < 0 && msgID > 0 {
-				if stream, streamSize, oerr := snap.media.OpenStream(ctx, chatID, msgID, entry.FileSize()); oerr == nil {
+				bctx := diag.WithOrigin(ctx, "backfill")
+				if diag.Enabled() {
+					diag.BindMessageEntry(fmt.Sprintf("%d:%d", chatID, msgID), entry.ID, entry.Name)
+				}
+				tInspect := time.Now()
+				if stream, streamSize, oerr := snap.media.OpenStream(bctx, chatID, msgID, entry.FileSize()); oerr == nil {
+					stream.SetPrefetchAhead(0)
 					info := mediameta.Inspect(stream, streamSize, entry.Name)
 					_ = stream.Close()
+					if diag.Enabled() {
+						inspectMs := roundDiagMs(time.Since(tInspect))
+						detail := "no_meta"
+						if info != nil && !info.IsEmpty() {
+							detail = fmt.Sprintf("codec=%s dur=%.1fs", info.Codec, info.Duration)
+						}
+						diag.RecordEvent(diag.Event{
+							Kind:    "ffmpeg",
+							Level:   "info",
+							Origin:  "backfill",
+							EntryID: entry.ID,
+							Name:    entry.Name,
+							Method:  "mediameta.Inspect",
+							Size:    entry.FileSize(),
+							DurMs:   inspectMs,
+							Source:  "mtproto",
+							Detail:  detail,
+							Phases:  []diag.PhaseSpan{{Name: "inspect", DurMs: inspectMs}},
+						})
+					}
 					if info != nil && !info.IsEmpty() {
 						if len(info.CoverJPEG) > 0 && snap.thumbCache != nil {
 							snap.thumbCache.Put(fmt.Sprintf("%s-%d", entry.ID, entry.SyncSeq), info.CoverJPEG)
@@ -3499,7 +4050,15 @@ func (s *Server) withEphemeralLoopbackStream(ctx context.Context, entry *store.E
 				w.WriteHeader(http.StatusMethodNotAllowed)
 				return
 			}
-			s.serveEntryMediaInternal(w, r.WithContext(ctx), entry.ID, false, true)
+			// Cancel immediately when EITHER the HTTP client (FFmpeg) disconnects
+			// OR the outer probe context expires, preventing orphaned StreamReaders.
+			reqCtx, reqCancel := context.WithCancel(r.Context())
+			stop := context.AfterFunc(ctx, reqCancel)
+			defer func() {
+				stop()
+				reqCancel()
+			}()
+			s.serveEntryMediaInternal(w, r.WithContext(diag.WithOrigin(reqCtx, "sprite")), entry.ID, false, true)
 		}),
 	}
 	go func() {
@@ -3668,12 +4227,65 @@ func (s *Server) triggerAsyncSpriteGeneration(snap runtimeSnapshot, entry *store
 			return
 		}
 
+		// Yield initial startup bandwidth to foreground playback for large uncached videos.
+		tYieldStart := time.Now()
+		var yieldMs float64
+		if entryCopy.FileSize() > 20*miBBytes {
+			fullCacheKey := fmt.Sprintf("%s-%d", entryCopy.ID, entryCopy.SyncSeq)
+			cached := false
+			if f, _, ok := curSnap.mediaCache.Open(fullCacheKey); ok {
+				_ = f.Close()
+				cached = true
+			}
+			if !cached {
+				waited := false
+				for wait := 0; wait < 8 && workCtx.Err() == nil && s.activeStreams.Load() > 0; wait++ {
+					waited = true
+					select {
+					case <-workCtx.Done():
+						return
+					case <-time.After(400 * time.Millisecond):
+					}
+				}
+				if waited {
+					yieldMs = roundDiagMs(time.Since(tYieldStart))
+				}
+			}
+		}
+
+		tBuildStart := time.Now()
 		var built *mediameta.SpriteSheet
 		var buildErr error
 		s.withEphemeralLoopbackStream(workCtx, &entryCopy, func(streamURL string) {
 			built, buildErr = mediameta.GenerateSpriteSheetFFmpeg(workCtx, streamURL, knownDur)
 		})
+		buildMs := roundDiagMs(time.Since(tBuildStart))
+		totalSpriteMs := roundDiagMs(time.Since(tYieldStart))
 		if buildErr != nil || built == nil {
+			if diag.Enabled() {
+				errText := "sprite build failed"
+				if buildErr != nil {
+					errText = buildErr.Error()
+				}
+				var phases []diag.PhaseSpan
+				if yieldMs >= 1 {
+					phases = append(phases, diag.PhaseSpan{Name: "yield_play", DurMs: yieldMs})
+				}
+				phases = append(phases, diag.PhaseSpan{Name: "ffmpeg_sprite", DurMs: buildMs, Meta: "failed"})
+				diag.RecordEvent(diag.Event{
+					Kind:    "ffmpeg",
+					Level:   "warn",
+					Origin:  "sprite",
+					EntryID: entryCopy.ID,
+					Name:    entryCopy.Name,
+					Method:  "ffmpeg.sprite",
+					Size:    0,
+					DurMs:   totalSpriteMs,
+					Source:  "mtproto",
+					Detail:  errText,
+					Phases:  phases,
+				})
+			}
 			if workCtx.Err() == nil {
 				s.spriteMu.Lock()
 				if len(s.spriteFailed) > 128 {
@@ -3686,6 +4298,27 @@ func (s *Server) triggerAsyncSpriteGeneration(snap runtimeSnapshot, entry *store
 		}
 		if payload, err := mediameta.EncodeSpriteCacheEntry(built); err == nil && len(payload) > 0 {
 			curSnap.mediaCache.Put(spriteKey, payload)
+			if diag.Enabled() {
+				framesMeta := fmt.Sprintf("%d/%d frames", built.ExtractedFrames, built.Count)
+				var phases []diag.PhaseSpan
+				if yieldMs >= 1 {
+					phases = append(phases, diag.PhaseSpan{Name: "yield_play", DurMs: yieldMs})
+				}
+				phases = append(phases, diag.PhaseSpan{Name: "ffmpeg_sprite", DurMs: buildMs, Meta: framesMeta})
+				diag.RecordEvent(diag.Event{
+					Kind:    "ffmpeg",
+					Level:   "info",
+					Origin:  "sprite",
+					EntryID: entryCopy.ID,
+					Name:    entryCopy.Name,
+					Method:  "ffmpeg.sprite",
+					Size:    int64(len(built.JPEG)),
+					DurMs:   totalSpriteMs,
+					Source:  "mtproto",
+					Detail:  fmt.Sprintf("%dx%d · %s", built.Cols, built.Rows, framesMeta),
+					Phases:  phases,
+				})
+			}
 		}
 	}()
 	return true

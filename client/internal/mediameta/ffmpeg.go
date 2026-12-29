@@ -379,13 +379,14 @@ func ExtractVideoCoverFFmpeg(ctx context.Context, inputSource string, durationSe
 
 // SpriteSheet holds metadata and composite JPEG bytes for a video timeline scrub preview grid.
 type SpriteSheet struct {
-	Cols     int     `json:"cols"`
-	Rows     int     `json:"rows"`
-	Count    int     `json:"count"`
-	FrameW   int     `json:"frame_w"`
-	FrameH   int     `json:"frame_h"`
-	Duration float64 `json:"duration,omitempty"`
-	JPEG     []byte  `json:"-"`
+	Cols            int     `json:"cols"`
+	Rows            int     `json:"rows"`
+	Count           int     `json:"count"`
+	FrameW          int     `json:"frame_w"`
+	FrameH          int     `json:"frame_h"`
+	Duration        float64 `json:"duration,omitempty"`
+	ExtractedFrames int     `json:"-"`
+	JPEG            []byte  `json:"-"`
 }
 
 func EncodeSpriteCacheEntry(s *SpriteSheet) ([]byte, error) {
@@ -429,7 +430,7 @@ func DecodeSpriteCacheEntry(raw []byte) (*SpriteSheet, string, bool) {
 
 // GenerateSpriteSheetFFmpeg builds a compact 160x90 tiled keyframe JPEG sprite sheet using fast
 // input-seek (-ss) sampling so even multi-gigabyte videos never decode sequentially from 0:00.
-// Local files sample up to 40 frames (8x5) in parallel; HTTP streams sample up to 16 frames (4x4) sequentially.
+// Local files sample up to 40 frames (8x5) in parallel; HTTP streams sample up to 8 frames (4x2) sequentially.
 func GenerateSpriteSheetFFmpeg(ctx context.Context, inputSource string, durationSec float64) (*SpriteSheet, error) {
 	ff := DetectFFmpeg()
 	if ff == "" {
@@ -454,10 +455,10 @@ func GenerateSpriteSheetFFmpeg(ctx context.Context, inputSource string, duration
 	workers := min(4, max(1, runtime.NumCPU()))
 	perFrameTimeout := 8 * time.Second
 	if isHTTP {
-		maxFrames = 16
+		maxFrames = 8
 		cols = 4
 		workers = 1 // strictly sequential over MTProto stream to avoid connection bursts
-		perFrameTimeout = 14 * time.Second
+		perFrameTimeout = 8 * time.Second
 	}
 
 	// Choose frame count proportional to duration (at least 1 frame every ~2.5s for short clips, capped at maxFrames).
@@ -496,14 +497,20 @@ func GenerateSpriteSheetFFmpeg(ctx context.Context, inputSource string, duration
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			consecutiveFails := 0
 			for j := range jobs {
 				if ctx.Err() != nil {
 					return
 				}
 				raw, err := runFFmpegSingleJPEG(ctx, ff, inputSource, j.ts, tileFilter, perFrameTimeout)
 				if err != nil || len(raw) == 0 {
+					consecutiveFails++
+					if isHTTP && consecutiveFails >= 2 {
+						return
+					}
 					continue
 				}
+				consecutiveFails = 0
 				if img, err := jpeg.Decode(bytes.NewReader(raw)); err == nil {
 					frames[j.idx] = img
 				}
@@ -563,12 +570,13 @@ func GenerateSpriteSheetFFmpeg(ctx context.Context, inputSource string, duration
 	}
 
 	return &SpriteSheet{
-		Cols:     cols,
-		Rows:     rows,
-		Count:    count,
-		FrameW:   SpriteTileWidth,
-		FrameH:   SpriteTileHeight,
-		Duration: math.Round(durationSec*100) / 100,
-		JPEG:     out.Bytes(),
+		Cols:            cols,
+		Rows:            rows,
+		Count:           count,
+		FrameW:          SpriteTileWidth,
+		FrameH:          SpriteTileHeight,
+		Duration:        math.Round(durationSec*100) / 100,
+		ExtractedFrames: valid,
+		JPEG:            out.Bytes(),
 	}, nil
 }

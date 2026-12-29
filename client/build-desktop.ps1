@@ -20,6 +20,18 @@ try {
   $desktopPath = if ([System.IO.Path]::IsPathRooted($OutDesktop)) { $OutDesktop } else { Join-Path $repoRoot $OutDesktop }
   $desktopDir = Split-Path -Parent $desktopPath
   if (-not (Test-Path $desktopDir)) { New-Item -ItemType Directory -Force $desktopDir | Out-Null }
+  $oldDesktopPath = "$desktopPath.old"
+  if (Test-Path $oldDesktopPath) {
+    Remove-Item -Force $oldDesktopPath -ErrorAction SilentlyContinue
+  }
+  if (Test-Path $desktopPath) {
+    try {
+      Remove-Item -Force $desktopPath -ErrorAction Stop
+    } catch {
+      Write-Host "    Note: $desktopPath is currently running; staging existing binary as $oldDesktopPath (restart app to apply update)..."
+      Move-Item -Force $desktopPath $oldDesktopPath
+    }
+  }
 
   Write-Host "3/4 Compiling standalone tcd-desktop (-tags embed_public -ldflags '-s -w -H=windowsgui')..."
   go -C client build -tags embed_public -ldflags "-s -w -H=windowsgui" -o $desktopPath ./cmd/tcd-desktop

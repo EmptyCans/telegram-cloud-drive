@@ -404,3 +404,70 @@ func TestStreamReaderPersistentDiskChunkCacheSurvivesRestartAndPurgesOnDelete(t 
 		t.Fatalf("expected disk chunks purged after PurgeMessages, got count=%d bytes=%d", cnt, bytesLeft)
 	}
 }
+
+func TestStreamReaderSetPrefetchAheadZeroDisablesSpeculativeFetches(t *testing.T) {
+	const chunkSize = 512
+	const totalSize = chunkSize * 16
+	payload := make([]byte, totalSize)
+	var fetches atomic.Int32
+
+	fetch := func(_ context.Context, offset int64, limit int) ([]byte, error) {
+		fetches.Add(1)
+		end := min(int64(len(payload)), offset+int64(limit))
+		return payload[offset:end], nil
+	}
+
+	sr := NewStreamReader(context.Background(), totalSize, chunkSize, 8, fetch)
+	defer sr.Close()
+	sr.SetPrefetchAhead(0)
+
+	// Perform 3 point-seeks (simulating background FFmpeg keyframe/moov probes).
+	for _, off := range []int64{0, chunkSize * 6, chunkSize * 12} {
+		if _, err := sr.Seek(off, io.SeekStart); err != nil {
+			t.Fatalf("seek %d: %v", off, err)
+		}
+		buf := make([]byte, 32)
+		if _, err := io.ReadFull(sr, buf); err != nil {
+			t.Fatalf("read %d: %v", off, err)
+		}
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	if got := fetches.Load(); got != 3 {
+		t.Fatalf("expected exactly 3 chunk fetches with SetPrefetchAhead(0), got %d", got)
+	}
+}
+
+func TestChunkCacheMemoryStatsTracksEvictionAndPurge(t *testing.T) {
+	cc := NewChunkCache(4)
+	cc.PutMemory(-1001, 10, 0, make([]byte, 1024))
+	cc.PutMemory(-1001, 10, 1024, make([]byte, 2048))
+	cc.PutMemory(-1001, 11, 0, make([]byte, 512))
+	if items, bytes := cc.MemoryStats(); items != 3 || bytes != 3584 {
+		t.Fatalf("unexpected MemoryStats after puts: items=%d bytes=%d", items, bytes)
+	}
+
+	// Overwrite existing key with different size
+	cc.PutMemory(-1001, 10, 0, make([]byte, 512))
+	if items, bytes := cc.MemoryStats(); items != 3 || bytes != 3072 {
+		t.Fatalf("unexpected MemoryStats after overwrite: items=%d bytes=%d", items, bytes)
+	}
+
+	// Insert 2 more items to trigger LRU eviction (cap = 4)
+	cc.PutMemory(-1001, 12, 0, make([]byte, 1000))
+	cc.PutMemory(-1001, 13, 0, make([]byte, 1000))
+	if items, bytes := cc.MemoryStats(); items != 4 || bytes <= 0 {
+		t.Fatalf("unexpected MemoryStats after LRU eviction: items=%d bytes=%d", items, bytes)
+	}
+
+	cc.PurgeMessages(-1001, []int{10, 12})
+	itemsAfterPurge, bytesAfterPurge := cc.MemoryStats()
+	if itemsAfterPurge >= 4 || bytesAfterPurge < 0 {
+		t.Fatalf("unexpected MemoryStats after PurgeMessages: items=%d bytes=%d", itemsAfterPurge, bytesAfterPurge)
+	}
+
+	cc.ClearMemory()
+	if items, bytes := cc.MemoryStats(); items != 0 || bytes != 0 {
+		t.Fatalf("expected 0 items and 0 bytes after ClearMemory, got items=%d bytes=%d", items, bytes)
+	}
+}

@@ -20,6 +20,7 @@ import (
 	"github.com/gotd/td/tgerr"
 
 	"github.com/innboom/telegram-cloud-drive/client/internal/config"
+	"github.com/innboom/telegram-cloud-drive/client/internal/diag"
 	"github.com/innboom/telegram-cloud-drive/client/internal/store"
 )
 
@@ -39,13 +40,19 @@ type cachedDoc struct {
 }
 
 type Engine struct {
-	cfg    *config.Config
-	store  *store.Store
-	client *telegram.Client
+	cfg        *config.Config
+	store      *store.Store
+	client     *telegram.Client
+	usingProxy bool
 
+	runCtx    context.Context
 	runCancel context.CancelFunc
 	runDone   chan struct{}
 	runErr    error
+
+	filePoolMu     sync.Mutex
+	filePools      map[int]*managedDCPool
+	primaryFastSem chan struct{}
 
 	docMu      sync.RWMutex
 	docCache   map[string]cachedDoc
@@ -103,12 +110,13 @@ func NewEngine(cfg *config.Config, st *store.Store) (*Engine, error) {
 		sharedCap = 256
 	}
 	return &Engine{
-		cfg:        cfg,
-		store:      st,
-		docCache:   make(map[string]cachedDoc),
-		docFlight:  make(map[string]chan struct{}),
-		chunkCache: NewChunkCache(sharedCap),
-		bindWaits:  make(map[int64]chan peerCaptured),
+		cfg:            cfg,
+		store:          st,
+		primaryFastSem: make(chan struct{}, 2),
+		docCache:       make(map[string]cachedDoc),
+		docFlight:      make(map[string]chan struct{}),
+		chunkCache:     NewChunkCache(sharedCap),
+		bindWaits:      make(map[int64]chan peerCaptured),
 	}, nil
 }
 
@@ -183,25 +191,29 @@ func (e *Engine) Start(ctx context.Context) error {
 	if effectiveProxy != "" {
 		proxyDesc = fmt.Sprintf("代理 %s (%s)", effectiveProxy, proxySource)
 	}
+	e.usingProxy = effectiveProxy != ""
 	log.Printf("[tg] 正在连接 Telegram MTProto（%s）...", proxyDesc)
 
 	var lastConnErrMu sync.Mutex
 	var lastConnErr error
 
+	baseResolver := dcs.Plain(dcs.PlainOptions{Dial: dialFn})
 	client := telegram.NewClient(e.cfg.Telegram.APIID, e.cfg.Telegram.APIHash, telegram.Options{
-		SessionStorage:   &session.FileStorage{Path: e.cfg.SessionPath()},
-		Resolver:         dcs.Plain(dcs.PlainOptions{Dial: dialFn}),
-		UpdateHandler:    dispatcher,
-		DialTimeout:      10 * time.Second,
-		ExchangeTimeout:  15 * time.Second,
-		RequestTimeout:   func(bin.Encoder) time.Duration { return 45 * time.Second },
-		FilePoolSize:     2,
-		FileConnRequests: 4,
-		UploadPoolSize:   int64(e.cfg.Telegram.UploadThreads),
+		SessionStorage:    &session.FileStorage{Path: e.cfg.SessionPath()},
+		Resolver:          newProxySafeResolver(baseResolver, e.usingProxy),
+		UpdateHandler:     dispatcher,
+		DialTimeout:       10 * time.Second,
+		ExchangeTimeout:   15 * time.Second,
+		RequestTimeout:    func(bin.Encoder) time.Duration { return 45 * time.Second },
+		FilePoolSize:      4,
+		FileConnRequests:  4,
+		FileDCRegularOnly: e.usingProxy,
+		UploadPoolSize:    int64(e.cfg.Telegram.UploadThreads),
 		OnConnDead: func(ev telegram.ConnDeadEvent) {
 			if ev.Err == nil || errors.Is(ev.Err, context.Canceled) {
 				return
 			}
+			diag.RecordDCDisconnect(ev.DC, ev.Err)
 			lastConnErrMu.Lock()
 			lastConnErr = ev.Err
 			lastConnErrMu.Unlock()
@@ -211,6 +223,7 @@ func (e *Engine) Start(ctx context.Context) error {
 	e.client = client
 
 	runCtx, cancel := context.WithCancel(context.Background())
+	e.runCtx = runCtx
 	e.runCancel = cancel
 	e.runDone = make(chan struct{})
 	ready := make(chan error, 1)
@@ -250,12 +263,14 @@ func (e *Engine) Start(ctx context.Context) error {
 
 	select {
 	case err := <-ready:
-		if err != nil {
-			cancel()
-			<-e.runDone
-			return err
-		}
-		return nil
+			if err != nil {
+				cancel()
+				<-e.runDone
+				return err
+			}
+			diag.Global().SetDCPoolsProvider(e.SnapshotFilePools)
+			diag.Global().SetL1CacheStatsProvider(e.chunkCache.MemoryStats)
+			return nil
 	case <-connectTimer.C:
 		cancel()
 		<-e.runDone
@@ -277,7 +292,17 @@ func (e *Engine) Start(ctx context.Context) error {
 	}
 }
 
+func (e *Engine) baseContext() context.Context {
+	if e != nil && e.runCtx != nil {
+		return e.runCtx
+	}
+	return context.Background()
+}
+
 func (e *Engine) Close() error {
+	diag.Global().SetDCPoolsProvider(nil)
+	diag.Global().SetL1CacheStatsProvider(nil)
+	e.closeFilePools()
 	if e.runCancel != nil {
 		e.runCancel()
 	}
@@ -501,8 +526,11 @@ func withFloodRetry(ctx context.Context, fn func() error) error {
 		if err == nil {
 			return nil
 		}
-		if sec, ok := parseFloodWaitSeconds(err); ok && time.Duration(sec)*time.Second > maxFloodWaitDuration {
-			return fmt.Errorf("Telegram 触发限流需等待 %ds（超过 %ds 自动等待上限），请稍后重试: %w", sec, int(maxFloodWaitDuration/time.Second), err)
+		if sec, ok := parseFloodWaitSeconds(err); ok {
+			diag.RecordFloodWait(sec, "tg.channel_rpc")
+			if time.Duration(sec)*time.Second > maxFloodWaitDuration {
+				return fmt.Errorf("Telegram 触发限流需等待 %ds（超过 %ds 自动等待上限），请稍后重试: %w", sec, int(maxFloodWaitDuration/time.Second), err)
+			}
 		}
 		floodCtx, cancel := context.WithTimeout(ctx, maxFloodWaitDuration)
 		ok, waitErr := tgerr.FloodWait(floodCtx, err)
@@ -533,8 +561,14 @@ func withRPCRetry(ctx context.Context, fn func() error) error {
 			return err
 		}
 		if tgerr.Is(err, "FLOOD_WAIT") && floodCount < 5 {
-			if sec, ok := parseFloodWaitSeconds(err); ok && time.Duration(sec)*time.Second > maxFloodWaitDuration {
-				return fmt.Errorf("Telegram 触发限流需等待 %ds（超过 %ds 自动等待上限），请稍后重试: %w", sec, int(maxFloodWaitDuration/time.Second), err)
+			sec, okSec := parseFloodWaitSeconds(err)
+			if okSec {
+				diag.RecordFloodWait(sec, "tg.file_rpc")
+				if time.Duration(sec)*time.Second > maxFloodWaitDuration {
+					return fmt.Errorf("Telegram 触发限流需等待 %ds（超过 %ds 自动等待上限），请稍后重试: %w", sec, int(maxFloodWaitDuration/time.Second), err)
+				}
+			} else {
+				diag.RecordFloodWait(0, "tg.file_rpc")
 			}
 			floodCtx, cancel := context.WithTimeout(ctx, maxFloodWaitDuration)
 			ok, waitErr := tgerr.FloodWait(floodCtx, err)
@@ -551,6 +585,7 @@ func withRPCRetry(ctx context.Context, fn func() error) error {
 		if transientCount < maxTransientRetries && isTransientRPCError(err) {
 			backoff := transientBackoffs[transientCount]
 			transientCount++
+			diag.RecordRPCRetry("tg.file_rpc", backoff, err)
 			if serr := sleepWithContext(ctx, backoff); serr != nil {
 				return err
 			}

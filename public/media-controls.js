@@ -1,4 +1,14 @@
 import { localizeValue } from "./drive-i18n.js";
+import {
+  flushClientDiagEvents,
+  isDiagnosticsEnabled,
+  publishMediaTelemetry,
+  recordMediaExperienceEvent,
+  registerActiveImageBitmap,
+  subscribeDiagnostics,
+  subscribeStreamTelemetry,
+  unregisterActiveImageBitmap
+} from "./diagnostics.js";
 import { thumbHashToDataURL } from "./media-meta.js";
 
 const VOLUME_STORAGE_KEY = "tcd-media-volume";
@@ -212,17 +222,486 @@ function isTextInputTarget(target) {
   return Boolean(target?.closest?.("input:not([type='range']), textarea, select, [contenteditable]:not([contenteditable='false'])"));
 }
 
+function formatHudBytes(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return "0 B";
+  const units = ["B", "KiB", "MiB", "GiB"];
+  let v = n;
+  let u = 0;
+  while (v >= 1024 && u < units.length - 1) {
+    v /= 1024;
+    u += 1;
+  }
+  return `${u === 0 ? Math.round(v) : v.toFixed(v >= 100 ? 0 : 1)} ${units[u]}`;
+}
+
+function createMediaStatsHud(mediaEl, {
+  kind = "video",
+  entryId = "",
+  mediaKey = "",
+  name = "",
+  src = "",
+  fileSize = 0,
+  mediaMeta = null,
+  isLocalMode = false,
+  translate = (s) => s,
+  onToggle = null
+} = {}) {
+  const playerId = `${kind}-${entryId || mediaKey || Math.random().toString(36).slice(2, 8)}`;
+  const panel = document.createElement("div");
+  panel.className = `tcd-stats-hud is-${kind}`;
+  panel.hidden = true;
+
+  const head = document.createElement("div");
+  head.className = "tcd-stats-head";
+  const titleEl = document.createElement("strong");
+  titleEl.className = "tcd-stats-title";
+  localizeValue(titleEl, () => translate("详细统计"));
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.className = "tcd-stats-close";
+  closeBtn.append(makeSvg(["M18 6 6 18", "m6 6 12 12"], 12.5, "0 0 24 24", 2));
+  bindLocalizedTip(closeBtn, translate, "关闭统计");
+  head.append(titleEl, closeBtn);
+
+  const grid = document.createElement("dl");
+  grid.className = "tcd-stats-grid";
+  const mkRow = (labelKey, onlyWhen = true) => {
+    const wrap = document.createElement("div");
+    wrap.className = "tcd-stats-row";
+    wrap.hidden = !onlyWhen;
+    const dt = document.createElement("dt");
+    localizeValue(dt, () => translate(labelKey));
+    const dd = document.createElement("dd");
+    dd.textContent = "—";
+    wrap.append(dt, dd);
+    grid.append(wrap);
+    return { wrap, dt, dd };
+  };
+
+  const rowFormat = mkRow("媒体规格");
+  const rowTransport = mkRow("传输通道");
+  const rowBuffer = mkRow("缓冲前瞻");
+  const rowRate = mkRow("实时码率");
+  const rowTtfb = mkRow("首包耗时");
+  const rowStalls = mkRow("缓冲卡顿");
+  const rowFrames = mkRow("解码 / 丢帧", kind === "video");
+  const rowChunks = mkRow("分片命中", false);
+  const rowChunkRtt = mkRow("分片延迟", false);
+
+  panel.append(head, grid);
+
+  let isOpen = false;
+  let loadStartedAt = performance.now();
+  let ttfbMs = 0;
+  let initialReady = false;
+  let firstFrameReported = false;
+  let stallCount = 0;
+  let stallTotalMs = 0;
+  let stallStartedAt = 0;
+  let longStallTimer = 0;
+  let seekStartedAt = 0;
+  let seekTargetSec = 0;
+  let userSeeking = false;
+  let lastBufSampleAt = performance.now();
+  let lastBufBytesEst = 0;
+  let lastRemoteChunks = 0;
+  let smoothedBps = 0;
+  let matchedStream = null;
+  let tickTimer = 0;
+
+  function computeBufferedAheadSec() {
+    const cur = mediaEl.currentTime || 0;
+    let ahead = 0;
+    for (let i = 0; i < mediaEl.buffered.length; i += 1) {
+      const s = mediaEl.buffered.start(i);
+      const e = mediaEl.buffered.end(i);
+      if (s <= cur + 0.5 && e > cur) {
+        ahead = Math.max(ahead, e - cur);
+      }
+    }
+    return ahead;
+  }
+
+  function computeTotalBufferedSec() {
+    let total = 0;
+    for (let i = 0; i < mediaEl.buffered.length; i += 1) {
+      total += Math.max(0, mediaEl.buffered.end(i) - mediaEl.buffered.start(i));
+    }
+    return total;
+  }
+
+  function clearLongStallTimer() {
+    if (longStallTimer) {
+      clearTimeout(longStallTimer);
+      longStallTimer = 0;
+    }
+  }
+
+  function finishActiveStall(reason = "recovered") {
+    clearLongStallTimer();
+    if (stallStartedAt <= 0) return;
+    const dur = Math.max(1, Math.round(performance.now() - stallStartedAt));
+    stallTotalMs += dur;
+    stallStartedAt = 0;
+    if (dur >= 80 && isDiagnosticsEnabled()) {
+      recordMediaExperienceEvent({
+        isLocalMode,
+        action: "rebuffer",
+        level: dur >= 1000 || reason === "aborted" ? "warn" : "info",
+        entryId,
+        name,
+        durMs: dur,
+        dcId: matchedStream?.dc_id || 0,
+        detail: `at ${formatMediaDuration(mediaEl.currentTime || 0)} · #${stallCount} (${reason})`,
+        phases: [{ name: "stall", dur_ms: dur, meta: reason }],
+        flushNow: reason === "aborted"
+      });
+    }
+  }
+
+  function finishActiveSeek() {
+    if (seekStartedAt <= 0) return;
+    const seekMs = Math.max(1, Math.round(performance.now() - seekStartedAt));
+    seekStartedAt = 0;
+    if (isDiagnosticsEnabled()) {
+      const targetPos = Number.isFinite(mediaEl.currentTime) ? mediaEl.currentTime : seekTargetSec;
+      recordMediaExperienceEvent({
+        isLocalMode,
+        action: "seek",
+        level: seekMs >= 1500 ? "warn" : "info",
+        entryId,
+        name,
+        durMs: seekMs,
+        dcId: matchedStream?.dc_id || 0,
+        detail: `to ${formatMediaDuration(targetPos)} · buf=${computeBufferedAheadSec().toFixed(1)}s`,
+        phases: [{ name: "seek_recover", dur_ms: seekMs }]
+      });
+    }
+  }
+
+  const onFirstData = () => {
+    if (ttfbMs <= 0) {
+      ttfbMs = Math.max(1, Math.round(performance.now() - loadStartedAt));
+    }
+  };
+  const onCanPlay = () => {
+    onFirstData();
+    initialReady = true;
+    if (!firstFrameReported) {
+      firstFrameReported = true;
+      if (isDiagnosticsEnabled()) {
+        const readyMs = Math.max(1, Math.round(performance.now() - loadStartedAt));
+        recordMediaExperienceEvent({
+          isLocalMode,
+          action: "first_frame",
+          level: readyMs >= 2000 ? "warn" : "info",
+          entryId,
+          name,
+          size: fileSize || matchedStream?.size || 0,
+          durMs: readyMs,
+          ttfbMs,
+          dcId: matchedStream?.dc_id || 0,
+          detail: `buf=${computeBufferedAheadSec().toFixed(1)}s`,
+          phases: [
+            { name: "ttfb", dur_ms: ttfbMs },
+            { name: "decode_ready", dur_ms: Math.max(0, readyMs - ttfbMs) }
+          ]
+        });
+      }
+    }
+    finishActiveSeek();
+    finishActiveStall("recovered");
+  };
+  const onPlaying = () => {
+    finishActiveSeek();
+    finishActiveStall("recovered");
+  };
+  const onWaiting = () => {
+    if (!initialReady || userSeeking || mediaEl.ended) return;
+    if (stallStartedAt === 0) {
+      stallCount += 1;
+      stallStartedAt = performance.now();
+      clearLongStallTimer();
+      if (isDiagnosticsEnabled()) {
+        longStallTimer = window.setTimeout(() => {
+          longStallTimer = 0;
+          if (stallStartedAt > 0 && isDiagnosticsEnabled()) {
+            const elapsed = Math.round(performance.now() - stallStartedAt);
+            recordMediaExperienceEvent({
+              isLocalMode,
+              action: "rebuffer_hang",
+              level: "warn",
+              entryId,
+              name,
+              durMs: elapsed,
+              dcId: matchedStream?.dc_id || 0,
+              detail: `at ${formatMediaDuration(mediaEl.currentTime || 0)} · #${stallCount} (>3s)`,
+              phases: [{ name: "stalling", dur_ms: elapsed }],
+              flushNow: true
+            });
+          }
+        }, 3000);
+      }
+    }
+  };
+  const onSeeking = () => {
+    userSeeking = true;
+    clearLongStallTimer();
+    stallStartedAt = 0;
+    if (initialReady) {
+      seekStartedAt = performance.now();
+      seekTargetSec = mediaEl.currentTime || 0;
+    }
+  };
+  const onSeeked = () => {
+    userSeeking = false;
+    if (mediaEl.readyState >= 3) {
+      finishActiveSeek();
+    }
+  };
+  const onMediaError = () => {
+    if (!isDiagnosticsEnabled()) return;
+    const code = mediaEl.error?.code || 0;
+    const msg = mediaEl.error?.message || "decode_or_network_error";
+    recordMediaExperienceEvent({
+      isLocalMode,
+      action: "media_error",
+      level: "error",
+      entryId,
+      name,
+      dcId: matchedStream?.dc_id || 0,
+      detail: `code=${code} ${msg}`.trim(),
+      flushNow: true
+    });
+  };
+
+  mediaEl.addEventListener("loadedmetadata", onFirstData);
+  mediaEl.addEventListener("loadeddata", onFirstData);
+  mediaEl.addEventListener("canplay", onCanPlay);
+  mediaEl.addEventListener("playing", onPlaying);
+  mediaEl.addEventListener("waiting", onWaiting);
+  mediaEl.addEventListener("seeking", onSeeking);
+  mediaEl.addEventListener("seeked", onSeeked);
+  mediaEl.addEventListener("error", onMediaError);
+
+  const unsubStreams = subscribeStreamTelemetry((streams) => {
+    if (!Array.isArray(streams)) return;
+    const found = streams.find((s) => (entryId && s.entry_id === entryId) || (name && s.name === name));
+    if (found) {
+      matchedStream = found;
+      if (isOpen) updateHudDOM();
+    }
+  });
+
+  function sampleMetrics() {
+    const now = performance.now();
+    const dt = (now - lastBufSampleAt) / 1000;
+    const dur = Number.isFinite(mediaEl.duration) && mediaEl.duration > 0
+      ? mediaEl.duration
+      : (mediaMeta?.duration > 0 ? mediaMeta.duration : 0);
+    const knownBytes = matchedStream?.size || fileSize || 0;
+    if (dt >= 0.4) {
+      let deltaBytes = 0;
+      if (matchedStream) {
+        const curChunks = (matchedStream.remote_fetches || 0) + (matchedStream.l2_hits || 0);
+        if (lastRemoteChunks > 0 && curChunks > lastRemoteChunks) {
+          deltaBytes = (curChunks - lastRemoteChunks) * (matchedStream.chunk_size || 524288);
+        }
+        lastRemoteChunks = curChunks;
+      }
+      if (deltaBytes <= 0 && dur > 0 && knownBytes > 0) {
+        const estBytes = (computeTotalBufferedSec() / dur) * knownBytes;
+        if (lastBufBytesEst > 0 && estBytes > lastBufBytesEst) {
+          deltaBytes = estBytes - lastBufBytesEst;
+        }
+        lastBufBytesEst = estBytes;
+      }
+      if (deltaBytes > 0) {
+        const inst = deltaBytes / dt;
+        smoothedBps = smoothedBps > 0 ? (smoothedBps * 0.6 + inst * 0.4) : inst;
+      } else if (dt >= 1.5) {
+        smoothedBps = smoothedBps < 2048 ? 0 : smoothedBps * 0.45;
+      }
+      lastBufSampleAt = now;
+    }
+
+    const bufferAheadSec = computeBufferedAheadSec();
+    const activeStallMs = stallStartedAt > 0 ? (now - stallStartedAt) : 0;
+    const totalStallMs = stallTotalMs + activeStallMs;
+
+    let decodedFrames = 0;
+    let droppedFrames = 0;
+    if (kind === "video") {
+      if (typeof mediaEl.getVideoPlaybackQuality === "function") {
+        const q = mediaEl.getVideoPlaybackQuality();
+        decodedFrames = Number(q?.totalVideoFrames || 0);
+        droppedFrames = Number(q?.droppedVideoFrames || 0);
+      } else {
+        decodedFrames = Number(mediaEl.webkitDecodedFrameCount || 0);
+        droppedFrames = Number(mediaEl.webkitDroppedFrameCount || 0);
+      }
+    }
+
+    if (isDiagnosticsEnabled()) {
+      publishMediaTelemetry({
+        id: playerId,
+        kind,
+        entryId,
+        mediaKey,
+        name,
+        src,
+        dcId: matchedStream?.dc_id || 0,
+        bufferAheadSec: Math.round(bufferAheadSec * 10) / 10,
+        bitrateBps: Math.round(smoothedBps),
+        ttfbMs,
+        stallCount,
+        stallTotalMs: Math.round(totalStallMs),
+        decodedFrames,
+        droppedFrames
+      });
+    }
+
+    return {
+      bufferAheadSec,
+      totalStallMs,
+      decodedFrames,
+      droppedFrames,
+      knownBytes
+    };
+  }
+
+  function updateHudDOM() {
+    const m = sampleMetrics();
+    const ext = /\.([a-z0-9]{2,5})$/i.exec(name || "")?.[1]?.toUpperCase() || kind.toUpperCase();
+    const codec = mediaMeta?.codec || ext;
+    const fmtParts = [];
+    if (kind === "video") {
+      const vw = mediaEl.videoWidth || mediaMeta?.width || 0;
+      const vh = mediaEl.videoHeight || mediaMeta?.height || 0;
+      if (vw > 0 && vh > 0) fmtParts.push(`${vw}×${vh}`);
+    }
+    fmtParts.push(codec);
+    if (m.knownBytes > 0) fmtParts.push(formatHudBytes(m.knownBytes));
+    rowFormat.dd.textContent = fmtParts.join(" · ");
+
+    const isBlob = String(src || "").startsWith("blob:");
+    if (isBlob) {
+      rowTransport.dd.textContent = "Blob Memory";
+    } else if (isLocalMode || String(src || "").startsWith("/stream/")) {
+      rowTransport.dd.textContent = matchedStream?.dc_id > 0
+        ? `MTProto /stream · DC${matchedStream.dc_id}`
+        : "MTProto /stream";
+    } else {
+      rowTransport.dd.textContent = "Cloud Edge Range";
+    }
+
+    rowBuffer.dd.textContent = `${m.bufferAheadSec.toFixed(1)} s`;
+    rowBuffer.dd.classList.toggle("is-low", !mediaEl.paused && !mediaEl.ended && m.bufferAheadSec < 1.5);
+    rowRate.dd.textContent = smoothedBps > 0 ? `${formatHudBytes(smoothedBps)}/s` : "0 B/s";
+    rowTtfb.dd.textContent = ttfbMs > 0 ? `${ttfbMs} ms` : "…";
+    rowStalls.dd.textContent = stallCount > 0
+      ? `${stallCount} (${(m.totalStallMs / 1000).toFixed(1)} s)`
+      : "0";
+    rowStalls.dd.classList.toggle("is-low", stallCount > 0);
+
+    if (kind === "video") {
+      const dropPct = m.decodedFrames > 0 ? ((m.droppedFrames / m.decodedFrames) * 100).toFixed(1) : "0.0";
+      rowFrames.dd.textContent = `${m.decodedFrames} / ${m.droppedFrames} (${dropPct}%)`;
+    }
+
+    if (matchedStream) {
+      rowChunks.wrap.hidden = false;
+      rowChunkRtt.wrap.hidden = false;
+      rowChunks.dd.textContent = `L1 ${matchedStream.l1_hits || 0} · L2 ${matchedStream.l2_hits || 0} · Remote ${matchedStream.remote_fetches || 0} · Cancel ${matchedStream.canceled_prefetches || 0}`;
+      rowChunkRtt.dd.textContent = `${(matchedStream.last_chunk_rtt_ms || 0).toFixed(0)} ms (avg ${(matchedStream.avg_chunk_rtt_ms || 0).toFixed(0)} ms)`;
+    }
+  }
+
+  function syncTimerState() {
+    clearInterval(tickTimer);
+    tickTimer = 0;
+    if (isDiagnosticsEnabled()) {
+      tickTimer = window.setInterval(() => {
+        if (isOpen) updateHudDOM();
+        else sampleMetrics();
+      }, isOpen ? 500 : 1200);
+    }
+  }
+
+  function setOpen(next) {
+    const target = Boolean(next && isDiagnosticsEnabled());
+    isOpen = target;
+    panel.hidden = !isOpen;
+    onToggle?.(isOpen);
+    if (isOpen) updateHudDOM();
+    syncTimerState();
+  }
+
+  closeBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    setOpen(false);
+  });
+
+  const unsubDiag = subscribeDiagnostics(() => {
+    if (!isDiagnosticsEnabled() && isOpen) {
+      setOpen(false);
+    } else {
+      syncTimerState();
+    }
+    onToggle?.(isOpen);
+  });
+
+  syncTimerState();
+
+  return {
+    element: panel,
+    isOpen: () => isOpen,
+    toggle: () => setOpen(!isOpen),
+    setOpen,
+    resetLoadTimer() {
+      loadStartedAt = performance.now();
+      firstFrameReported = false;
+    },
+    destroy() {
+      finishActiveStall("aborted");
+      clearLongStallTimer();
+      clearInterval(tickTimer);
+      unsubStreams();
+      unsubDiag();
+      mediaEl.removeEventListener("loadedmetadata", onFirstData);
+      mediaEl.removeEventListener("loadeddata", onFirstData);
+      mediaEl.removeEventListener("canplay", onCanPlay);
+      mediaEl.removeEventListener("playing", onPlaying);
+      mediaEl.removeEventListener("waiting", onWaiting);
+      mediaEl.removeEventListener("seeking", onSeeking);
+      mediaEl.removeEventListener("seeked", onSeeked);
+      mediaEl.removeEventListener("error", onMediaError);
+      if (isDiagnosticsEnabled()) {
+        publishMediaTelemetry({ id: playerId, closed: true });
+        flushClientDiagEvents();
+      }
+    }
+  };
+}
+
 /**
  * Interactive image inspection stage with cursor-anchored wheel zoom, drag pan,
  * 2-finger touch pinch, double-click zoom, 90-degree rotation, horizontal flip, and 1:1 / Fit toggle.
  */
 export function createImageViewer(src, {
   alt = "",
+  entryId = "",
+  fileSize = 0,
+  fetchMs = 0,
+  serverPhases = [],
+  isLocalMode = false,
   translate = (s) => s,
   standalone = false,
   onLoad = null,
   onError = null
 } = {}) {
+  const viewerId = `img-${entryId || Math.random().toString(36).slice(2, 8)}`;
   const root = document.createElement("div");
   root.className = "media-image-viewer" + (standalone ? " is-standalone" : "");
 
@@ -658,6 +1137,8 @@ export function createImageViewer(src, {
     : null;
   resizeObserver?.observe(viewport);
 
+  const decodeStartedAt = performance.now();
+
   img.addEventListener("load", () => {
     naturalW = img.naturalWidth || 1;
     naturalH = img.naturalHeight || 1;
@@ -672,10 +1153,59 @@ export function createImageViewer(src, {
     mode = "fit";
     applyTransform(false);
     img.classList.add("is-ready");
+
+    const bitmapBytes = naturalW * naturalH * 4;
+    registerActiveImageBitmap(viewerId, {
+      width: naturalW,
+      height: naturalH,
+      bytes: bitmapBytes,
+      name: alt
+    });
+    if (isDiagnosticsEnabled()) {
+      const decodeMs = Math.max(0.5, Math.round((performance.now() - decodeStartedAt) * 10) / 10);
+      const safeFetchMs = Number.isFinite(fetchMs) && fetchMs > 0 ? Math.round(fetchMs * 10) / 10 : 0;
+      const totalMs = Math.round((safeFetchMs + decodeMs) * 10) / 10;
+      const bitmapMiB = Math.round((bitmapBytes / (1024 * 1024)) * 10) / 10;
+      const phases = [];
+      if (Array.isArray(serverPhases) && serverPhases.length > 0) {
+        phases.push(...serverPhases);
+      } else if (safeFetchMs > 0) {
+        phases.push({ name: "blob_fetch", dur_ms: safeFetchMs });
+      }
+      phases.push({ name: "img_decode", dur_ms: decodeMs, meta: `${naturalW}x${naturalH}` });
+      recordMediaExperienceEvent({
+        kind: "image",
+        isLocalMode,
+        action: "image_open",
+        level: (totalMs >= 1500 || bitmapMiB >= 64) ? "warn" : "info",
+        entryId,
+        name: alt,
+        size: fileSize,
+        durMs: totalMs,
+        ttfbMs: safeFetchMs,
+        detail: `${naturalW}×${naturalH} · bitmap ${bitmapMiB} MiB`,
+        phases
+      });
+    }
     onLoad?.({ width: naturalW, height: naturalH });
   });
 
   img.addEventListener("error", () => {
+    if (isDiagnosticsEnabled()) {
+      const failMs = Math.max(1, Math.round(performance.now() - decodeStartedAt));
+      recordMediaExperienceEvent({
+        kind: "image",
+        isLocalMode,
+        action: "image_error",
+        level: "error",
+        entryId,
+        name: alt,
+        size: fileSize,
+        durMs: failMs,
+        detail: "img decode or load failed",
+        flushNow: true
+      });
+    }
     onError?.();
   });
 
@@ -684,6 +1214,7 @@ export function createImageViewer(src, {
   return {
     element: root,
     destroy() {
+      unregisterActiveImageBitmap(viewerId);
       clearTimeout(animTimer);
       resizeObserver?.disconnect();
       document.removeEventListener("keydown", handleKeydown);
@@ -698,6 +1229,9 @@ export function createImageViewer(src, {
  */
 export function createVideoPlayer(src, {
   name = "",
+  entryId = "",
+  fileSize = 0,
+  isLocalMode = false,
   mediaKey = "",
   mediaMeta = null,
   posterUrl = "",
@@ -804,8 +1338,18 @@ export function createVideoPlayer(src, {
   const spriteAbort = new AbortController();
   let spriteObjectUrl = "";
   let spritePollTimer = 0;
+  let spriteStartTimer = 0;
+  let spriteStarted = false;
   let spriteState = null;
   let lastHoverClientX = null;
+
+  function ensureSpriteSheetLoading() {
+    if (!spriteUrl || spriteStarted || spriteAbort.signal.aborted) return;
+    spriteStarted = true;
+    clearTimeout(spriteStartTimer);
+    spriteStartTimer = 0;
+    loadSpriteSheet(0);
+  }
 
   function loadSpriteSheet(attempt = 0) {
     if (!spriteUrl || spriteAbort.signal.aborted) return;
@@ -855,9 +1399,6 @@ export function createVideoPlayer(src, {
         updateHoverTimestamp(lastHoverClientX);
       }
     }).catch(() => {});
-  }
-  if (spriteUrl) {
-    loadSpriteSheet(0);
   }
 
   const bar = document.createElement("div");
@@ -1011,7 +1552,32 @@ export function createVideoPlayer(src, {
   const fsExitIcon = () => makeSvg(["M8 3v3a2 2 0 0 1-2 2H3", "M21 8h-3a2 2 0 0 1-2-2V3", "M3 16h3a2 2 0 0 1 2 2v3", "M16 21v-3a2 2 0 0 1 2-2h3"], 15.5);
   const fsBtn = mkCtrlBtn(fsEnterIcon(), "全屏", () => toggleFullscreen());
 
-  rightControls.append(rotateBtn, speedWrap, pipBtn, fsBtn);
+  const statsBtn = mkCtrlBtn(
+    makeSvg(["M3 12h4l3-8 4 16 3-8h4"], 15.5),
+    "详细统计（I）",
+    () => statsHud.toggle(),
+    "tcd-stats-btn"
+  );
+  statsBtn.hidden = !isDiagnosticsEnabled();
+  statsBtn.setAttribute("aria-pressed", "false");
+
+  const statsHud = createMediaStatsHud(video, {
+    kind: "video",
+    entryId,
+    mediaKey,
+    name,
+    src,
+    fileSize,
+    mediaMeta,
+    isLocalMode,
+    translate,
+    onToggle: (open) => {
+      statsBtn.hidden = !isDiagnosticsEnabled();
+      statsBtn.setAttribute("aria-pressed", String(open));
+    }
+  });
+
+  rightControls.append(statsBtn, rotateBtn, speedWrap, pipBtn, fsBtn);
   bar.append(leftControls, rightControls);
   chrome.append(timeline, bar);
 
@@ -1026,7 +1592,7 @@ export function createVideoPlayer(src, {
   localizeValue(resumeResetBtn, () => translate("从头播放"));
   resumePill.append(resumeLabel, resumeResetBtn);
 
-  root.append(stage, badges, centerPlay, bufferSpinner, resumePill, chrome);
+  root.append(stage, statsHud.element, badges, centerPlay, bufferSpinner, resumePill, chrome);
 
   let hideTimer = 0;
   let resumeTimer = 0;
@@ -1232,7 +1798,15 @@ export function createVideoPlayer(src, {
   video.addEventListener("volumechange", syncVolumeUI);
   video.addEventListener("waiting", () => { bufferSpinner.hidden = false; });
   video.addEventListener("playing", () => { bufferSpinner.hidden = true; });
-  video.addEventListener("canplay", () => { bufferSpinner.hidden = true; });
+  video.addEventListener("canplay", () => {
+    bufferSpinner.hidden = true;
+    if (spriteUrl && !spriteStarted && !spriteStartTimer) {
+      spriteStartTimer = setTimeout(() => {
+        spriteStartTimer = 0;
+        ensureSpriteSheetLoading();
+      }, 1200);
+    }
+  });
   video.addEventListener("seeking", () => { bufferSpinner.hidden = false; });
   video.addEventListener("seeked", () => {
     bufferSpinner.hidden = true;
@@ -1314,6 +1888,9 @@ export function createVideoPlayer(src, {
     hoverCard.hidden = false;
   }
 
+  timeline.addEventListener("pointerenter", () => {
+    ensureSpriteSheetLoading();
+  });
   timeline.addEventListener("pointermove", (e) => {
     updateHoverTimestamp(e.clientX);
     if (scrubbing && Number.isFinite(video.duration) && video.duration > 0) {
@@ -1397,6 +1974,10 @@ export function createVideoPlayer(src, {
     } else if (e.key.toLowerCase() === "f") {
       e.preventDefault();
       void toggleFullscreen();
+    } else if (e.key.toLowerCase() === "i" && isDiagnosticsEnabled()) {
+      e.preventDefault();
+      statsHud.toggle();
+      showChromeTemporarily();
     } else if (e.key.toLowerCase() === "r") {
       e.preventDefault();
       rotateVideo(e.shiftKey ? -1 : 1);
@@ -1444,6 +2025,7 @@ export function createVideoPlayer(src, {
   window.addEventListener("pagehide", persistProgressNow);
   document.addEventListener("visibilitychange", onVisibilityHide);
 
+  statsHud.resetLoadTimer();
   video.src = src;
 
   return {
@@ -1451,9 +2033,11 @@ export function createVideoPlayer(src, {
     video,
     destroy() {
       persistProgressNow();
+      statsHud.destroy();
       posterAbort.abort();
       spriteAbort.abort();
       clearTimeout(spritePollTimer);
+      clearTimeout(spriteStartTimer);
       if (posterObjectUrl) {
         URL.revokeObjectURL(posterObjectUrl);
         posterObjectUrl = "";
@@ -1508,6 +2092,9 @@ function isVoiceRecordingName(name = "") {
  */
 export function createAudioPlayer(src, {
   name = "",
+  entryId = "",
+  fileSize = 0,
+  isLocalMode = false,
   mediaKey = "",
   mediaMeta = null,
   coverUrl = "",
@@ -1762,6 +2349,19 @@ export function createAudioPlayer(src, {
   volGroup.append(muteBtn, volSlider);
   foot.append(volGroup);
 
+  const footRight = document.createElement("div");
+  footRight.className = "tcd-audio-foot-actions";
+
+  const audioStatsBtn = mkDeckBtn(
+    makeSvg(["M3 12h4l3-8 4 16 3-8h4"], 14.5),
+    "详细统计（I）",
+    () => audioStatsHud.toggle(),
+    "tcd-abtn-ghost tcd-audio-stats-btn"
+  );
+  audioStatsBtn.hidden = !isDiagnosticsEnabled();
+  audioStatsBtn.setAttribute("aria-pressed", "false");
+  footRight.append(audioStatsBtn);
+
   if (!embedded && downloadUrl) {
     const dlLink = document.createElement("a");
     dlLink.className = "tcd-audio-dl";
@@ -1771,10 +2371,27 @@ export function createAudioPlayer(src, {
     const dlText = document.createElement("span");
     localizeValue(dlText, () => translate("下载原文件"));
     dlLink.append(dlText);
-    foot.append(dlLink);
+    footRight.append(dlLink);
   }
+  foot.append(footRight);
 
-  root.append(head, waveWell, transport, foot);
+  const audioStatsHud = createMediaStatsHud(audio, {
+    kind: "audio",
+    entryId,
+    mediaKey,
+    name,
+    src,
+    fileSize,
+    mediaMeta,
+    isLocalMode,
+    translate,
+    onToggle: (open) => {
+      audioStatsBtn.hidden = !isDiagnosticsEnabled();
+      audioStatsBtn.setAttribute("aria-pressed", String(open));
+    }
+  });
+
+  root.append(head, waveWell, transport, audioStatsHud.element, foot);
 
   const barCount = 52;
   const baseBars = buildSeededWaveform(name, barCount);
@@ -2114,6 +2731,9 @@ export function createAudioPlayer(src, {
       if (e.target?.closest?.("button, a") && e.key === " ") return;
       e.preventDefault();
       togglePlay();
+    } else if (e.key.toLowerCase() === "i" && isDiagnosticsEnabled()) {
+      e.preventDefault();
+      audioStatsHud.toggle();
     } else if (e.key.toLowerCase() === "m") {
       e.preventDefault();
       muteBtn.click();
@@ -2160,6 +2780,7 @@ export function createAudioPlayer(src, {
   window.addEventListener("pagehide", persistProgressNow);
   document.addEventListener("visibilitychange", onVisibilityHide);
 
+  audioStatsHud.resetLoadTimer();
   audio.src = src;
 
   return {
@@ -2167,6 +2788,7 @@ export function createAudioPlayer(src, {
     audio,
     destroy() {
       persistProgressNow();
+      audioStatsHud.destroy();
       coverAbort.abort();
       if (coverObjectUrl) {
         URL.revokeObjectURL(coverObjectUrl);

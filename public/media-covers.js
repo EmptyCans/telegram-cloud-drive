@@ -1,19 +1,35 @@
+import {
+  isDiagnosticsEnabled,
+  parseServerTimingHeader,
+  recordMediaExperienceEvent,
+  reportCoverDiagnostics
+} from "./diagnostics.js";
 import { thumbHashToDataURL } from "./media-meta.js";
 
 const coverBlobCache = new Map();
 const maxCachedCovers = 240;
+let coverCacheBytes = 0;
 
 function rememberCover(key, blob) {
   if (!blob) return;
-  if (coverBlobCache.has(key)) coverBlobCache.delete(key);
-  else if (coverBlobCache.size >= maxCachedCovers) {
-    coverBlobCache.delete(coverBlobCache.keys().next().value);
+  const existing = coverBlobCache.get(key);
+  if (existing) {
+    coverCacheBytes -= existing.size || 0;
+    coverBlobCache.delete(key);
+  } else if (coverBlobCache.size >= maxCachedCovers) {
+    const oldestKey = coverBlobCache.keys().next().value;
+    const oldest = coverBlobCache.get(oldestKey);
+    coverCacheBytes -= oldest?.size || 0;
+    coverBlobCache.delete(oldestKey);
   }
   coverBlobCache.set(key, blob);
+  coverCacheBytes = Math.max(0, coverCacheBytes + (blob.size || 0));
 }
 
 export function clearCoverCache() {
   coverBlobCache.clear();
+  coverCacheBytes = 0;
+  reportCoverDiagnostics({ cacheItems: 0, cacheBytes: 0, pending: 0, objectUrls: 0 });
 }
 
 function frameReady(video, signal) {
@@ -141,6 +157,16 @@ export function observeCovers(grid, headers, options = {}) {
     replaceTileVisualKeepBadges(tile, image);
   }
 
+  function syncCoverDiag() {
+    if (!isDiagnosticsEnabled()) return;
+    reportCoverDiagnostics({
+      cacheItems: coverBlobCache.size,
+      cacheBytes: coverCacheBytes,
+      pending: pendingImages.length + pendingVideos.length + active,
+      objectUrls: urls.size
+    });
+  }
+
   async function fill(tile) {
     const type = tile.dataset.coverType || "";
     const sourceUrl = tile.dataset.coverSource;
@@ -150,11 +176,18 @@ export function observeCovers(grid, headers, options = {}) {
     if (cached) {
       rememberCover(cacheKey, cached);
       if (!signal.aborted) mountCover(tile, cached, type, true);
+      syncCoverDiag();
       return;
     }
+    const diagOn = isDiagnosticsEnabled();
+    const t0 = diagOn ? performance.now() : 0;
+    let serverPhases = [];
+    let fetchMs = 0;
+    let usedVideoFallback = false;
     let cover;
     const isDedicatedThumb = /[?&]thumb=1(?:&|$)/.test(sourceUrl);
     if (!isDedicatedThumb && !hasBearer && type.startsWith("video/")) {
+      usedVideoFallback = true;
       const separator = sourceUrl.includes("?") ? "&" : "?";
       cover = await makeVideoCoverFromUrl(sourceUrl + separator + "preview=1", signal, false);
     } else {
@@ -165,6 +198,10 @@ export function observeCovers(grid, headers, options = {}) {
         priority: "low"
       });
       if (!response.ok || response.status === 204) return;
+      if (diagOn) {
+        fetchMs = Math.round((performance.now() - t0) * 10) / 10;
+        serverPhases = parseServerTimingHeader(response.headers.get("Server-Timing") || "");
+      }
       const responseType = response.headers.get("Content-Type")?.split(";")[0].trim() || type;
       const blob = await response.blob();
       if (!blob || blob.size === 0) return;
@@ -173,6 +210,28 @@ export function observeCovers(grid, headers, options = {}) {
     if (!cover || signal.aborted) return;
     rememberCover(cacheKey, cover);
     mountCover(tile, cover, type);
+    if (diagOn) {
+      syncCoverDiag();
+      const totalMs = Math.round((performance.now() - t0) * 10) / 10;
+      if (totalMs >= 600 || usedVideoFallback) {
+        const decodeMs = Math.max(0, Math.round((totalMs - fetchMs) * 10) / 10);
+        const label = tile.closest("[data-entry-name]")?.dataset?.entryName || sourceUrl.split("?")[0];
+        recordMediaExperienceEvent({
+          kind: "thumb",
+          action: usedVideoFallback ? "video_cover" : "thumb_tile",
+          level: totalMs >= 1500 ? "warn" : "info",
+          name: label,
+          size: cover.size || 0,
+          durMs: totalMs,
+          ttfbMs: fetchMs,
+          detail: `webp ${Math.round((cover.size || 0) / 1024)} KiB`,
+          phases: [
+            ...serverPhases,
+            ...(decodeMs >= 1 ? [{ name: "canvas_webp", dur_ms: decodeMs }] : [])
+          ]
+        });
+      }
+    }
   }
 
   function processQueue() {
@@ -235,6 +294,8 @@ export function observeCovers(grid, headers, options = {}) {
     pendingImages.length = 0;
     pendingVideos.length = 0;
     for (const url of urls) URL.revokeObjectURL(url);
+    urls.clear();
+    syncCoverDiag();
   }
   return { observe, disconnect };
 }

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/innboom/telegram-cloud-drive/client/internal/diag"
 	"github.com/innboom/telegram-cloud-drive/client/internal/sysopen"
 )
 
@@ -43,6 +44,7 @@ func (s *Server) CloseDesktopEvents() {
 		delete(s.spriteFlights, k)
 	}
 	s.spriteMu.Unlock()
+	diag.Shutdown()
 }
 
 // DispatchDesktopCommand delivers a desktop UI command immediately to all

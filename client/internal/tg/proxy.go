@@ -266,6 +266,10 @@ func BuildDialer(rawURL string) (dcs.DialFunc, error) {
 			} else {
 				_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
 			}
+			stopCancel := context.AfterFunc(ctx, func() {
+				_ = conn.SetDeadline(time.Now())
+			})
+			defer stopCancel()
 			var reqBuf strings.Builder
 			fmt.Fprintf(&reqBuf, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n", addr, addr)
 			if proxyAuth != "" {

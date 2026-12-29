@@ -11,10 +11,14 @@ import (
 	"io"
 	"mime"
 	"path/filepath"
+	"sync/atomic"
+	"time"
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/telegram/uploader"
 	"github.com/gotd/td/tg"
+
+	"github.com/innboom/telegram-cloud-drive/client/internal/diag"
 )
 
 type retryingPartInvoker struct {
@@ -22,9 +26,20 @@ type retryingPartInvoker struct {
 }
 
 func (r retryingPartInvoker) Invoke(ctx context.Context, input bin.Encoder, output bin.Decoder) error {
-	return withRPCRetry(ctx, func() error {
+	diagOn := diag.Enabled()
+	var t0 time.Time
+	if diagOn {
+		t0 = time.Now()
+		diag.Global().InflightUL.Add(1)
+		defer diag.Global().InflightUL.Add(-1)
+	}
+	err := withRPCRetry(ctx, func() error {
 		return r.base.Invoke(ctx, input, output)
 	})
+	if diagOn && err == nil {
+		diag.RecordUploadSampleRTT(time.Since(t0))
+	}
+	return err
 }
 
 const MaxSingleFileSize = 2000 * 1024 * 1024 // ~2 GiB Telegram Bot MTProto limit
@@ -55,11 +70,24 @@ type RichMediaUploader interface {
 }
 
 type uploadProgressAdapter struct {
-	total int64
-	cb    func(uploaded, total int64)
+	total    int64
+	cb       func(uploaded, total int64)
+	lastSent *atomic.Int64
 }
 
 func (p uploadProgressAdapter) Chunk(_ context.Context, state uploader.ProgressState) error {
+	if p.lastSent != nil {
+		for {
+			prev := p.lastSent.Load()
+			if state.Uploaded <= prev {
+				break
+			}
+			if p.lastSent.CompareAndSwap(prev, state.Uploaded) {
+				diag.AddUploadBytes(state.Uploaded - prev)
+				break
+			}
+		}
+	}
 	if p.cb != nil {
 		total := state.Total
 		if total <= 0 {
@@ -122,13 +150,14 @@ func (e *Engine) UploadStreamWithOptions(
 	hasher := sha256.New()
 	tee := io.TeeReader(r, hasher)
 
+	diag.Global().ActiveUploads.Add(1)
+	defer diag.Global().ActiveUploads.Add(-1)
+
 	partClient := tg.NewClient(retryingPartInvoker{base: e.client})
 	up := uploader.NewUploader(partClient).
 		WithPartSize(uploader.MaximumPartSize).
-		WithThreads(e.cfg.Telegram.UploadThreads)
-	if onProgress != nil {
-		up = up.WithProgress(uploadProgressAdapter{total: size, cb: onProgress})
-	}
+		WithThreads(e.cfg.Telegram.UploadThreads).
+		WithProgress(uploadProgressAdapter{total: size, cb: onProgress, lastSent: &atomic.Int64{}})
 
 	inputFile, err := up.Upload(ctx, uploader.NewUpload(name, tee, size))
 	if err != nil {

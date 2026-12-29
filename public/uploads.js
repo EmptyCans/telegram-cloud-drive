@@ -1,4 +1,9 @@
 import { clearLocalizedValue, localizeValue } from "./drive-i18n.js";
+import {
+  isDiagnosticsEnabled,
+  recordBrowserTransferEvent,
+  recordBrowserUploadBytes
+} from "./diagnostics.js";
 import { extractClientUploadMedia } from "./media-meta.js";
 import { dismissWithMotion, getToastStack } from "./ui-feedback.js";
 
@@ -225,9 +230,16 @@ export function uploadFile(path, file, headers, update, translate = null, signal
       }
       if (signal?.aborted) return;
 
+      const uploadStartedAt = performance.now();
+      let prevBrowserUploaded = 0;
       request.open("POST", path);
       if (options?.withCredentials) request.withCredentials = true;
-      for (const [name, value] of Object.entries({ ...(headers ?? {}), ...(mediaHeaders ?? {}) })) {
+      const mergedHeaders = {
+        ...(headers ?? {}),
+        ...(mediaHeaders ?? {}),
+        ...(isDiagnosticsEnabled() ? { "X-TCD-Debug": "1" } : {})
+      };
+      for (const [name, value] of Object.entries(mergedHeaders)) {
         if (value) request.setRequestHeader(name, value);
       }
       request.setRequestHeader("Content-Type", file.type || "application/octet-stream");
@@ -249,12 +261,38 @@ export function uploadFile(path, file, headers, update, translate = null, signal
         schedulePoll(120);
       } else {
         request.upload.addEventListener("progress", (event) => {
-          if (event.lengthComputable) update(Math.min(100, Math.floor(event.loaded / event.total * 100)));
+          if (event.lengthComputable) {
+            const delta = event.loaded - prevBrowserUploaded;
+            if (delta > 0) {
+              prevBrowserUploaded = event.loaded;
+              recordBrowserUploadBytes(delta);
+            }
+            update(Math.min(100, Math.floor(event.loaded / event.total * 100)));
+          }
         });
         request.upload.addEventListener("load", () => update(100));
       }
       request.addEventListener("load", () => {
         cleanup();
+        const totalDurMs = performance.now() - uploadStartedAt;
+        if (!transferPollUrl && isDiagnosticsEnabled()) {
+          const rem = Number(file.size || 0) - prevBrowserUploaded;
+          if (rem > 0 && request.status >= 200 && request.status < 300) {
+            recordBrowserUploadBytes(rem);
+          }
+          let stHdr = "";
+          try { stHdr = request.getResponseHeader("Server-Timing") || ""; } catch {}
+          recordBrowserTransferEvent({
+            kind: "upload",
+            level: request.status >= 400 ? "error" : "info",
+            name: file.name || "",
+            size: Number(file.size || 0),
+            status: request.status,
+            durMs: totalDurMs,
+            serverTimingHeader: stHdr,
+            detail: request.status >= 400 ? (request.response?.error || `HTTP ${request.status}`) : ""
+          });
+        }
         if (request.status >= 200 && request.status < 300) {
           update(transferPollUrl ? { phase: "saving", percent: 100 } : 100);
           resolve(request.response);
@@ -268,6 +306,17 @@ export function uploadFile(path, file, headers, update, translate = null, signal
       });
       request.addEventListener("error", () => {
         cleanup();
+        if (!transferPollUrl && isDiagnosticsEnabled()) {
+          recordBrowserTransferEvent({
+            kind: "upload",
+            level: "error",
+            name: file.name || "",
+            size: Number(file.size || 0),
+            status: 0,
+            durMs: performance.now() - uploadStartedAt,
+            detail: "network_error"
+          });
+        }
         reject(new Error(translate?.("网络连接失败，请重试。") ?? "网络连接失败，请重试。"));
       });
       request.addEventListener("abort", () => {

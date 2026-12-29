@@ -1,4 +1,10 @@
 import { clearCoverCache } from "../media-covers.js";
+import {
+  isDiagnosticsEnabled,
+  openDiagnosticsDrawer,
+  setDiagnosticsEnabled,
+  subscribeDiagnostics
+} from "../diagnostics.js";
 import { localizeValue, translate } from "../drive-i18n.js";
 import { formatEntrySize } from "../entry-format.js";
 import { copyLinkText } from "../image-bed.js";
@@ -341,6 +347,15 @@ export function initSettingsModule(ctx) {
     }
     syncFFmpegStatusHint(data);
 
+    const diagCheck = form.elements.namedItem("desktop_diagnostics_enabled");
+    if (diagCheck) {
+      diagCheck.checked = Boolean(data.desktop?.diagnostics_enabled);
+    }
+    const openDiagBtn = $("local-open-diag-console");
+    if (openDiagBtn) {
+      openDiagBtn.disabled = !Boolean(data.desktop?.diagnostics_enabled || isDiagnosticsEnabled());
+    }
+
     for (const toggleBtn of form.querySelectorAll(".dialog-secret-toggle")) {
       toggleBtn.setAttribute("aria-pressed", "false");
     }
@@ -506,7 +521,8 @@ export function initSettingsModule(ctx) {
         close_to_tray: form.elements.namedItem("desktop_close_to_tray").checked,
         start_minimized: form.elements.namedItem("desktop_start_minimized").checked,
         external_player: (form.elements.namedItem("desktop_external_player")?.value || "").trim(),
-        ffmpeg_path: (form.elements.namedItem("desktop_ffmpeg_path")?.value || "").trim()
+        ffmpeg_path: (form.elements.namedItem("desktop_ffmpeg_path")?.value || "").trim(),
+        diagnostics_enabled: Boolean(form.elements.namedItem("desktop_diagnostics_enabled")?.checked)
       }
     };
   }
@@ -554,6 +570,13 @@ export function initSettingsModule(ctx) {
     if ($("settings-session-row")) {
       $("settings-session-row").hidden = state.isLocalClient || state.config.cookieAuth === false;
     }
+    if ($("settings-diag-row")) {
+      $("settings-diag-row").hidden = state.isLocalClient;
+    }
+    const cloudDiagInput = $("cloud-diagnostics-enabled");
+    if (cloudDiagInput) cloudDiagInput.checked = isDiagnosticsEnabled();
+    const cloudOpenDiagBtn = $("cloud-open-diag-console");
+    if (cloudOpenDiagBtn) cloudOpenDiagBtn.disabled = !isDiagnosticsEnabled();
     $("settings-dialog").showModal();
   }
 
@@ -630,6 +653,47 @@ export function initSettingsModule(ctx) {
       }
     });
   }
+
+  $("local-settings-form")?.elements.namedItem("desktop_diagnostics_enabled")?.addEventListener("change", (event) => {
+    const openBtn = $("local-open-diag-console");
+    if (openBtn) openBtn.disabled = !event.target.checked;
+  });
+  $("local-open-diag-console")?.addEventListener("click", async () => {
+    const btn = $("local-open-diag-console");
+    btn.disabled = true;
+    try {
+      if (!isDiagnosticsEnabled()) {
+        await setDiagnosticsEnabled(true, { syncServer: true });
+        if (localConfigData?.desktop) localConfigData.desktop.diagnostics_enabled = true;
+        const diagCheck = $("local-settings-form")?.elements.namedItem("desktop_diagnostics_enabled");
+        if (diagCheck) diagCheck.checked = true;
+        localBaselineSnapshot = captureLocalFormSnapshot();
+        updateLocalSettingsDock();
+      }
+      openDiagnosticsDrawer();
+    } catch (error) {
+      notice(error.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  $("cloud-diagnostics-enabled")?.addEventListener("change", async (event) => {
+    const checked = Boolean(event.target.checked);
+    await setDiagnosticsEnabled(checked, { syncServer: false });
+    const openBtn = $("cloud-open-diag-console");
+    if (openBtn) openBtn.disabled = !checked;
+    notice(translate(checked ? "已开启开发者诊断模式（Ctrl+Shift+D 呼出控制台）。" : "已关闭开发者诊断模式。"), "info");
+  });
+  $("cloud-open-diag-console")?.addEventListener("click", () => {
+    $("settings-dialog")?.close();
+    openDiagnosticsDrawer();
+  });
+  subscribeDiagnostics(() => {
+    const cloudDiagInput = $("cloud-diagnostics-enabled");
+    if (cloudDiagInput) cloudDiagInput.checked = isDiagnosticsEnabled();
+    const cloudOpenDiagBtn = $("cloud-open-diag-console");
+    if (cloudOpenDiagBtn) cloudOpenDiagBtn.disabled = !isDiagnosticsEnabled();
+  });
 
   $("local-copy-config-path")?.addEventListener("click", () => {
     const fullPath = localConfigData?.config_path;

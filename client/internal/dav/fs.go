@@ -22,6 +22,7 @@ import (
 
 	"github.com/innboom/telegram-cloud-drive/client/internal/cache"
 	"github.com/innboom/telegram-cloud-drive/client/internal/cloud"
+	"github.com/innboom/telegram-cloud-drive/client/internal/diag"
 	"github.com/innboom/telegram-cloud-drive/client/internal/mediameta"
 	"github.com/innboom/telegram-cloud-drive/client/internal/store"
 	"github.com/innboom/telegram-cloud-drive/client/internal/syncer"
@@ -572,6 +573,10 @@ func (f *davReadFile) ensureStreamLocked() error {
 	if msgID <= 0 {
 		return fmt.Errorf("文件 %q 缺少 telegram_message_id", f.entry.Name)
 	}
+	if diag.Enabled() {
+		diag.BindMessageEntry(fmt.Sprintf("%d:%d", chatID, msgID), f.entry.ID, f.entry.Name)
+	}
+	sctx = diag.WithOrigin(sctx, "webdav")
 	stream, _, err := f.fs.media.OpenStream(sctx, chatID, msgID, f.entry.FileSize())
 	if err != nil {
 		return err

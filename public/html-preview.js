@@ -1,4 +1,5 @@
 import { isRenderedDocument, isWorkbookPreview, previewType } from "./media-types.js";
+import { configureDiagnosticsRuntime, isDiagnosticsEnabled, parseServerTimingHeader } from "./diagnostics.js";
 import { localizeDrive, localizeValue, translate } from "./drive-i18n.js";
 import { createAudioPlayer, createImageViewer, createVideoPlayer } from "./media-controls.js";
 import { decodeMediaMetaHeader, mergeMediaMeta } from "./media-meta.js";
@@ -105,6 +106,8 @@ function cleanEtagVersion(headers, fallback = "") {
 function mountRichMedia(kind, src, {
   name,
   entryId = "",
+  fileSize = 0,
+  isLocalMode = false,
   mediaKey = "",
   mediaMeta = null,
   coverUrl = "",
@@ -130,6 +133,9 @@ function mountRichMedia(kind, src, {
   if (kind === "video") {
     instance = createVideoPlayer(src, {
       name,
+      entryId,
+      fileSize,
+      isLocalMode,
       mediaKey,
       mediaMeta,
       posterUrl: coverUrl,
@@ -145,6 +151,9 @@ function mountRichMedia(kind, src, {
   } else {
     instance = createAudioPlayer(src, {
       name,
+      entryId,
+      fileSize,
+      isLocalMode,
       mediaKey,
       mediaMeta,
       coverUrl,
@@ -196,6 +205,9 @@ async function loadPreview() {
   const hintedVer = (params.get("v") || "").trim();
   const hintedMeta = decodeMediaMetaHeader(params.get("mm") || "");
   const localMode = params.get("local") === "1";
+  if (localMode) {
+    configureDiagnosticsRuntime({ isLocalClient: true });
+  }
   const code = location.pathname.match(/^\/s\/([a-zA-Z0-9_-]{12}|[a-f0-9]{18})$/)?.[1];
   const mediaKey = code ? `share:${code}` : (id ? `entry:${id}` : "");
   if (!code && location.hash) throw Object.assign(new Error("分享链接已失效，请索取新的短链接。"), { homeLink: true });
@@ -212,11 +224,13 @@ async function loadPreview() {
   const path = code
     ? "/api/share/" + code + "/download"
     : "/api/entries/" + id + "/download";
+  const baseHeaders = {
+    ...( !publicAccess && !localMode && !useCookieAuth ? { Authorization: "Bearer " + legacyToken } : {}),
+    ...(isDiagnosticsEnabled() ? { "X-TCD-Debug": "1" } : {})
+  };
   const options = publicAccess
-    ? { credentials: "omit" }
-    : (localMode || useCookieAuth
-      ? { credentials: "same-origin" }
-      : { credentials: "same-origin", headers: { Authorization: "Bearer " + legacyToken } });
+    ? { credentials: "omit", ...(Object.keys(baseHeaders).length ? { headers: baseHeaders } : {}) }
+    : { credentials: "same-origin", ...(Object.keys(baseHeaders).length ? { headers: baseHeaders } : {}) };
 
   if (localMode && !publicAccess) {
     const headResp = await fetchWithHeaderTimeout(path, { ...options, method: "HEAD", priority: "high" });
@@ -250,6 +264,8 @@ async function loadPreview() {
       mountRichMedia(headKind, streamSrc, {
         name: headName,
         entryId: id,
+        fileSize: headLen,
+        isLocalMode: true,
         mediaKey,
         mediaMeta,
         coverUrl,
@@ -302,6 +318,7 @@ async function loadPreview() {
     return;
   }
 
+  const tFetch0 = performance.now();
   const response = await fetchWithHeaderTimeout(path, { ...options, priority: "high" });
   if (!response.ok) {
     if (!publicAccess && response.status === 401) {
@@ -337,6 +354,7 @@ async function loadPreview() {
     mountRichMedia(kind, withQueryParams(path, { preview: "1", v: streamVer }), {
       name,
       entryId: id,
+      fileSize: byteLength,
       mediaKey,
       mediaMeta: respMediaMeta,
       coverUrl,
@@ -347,6 +365,10 @@ async function loadPreview() {
     return;
   }
   const blob = await response.blob();
+  const blobFetchMs = Math.max(0.5, Math.round((performance.now() - tFetch0) * 10) / 10);
+  const respServerPhases = isDiagnosticsEnabled()
+    ? parseServerTimingHeader(response.headers.get("Server-Timing") || "")
+    : [];
   if (type === "text/plain") {
     const text = document.createElement("pre");
     text.className = "plain-text-preview";
@@ -393,6 +415,8 @@ async function loadPreview() {
     mountRichMedia(kind, previewObjectUrl, {
       name,
       entryId: id,
+      fileSize: blob.size,
+      isLocalMode: localMode,
       mediaKey,
       mediaMeta: respMediaMeta,
       coverUrl,
@@ -407,6 +431,11 @@ async function loadPreview() {
     setBodyMediaClass("image");
     const viewer = createImageViewer(previewObjectUrl, {
       alt: name,
+      entryId: id || "",
+      fileSize: blob.size || byteLength || 0,
+      fetchMs: blobFetchMs,
+      serverPhases: respServerPhases,
+      isLocalMode: localMode,
       translate,
       standalone: true,
       onError: () => {
