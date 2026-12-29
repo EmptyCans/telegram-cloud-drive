@@ -386,6 +386,76 @@ describe("Authentication Isolation & API Token Governance", () => {
     expect(updated.total_bytes).toBe(1300);
   });
 
+  it("supports Cookie-only Range media streaming, ETag 304 cover revalidation, and forbids sessionStorage token writes in frontend assets", async () => {
+    // 1. Frontend assets serve remember-session / revoke-all UI and never write secrets into sessionStorage/localStorage
+    const adminHtmlRes = await env.ASSETS.fetch(testUrl("/admin"));
+    expect(adminHtmlRes.status).toBe(200);
+    const adminHtml = await adminHtmlRes.text();
+    expect(adminHtml).toContain('id="remember-session"');
+    expect(adminHtml).toContain('id="revoke-all-sessions"');
+
+    for (const jsPath of ["/app.js", "/modules/admin-context.js", "/modules/deep-link.js", "/html-preview.js"]) {
+      const assetRes = await env.ASSETS.fetch(testUrl(jsPath));
+      expect(assetRes.status).toBe(200);
+      const src = await assetRes.text();
+      expect(src).not.toContain('setItem("cloud-drive-token"');
+      expect(src).not.toContain("setItem('cloud-drive-token'");
+    }
+
+    // 2. Mint HttpOnly session cookie and seed a video + image
+    const loginRes = await SELF.fetch(testUrl("/api/session"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: TEST_ORIGIN },
+      body: JSON.stringify({ token: TEST_ADMIN_TOKEN, remember: true })
+    });
+    expect(loginRes.status).toBe(200);
+    const cookiePair = loginRes.headers.get("Set-Cookie").split(";")[0];
+
+    const videoFile = await seedFile(env.DB, {
+      name: "demo.mp4",
+      mime: "video/mp4",
+      content: "0123456789ABCDEF"
+    });
+    const imageFile = await seedFile(env.DB, {
+      name: "cover.png",
+      mime: "image/png",
+      content: TINY_PNG_BYTES
+    });
+
+    // 3. Native <video src="/api/entries/:id/download?preview=1"> Range streaming via Cookie alone
+    const rangeRes = await SELF.fetch(testUrl(`/api/entries/${videoFile.id}/download?preview=1`), {
+      headers: {
+        Cookie: cookiePair,
+        Range: "bytes=4-9",
+        "Sec-Fetch-Site": "same-origin"
+      }
+    });
+    expect(rangeRes.status).toBe(206);
+    expect(rangeRes.headers.get("Content-Type")).toBe("video/mp4");
+    expect(rangeRes.headers.get("Content-Disposition")).toContain("inline;");
+    expect(rangeRes.headers.get("Content-Range")).toBe("bytes 4-9/16");
+    expect(await readResponseText(rangeRes)).toBe("456789");
+
+    // 4. Lazy cover fetch on /api/entries/:id/preview via Cookie supports ETag -> 304 Not Modified
+    const coverFirst = await SELF.fetch(testUrl(`/api/entries/${imageFile.id}/preview`), {
+      headers: { Cookie: cookiePair, "Sec-Fetch-Site": "same-origin" }
+    });
+    expect(coverFirst.status).toBe(200);
+    const etag = coverFirst.headers.get("ETag");
+    expect(etag).toBeTruthy();
+    await coverFirst.arrayBuffer();
+
+    const coverReval = await SELF.fetch(testUrl(`/api/entries/${imageFile.id}/preview`), {
+      headers: {
+        Cookie: cookiePair,
+        "If-None-Match": etag,
+        "Sec-Fetch-Site": "same-origin"
+      }
+    });
+    expect(coverReval.status).toBe(304);
+    expect((await coverReval.arrayBuffer()).byteLength).toBe(0);
+  });
+
   // Known Audit Defect [02-audit §1.3]: Non-PUT WebDAV requests never update api_tokens.last_used_at
   it.fails("updates api_tokens.last_used_at when used for read/MKCOL WebDAV operations", async () => {
     const { token, record } = await createApiToken({

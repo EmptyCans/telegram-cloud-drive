@@ -7,26 +7,26 @@
   <meta name="referrer" content="same-origin">
   <title>云盘</title>
   <link rel="icon" type="image/svg+xml" href="/logo.svg">
-  <link rel="stylesheet" href="/style.css?v=20261227-18">
-  <script type="importmap">{"imports":{"/drive-i18n.js":"/drive-i18n.js?v=20261227-17","/ui-feedback.js":"/ui-feedback.js?v=20261227-4","/entry-format.js":"/entry-format.js?v=20261226-33","/media-preview.js":"/media-preview.js?v=20261227-17","/media-covers.js":"/media-covers.js?v=20261227-7","/image-bed.js":"/image-bed.js?v=20261226-6","/uploads.js":"/uploads.js?v=20261227-16","/modules/admin-context.js":"/modules/admin-context.js?v=20261228-2","/modules/links.js":"/modules/links.js?v=20261228-2","/modules/tokens.js":"/modules/tokens.js?v=20261228-2","/modules/local-settings.js":"/modules/local-settings.js?v=20261228-2","/modules/transfer-queue.js":"/modules/transfer-queue.js?v=20261228-2","/modules/deep-link.js":"/modules/deep-link.js?v=20261228-2","/modules/entries.js":"/modules/entries.js?v=20261228-2"}}</script>
-  <link rel="modulepreload" href="/drive-i18n.js?v=20261227-17">
+  <link rel="stylesheet" href="/style.css?v=20261229-1">
+  <script type="importmap">{"imports":{"/drive-i18n.js":"/drive-i18n.js?v=20261229-1","/ui-feedback.js":"/ui-feedback.js?v=20261227-4","/entry-format.js":"/entry-format.js?v=20261226-33","/media-preview.js":"/media-preview.js?v=20261227-17","/media-covers.js":"/media-covers.js?v=20261229-1","/image-bed.js":"/image-bed.js?v=20261226-6","/uploads.js":"/uploads.js?v=20261229-1","/modules/admin-context.js":"/modules/admin-context.js?v=20261229-1","/modules/links.js":"/modules/links.js?v=20261228-2","/modules/tokens.js":"/modules/tokens.js?v=20261228-2","/modules/local-settings.js":"/modules/local-settings.js?v=20261229-1","/modules/transfer-queue.js":"/modules/transfer-queue.js?v=20261229-1","/modules/deep-link.js":"/modules/deep-link.js?v=20261229-1","/modules/entries.js":"/modules/entries.js?v=20261229-1"}}</script>
+  <link rel="modulepreload" href="/drive-i18n.js?v=20261229-1">
   <link rel="modulepreload" href="/media-preview.js?v=20261227-17">
   <link rel="modulepreload" href="/media-types.js">
-  <link rel="modulepreload" href="/media-covers.js?v=20261227-7">
+  <link rel="modulepreload" href="/media-covers.js?v=20261229-1">
   <link rel="modulepreload" href="/file-icons.js">
   <link rel="modulepreload" href="/entry-format.js?v=20261226-33">
   <link rel="modulepreload" href="/view-switch.js">
-  <link rel="modulepreload" href="/uploads.js?v=20261227-16">
+  <link rel="modulepreload" href="/uploads.js?v=20261229-1">
   <link rel="modulepreload" href="/image-bed.js?v=20261226-6">
   <link rel="modulepreload" href="/ui-feedback.js?v=20261227-4">
-  <link rel="modulepreload" href="/modules/admin-context.js?v=20261228-2">
+  <link rel="modulepreload" href="/modules/admin-context.js?v=20261229-1">
   <link rel="modulepreload" href="/modules/links.js?v=20261228-2">
   <link rel="modulepreload" href="/modules/tokens.js?v=20261228-2">
-  <link rel="modulepreload" href="/modules/local-settings.js?v=20261228-2">
-  <link rel="modulepreload" href="/modules/transfer-queue.js?v=20261228-2">
-  <link rel="modulepreload" href="/modules/deep-link.js?v=20261228-2">
-  <link rel="modulepreload" href="/modules/entries.js?v=20261228-2">
-  <script type="module" src="/app.js?v=20261228-2"></script>
+  <link rel="modulepreload" href="/modules/local-settings.js?v=20261229-1">
+  <link rel="modulepreload" href="/modules/transfer-queue.js?v=20261229-1">
+  <link rel="modulepreload" href="/modules/deep-link.js?v=20261229-1">
+  <link rel="modulepreload" href="/modules/entries.js?v=20261229-1">
+  <script type="module" src="/app.js?v=20261229-1"></script>
 </head>
 <body class="admin-page">
   <header class="site-header">
@@ -150,6 +150,10 @@
         </button>
       </div>
       <p id="token-hint">密钥源自部署环境变量 ADMIN_TOKEN，至少 8 个字符。</p>
+      <label class="login-remember">
+        <input id="remember-session" type="checkbox">
+        <span>保持登录（30 天）</span>
+      </label>
       <button class="primary">登录</button>
       <a class="login-back-link" href="/">← 返回公开分享</a>
     </form>
@@ -903,6 +907,13 @@
               <span class="dialog-unit-suffix">MiB</span>
             </label>
             <span class="dialog-field-note">范围 1–20 MiB</span>
+          </div>
+        </div>
+        <div id="settings-session-row" class="dialog-row">
+          <span class="dialog-row-label">登录会话</span>
+          <div class="dialog-inline-limit">
+            <button id="revoke-all-sessions" type="button" class="danger-outline">下线所有已登录设备</button>
+            <span class="dialog-field-note">立即使所有浏览器的登录状态失效</span>
           </div>
         </div>
         <p id="settings-form-error" class="ui-modal-error" hidden></p>

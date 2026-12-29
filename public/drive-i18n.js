@@ -750,6 +750,16 @@ const messages = new Map([
   ["在客户端中打开",["Open in desktop client","데스크톱 클라이언트에서 열기","デスクトップクライアントで開く"]],
   ["正在唤起本地客户端… 若未弹出，请先启动一次桌面客户端以注册 tcd:// 协议。",["Launching desktop client… If nothing opens, run the desktop client once to register the tcd:// protocol.","로컬 클라이언트를 여는 중… 열리지 않으면 데스크톱 클라이언트를 한 번 실행해 tcd:// 프로토콜을 등록하세요.","ローカルクライアントを起動中… 開かない場合はデスクトップクライアントを一度起動して tcd:// プロトコルを登録してください。"]],
   ["当前本地客户端绑定的是 {current}，与网页来源 {source} 不同。",["This desktop client is connected to {current}, which differs from {source}.","이 클라이언트는 {source}이(가) 아닌 {current}에 연결되어 있습니다.","このクライアントは {source} ではなく {current} に接続されています。"]],
+  ["保持登录（30 天）",["Keep me signed in (30 days)","로그인 상태 유지 (30일)","ログイン状態を保持（30日間）"]],
+  ["登录会话",["Active sessions","로그인 세션","ログインセッション"]],
+  ["下线所有已登录设备",["Sign out all devices","모든 기기에서 로그아웃","すべての端末からログアウト"]],
+  ["立即使所有浏览器的登录状态失效",["Immediately invalidate sign-in sessions across all browsers","모든 브라우저의 로그인 상태를 즉시 만료시킵니다","すべてのブラウザーのログイン状態をただちに無効化します"]],
+  ["下线所有已登录设备？",["Sign out all devices?","모든 기기에서 로그아웃할까요?","すべての端末からログアウトしますか？"]],
+  ["将立即吊销所有浏览器上已签发的登录会话（包括当前浏览器），操作后需重新输入管理员密钥登录。",["This immediately revokes all active browser sessions (including this browser). You will need to sign in again with the administrator key.","현재 브라우저를 포함해 모든 브라우저의 로그인 세션을 즉시 취소합니다. 이후 관리자 키로 다시 로그인해야 합니다.","このブラウザーを含むすべてのブラウザーのログインセッションをただちに無効化します。再度管理者キーでログインする必要があります。"]],
+  ["全部下线",["Sign out all","모두 로그아웃","すべてログアウト"]],
+  ["已吊销全部已登录设备会话，请重新登录。",["All active sessions have been revoked. Please sign in again.","모든 기기의 로그인 세션이 취소되었습니다. 다시 로그인해 주세요.","すべてのログインセッションを無効化しました。再度ログインしてください。"]],
+  ["服务暂不可用，请稍后重试",["Service is temporarily unavailable. Please try again shortly.","서비스를 일시적으로 사용할 수 없습니다. 잠시 후 다시 시도해 주세요.","サービスは一時的に利用できません。しばらくしてから再試行してください。"]],
+  ["服务暂不可用，请稍后重试。",["Service is temporarily unavailable. Please try again shortly.","서비스를 일시적으로 사용할 수 없습니다. 잠시 후 다시 시도해 주세요.","サービスは一時的に利用できません。しばらくしてから再試行してください。"]],
 ]);
 
 function preferredLanguage() {

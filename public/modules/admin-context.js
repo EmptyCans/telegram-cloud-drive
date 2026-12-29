@@ -16,8 +16,11 @@ export function createAdminContext() {
   const toasts = createToastManager(translate);
 
   const state = {
-    token: sessionStorage.getItem("cloud-drive-token") ?? "",
-    config: { title: "云盘", description: "", maxUploadMiB: 20 },
+    token: "",
+    authenticated: false,
+    sessionEpoch: 0,
+    rememberSession: false,
+    config: { title: "云盘", description: "", maxUploadMiB: 20, cookieAuth: true },
     isLocalClient: false,
     isDesktopApp: false,
     lastWorkspaceView: "files",
@@ -263,7 +266,7 @@ export function createAdminContext() {
     if (on) {
       $("manager").hidden = true;
       $("account-actions").hidden = true;
-    } else if (state.token) {
+    } else if (state.authenticated) {
       $("manager").hidden = false;
       $("account-actions").hidden = false;
     }
@@ -323,10 +326,11 @@ export function createAdminContext() {
       headers.set("Content-Type", "application/json");
       options.body = JSON.stringify(options.json);
     }
+    const credentials = options.credentials ?? "same-origin";
     const signal = options.signal ?? (responseType === "json" && typeof AbortSignal?.timeout === "function" ? AbortSignal.timeout(20000) : undefined);
     let response;
     try {
-      response = await fetch(path, { ...options, headers, signal });
+      response = await fetch(path, { ...options, credentials, headers, signal });
     } catch (error) {
       if (error?.name === "TimeoutError") throw Object.assign(new Error(translate("请求超时，请重试。")), { name: "TimeoutError" });
       if (error?.name === "AbortError") throw error;
@@ -335,13 +339,15 @@ export function createAdminContext() {
     if (!response.ok) {
       const { error, code } = await response.json().catch(() => ({}));
       if (response.status === 401) {
-        if (state.isLocalClient) {
+        if (state.isLocalClient && state.authenticated) {
           throw Object.assign(
             new Error(translate("云端管理员密钥无效或已失效，请在「客户端设置」中更新密钥。")),
             { code, status: 401 }
           );
         }
-        loggedOut();
+        if (state.authenticated || path !== "/api/session") {
+          loggedOut();
+        }
       }
       const fallback = response.status === 429
         ? "请求过于频繁，请稍后重试。"
@@ -379,9 +385,14 @@ export function createAdminContext() {
   function loggedOut() {
     if (state.isLocalClient) return;
     state.listing += 1;
+    state.authenticated = false;
+    state.sessionEpoch += 1;
+    state.rememberSession = false;
     state.token = "";
     state.filesLoaded = false;
-    sessionStorage.removeItem("cloud-drive-token");
+    try {
+      sessionStorage.removeItem("cloud-drive-token");
+    } catch {}
     clearCoverCache();
     state.folders = [];
     state.folderIndex.clear();
@@ -456,7 +467,6 @@ export function createAdminContext() {
           state.config.configured?.cloud === false ? Promise.resolve() : commands.loadFolderTree().catch(() => {})
         ]);
       } else if (view === "open" && route.entryId) {
-        sessionStorage.setItem("cloud-drive-token", state.token);
         revealManager();
         await commands.handleLocalDeepLink(route.entryId, route.origin, route.folder);
         return;
@@ -473,7 +483,6 @@ export function createAdminContext() {
       } else {
         await commands.refreshFiles(null, commands.loadFolderTree());
       }
-      sessionStorage.setItem("cloud-drive-token", state.token);
       revealManager();
     } catch (error) {
       $("session-loading").hidden = true;
@@ -526,7 +535,7 @@ export function createAdminContext() {
 }
 
 export function bindAuthForm(ctx) {
-  const { $, state, notice, loggedIn, loggedOut } = ctx;
+  const { $, state, api, notice, loggedIn, loggedOut } = ctx;
 
   $("toggle-token-visibility")?.addEventListener("click", () => {
     const input = $("token");
@@ -543,14 +552,15 @@ export function bindAuthForm(ctx) {
     const loginButton = event.submitter ?? $("login").querySelector("button:not(.password-toggle)");
     if (loginButton.disabled) return;
     const tokenInput = $("token");
-    state.token = tokenInput.value.trim();
-    if (!state.token) {
+    const secret = tokenInput.value.trim();
+    const remember = Boolean($("remember-session")?.checked);
+    if (!secret) {
       setFieldInvalid(tokenInput, true);
       notice(translate("请输入管理员密钥"), true);
       tokenInput.focus();
       return;
     }
-    if (state.token.length < 8) {
+    if (secret.length < 8) {
       setFieldInvalid(tokenInput, true);
       notice(translate("管理员密钥至少 8 个字符。"), true);
       tokenInput.focus();
@@ -560,8 +570,22 @@ export function bindAuthForm(ctx) {
     notice();
     loginButton.disabled = true;
     try {
+      if (state.config.cookieAuth !== false) {
+        await api("/api/session", {
+          method: "POST",
+          json: { token: secret, remember }
+        });
+        state.token = "";
+      } else {
+        state.token = secret;
+      }
+      state.authenticated = true;
+      state.rememberSession = remember;
+      state.sessionEpoch += 1;
       await loggedIn();
     } catch (error) {
+      state.authenticated = false;
+      state.token = "";
       setFieldInvalid(tokenInput, true);
       notice(error.message, true);
       tokenInput.focus();
@@ -570,7 +594,10 @@ export function bindAuthForm(ctx) {
     }
   });
 
-  $("logout").addEventListener("click", () => {
+  $("logout").addEventListener("click", async () => {
+    try {
+      await fetch("/api/session", { method: "DELETE", credentials: "same-origin" });
+    } catch {}
     loggedOut();
     notice();
   });

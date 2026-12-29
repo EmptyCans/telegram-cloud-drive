@@ -67,13 +67,9 @@ export function initWorkspaceRouter(ctx) {
   function openPreviewTab(item) {
     if (state.isDesktopApp) return openWithSystemApp(item);
     const address = commands.previewAddress(item);
-    const tab = window.open("about:blank", "_blank");
+    const tab = window.open(address, "_blank");
     if (!tab) throw new Error(translate("浏览器拦截了新标签页，请允许弹出窗口后重试。"));
     tab.opener = null;
-    if (!state.isLocalClient && new URL(address).pathname === "/html-preview") {
-      tab.sessionStorage.setItem("cloud-drive-token", state.token);
-    }
-    tab.location.replace(address);
   }
 
   function openInLocalClient(item) {

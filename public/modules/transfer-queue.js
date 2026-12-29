@@ -87,7 +87,7 @@ export function initTransferQueue(ctx) {
   }
 
   async function uploadItems(items, parent = currentFolder()) {
-    if (!state.token) return;
+    if (!state.authenticated) return;
     if (state.uploading) {
       notice(translate("正在上传其他文件，请等待当前批次完成。"), "warning");
       return;
@@ -133,16 +133,17 @@ export function initTransferQueue(ctx) {
           const params = new URLSearchParams({ parent: target, name: file.name });
           if (!path.length && subpath) params.set("subpath", subpath);
           if (uploadTags) params.set("tags", uploadTags);
-          let uploadOpts;
+          let uploadOpts = { withCredentials: true };
           if (state.isLocalClient) {
             const txId = typeof crypto?.randomUUID === "function"
               ? crypto.randomUUID()
               : `tx-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
             params.set("tx_id", txId);
-            uploadOpts = { transferPollUrl: "/api/local/transfers?id=" + encodeURIComponent(txId) };
+            uploadOpts = { withCredentials: true, transferPollUrl: "/api/local/transfers?id=" + encodeURIComponent(txId) };
           }
           const updateProgress = feedback.progress(file, position, total);
-          const payload = await uploadFile("/api/upload?" + params, file, { Authorization: "Bearer " + state.token }, updateProgress, translate, state.uploadAbort.signal, uploadOpts);
+          const uploadHeaders = state.token ? { Authorization: "Bearer " + state.token } : {};
+          const payload = await uploadFile("/api/upload?" + params, file, uploadHeaders, updateProgress, translate, state.uploadAbort.signal, uploadOpts);
           if (payload?.created_folders) created += payload.created_folders;
           if (payload?.url) {
             uploadedLinks.push({
@@ -170,7 +171,7 @@ export function initTransferQueue(ctx) {
             }
           }
           failures.push([...path, ...(file ? [file.name] : [])].join("/") + " · " + error.message);
-          if (!state.token) throw error;
+          if (!state.authenticated) throw error;
         }
       }
       if (uploadedLinks.length) {
@@ -281,7 +282,7 @@ export function initTransferQueue(ctx) {
     event.preventDefault();
     showUploadTarget(undefined);
     const parent = folderUnderPointer(event)?.dataset.uploadParent ?? currentFolder();
-    if (state.uploading || !state.token) return;
+    if (state.uploading || !state.authenticated) return;
     await uploadItems(droppedItems(event.dataTransfer), parent);
   }));
 

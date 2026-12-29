@@ -83,13 +83,15 @@ async function makeCover(blob, type, signal) {
   return makeVideoCoverFromUrl(URL.createObjectURL(source), signal, true);
 }
 
-export function observeCovers(grid, headers) {
+export function observeCovers(grid, headers, options = {}) {
   const controller = new AbortController();
   const { signal } = controller;
   const urls = new Set();
   const pendingImages = [];
   const pendingVideos = [];
-  const keyPrefix = headers?.Authorization ? "auth:" : "pub:";
+  const hasBearer = Boolean(headers?.Authorization);
+  const credentials = options.credentials ?? (hasBearer ? "same-origin" : "omit");
+  const keyPrefix = (hasBearer || credentials !== "omit") ? "auth:" : "pub:";
   let active = 0;
 
   function mountCover(tile, cover, type, immediate = false) {
@@ -116,13 +118,13 @@ export function observeCovers(grid, headers) {
       return;
     }
     let cover;
-    if (!headers?.Authorization && type.startsWith("video/")) {
+    if (!hasBearer && type.startsWith("video/")) {
       const separator = sourceUrl.includes("?") ? "&" : "?";
       cover = await makeVideoCoverFromUrl(sourceUrl + separator + "preview=1", signal, false);
     } else {
       const response = await fetch(sourceUrl, {
-        credentials: headers?.Authorization ? "same-origin" : "omit",
-        headers,
+        credentials,
+        ...(hasBearer ? { headers } : {}),
         signal,
         priority: "low"
       });

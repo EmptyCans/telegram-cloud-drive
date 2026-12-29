@@ -146,7 +146,10 @@ export function uploadFile(path, file, headers, update, translate = null, signal
     };
 
     request.open("POST", path);
-    for (const [name, value] of Object.entries(headers)) request.setRequestHeader(name, value);
+    if (options?.withCredentials) request.withCredentials = true;
+    for (const [name, value] of Object.entries(headers ?? {})) {
+      if (value) request.setRequestHeader(name, value);
+    }
     request.setRequestHeader("Content-Type", file.type || "application/octet-stream");
     if (transferPollUrl) {
       update({ phase: "preparing", percent: 0 });

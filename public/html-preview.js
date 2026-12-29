@@ -72,6 +72,21 @@ function downloadFallback(messageKey, url, name) {
   showStatusContainer(true);
 }
 
+function showPreviewError(error) {
+  status.classList.add("is-error");
+  if (statusIcon) statusIcon.hidden = false;
+  localizeValue(status, () => downloadTimeout.aborted && ["TimeoutError", "AbortError"].includes(error.name)
+    ? translate("预览请求超时，请重新打开或下载原文件。")
+    : translate(error.message));
+  if (!embedded) {
+    errorActions.replaceChildren();
+    if (error.adminLink) addActionLink(errorActions, "/admin", "管理后台");
+    if (error.homeLink) addActionLink(errorActions, "/", "返回首页");
+    errorActions.hidden = errorActions.childElementCount === 0;
+  }
+  showStatusContainer(true);
+}
+
 async function loadPreview() {
   const params = new URLSearchParams(location.search);
   const id = params.get("id");
@@ -80,18 +95,28 @@ async function loadPreview() {
   if (!code && location.hash) throw Object.assign(new Error("分享链接已失效，请索取新的短链接。"), { homeLink: true });
   if (!code && !/^[a-f0-9-]{36}$/.test(id ?? "")) throw Object.assign(new Error("文件地址无效。"), { homeLink: true });
   const publicAccess = Boolean(code);
-  const token = (publicAccess || localMode) ? null : sessionStorage.getItem("cloud-drive-token");
-  if (!publicAccess && !localMode && !token) throw Object.assign(new Error("请登录云盘后重新打开该文件。"), { adminLink: true, homeLink: true });
+  let legacyToken = null;
+  if (!publicAccess && !localMode) {
+    try {
+      legacyToken = sessionStorage.getItem("cloud-drive-token");
+    } catch {}
+  }
+  const useCookieAuth = !publicAccess && !localMode && !legacyToken;
 
   const path = code
     ? "/api/share/" + code + "/download"
     : "/api/entries/" + id + "/download";
   const options = publicAccess
     ? { credentials: "omit" }
-    : (localMode ? { credentials: "same-origin" } : { headers: { Authorization: "Bearer " + token } });
+    : (localMode || useCookieAuth
+      ? { credentials: "same-origin" }
+      : { credentials: "same-origin", headers: { Authorization: "Bearer " + legacyToken } });
 
   if (localMode && !publicAccess) {
     const headResp = await fetch(path, { ...options, method: "HEAD", priority: "high", signal: downloadTimeout });
+    if (headResp.status === 401) {
+      throw Object.assign(new Error("请登录云盘后重新打开该文件。"), { adminLink: true, homeLink: true });
+    }
     if (!headResp.ok) {
       throw Object.assign(new Error("无法打开文件，请重试。"), { homeLink: true });
     }
@@ -129,8 +154,45 @@ async function loadPreview() {
     }
   }
 
+  const mediaHint = useCookieAuth ? params.get("media") : null;
+  if (mediaHint === "video" || mediaHint === "audio") {
+    const player = document.createElement(mediaHint);
+    player.className = "shared-media-player";
+    player.controls = true;
+    player.preload = "metadata";
+    player.playsInline = true;
+    if (mediaHint === "video") player.classList.add("shared-video-full");
+    player.setAttribute("aria-label", translate("文件"));
+    player.addEventListener("error", async () => {
+      player.hidden = true;
+      try {
+        const probe = await fetch(path, { ...options, method: "HEAD", signal: AbortSignal.timeout(10000) });
+        if (probe.status === 401) {
+          showPreviewError(Object.assign(new Error("请登录云盘后重新打开该文件。"), { adminLink: true, homeLink: true }));
+          return;
+        }
+        if (!probe.ok) {
+          showPreviewError(Object.assign(new Error("无法打开文件，请重试。"), { homeLink: true }));
+          return;
+        }
+        const probeFile = probe.headers.get("Content-Disposition")?.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
+        const probeName = probeFile ? decodeURIComponent(probeFile) : translate("文件");
+        downloadFallback("浏览器无法播放此文件。", path, probeName);
+      } catch {
+        downloadFallback("浏览器无法播放此文件。", path, translate("文件"));
+      }
+    });
+    player.src = path + "?preview=1";
+    showStatusContainer(false);
+    document.body.append(player);
+    return;
+  }
+
   const response = await fetch(path, { ...options, priority: "high", signal: downloadTimeout });
   if (!response.ok) {
+    if (!publicAccess && response.status === 401) {
+      throw Object.assign(new Error("请登录云盘后重新打开该文件。"), { adminLink: true, homeLink: true });
+    }
     const { error } = await response.json().catch(() => ({}));
     throw Object.assign(new Error(error ?? "无法打开文件，请重试。"), { homeLink: true });
   }
@@ -140,7 +202,7 @@ async function loadPreview() {
   const type = previewType({ name, mime: response.headers.get("X-File-Mime") });
   if (!type) {
     await response.body?.cancel();
-    if (publicAccess) {
+    if (publicAccess || useCookieAuth) {
       downloadFallback("此格式无法在线预览，请返回网盘下载。", path, name);
     } else {
       throw Object.assign(new Error("此格式无法在线预览，请返回网盘下载。"), { homeLink: true });
@@ -149,7 +211,7 @@ async function loadPreview() {
   }
   const kind = type.split("/")[0];
   const byteLength = Number(response.headers.get("Content-Length")) || 0;
-  if (publicAccess && (kind === "video" || kind === "audio") && byteLength > 512 * 1024) {
+  if ((publicAccess || useCookieAuth) && (kind === "video" || kind === "audio") && byteLength > 256 * 1024) {
     await response.body?.cancel();
     const player = document.createElement(kind);
     player.className = "shared-media-player";
@@ -241,17 +303,4 @@ async function loadPreview() {
   showStatusContainer(false);
 }
 
-loadPreview().catch((error) => {
-  status.classList.add("is-error");
-  if (statusIcon) statusIcon.hidden = false;
-  localizeValue(status, () => downloadTimeout.aborted && ["TimeoutError", "AbortError"].includes(error.name)
-    ? translate("预览请求超时，请重新打开或下载原文件。")
-    : translate(error.message));
-  if (!embedded) {
-    errorActions.replaceChildren();
-    if (error.adminLink) addActionLink(errorActions, "/admin", "管理后台");
-    if (error.homeLink) addActionLink(errorActions, "/", "返回首页");
-    errorActions.hidden = errorActions.childElementCount === 0;
-  }
-  showStatusContainer(true);
-});
+loadPreview().catch(showPreviewError);

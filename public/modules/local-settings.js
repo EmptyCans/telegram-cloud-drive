@@ -13,7 +13,8 @@ export function initSettingsModule(ctx) {
     clearFormValidation,
     notice,
     applyConfig,
-    api
+    api,
+    loggedOut
   } = ctx;
 
   let localConfigData = null;
@@ -429,7 +430,33 @@ export function initSettingsModule(ctx) {
     const form = $("settings-form");
     clearFormValidation(form, $("settings-form-error"));
     for (const name of ["title", "description", "maxUploadMiB"]) form.elements.namedItem(name).value = state.config[name];
+    if ($("settings-session-row")) {
+      $("settings-session-row").hidden = state.config.cookieAuth === false;
+    }
     $("settings-dialog").showModal();
+  });
+
+  $("revoke-all-sessions")?.addEventListener("click", async () => {
+    const btn = $("revoke-all-sessions");
+    if (btn.disabled) return;
+    const ok = await confirmAction({
+      title: "下线所有已登录设备？",
+      message: translate("将立即吊销所有浏览器上已签发的登录会话（包括当前浏览器），操作后需重新输入管理员密钥登录。"),
+      confirmLabel: translate("全部下线"),
+      danger: true
+    }, translate);
+    if (!ok) return;
+    btn.disabled = true;
+    try {
+      await api("/api/session/revoke-all", { method: "POST" });
+      $("settings-dialog").close();
+      loggedOut();
+      notice(translate("已吊销全部已登录设备会话，请重新登录。"));
+    } catch (error) {
+      setAlertBox($("settings-form-error"), error.message, { error: true });
+    } finally {
+      btn.disabled = false;
+    }
   });
 
   const settingsNavTabs = [...document.querySelectorAll(".settings-nav-item[data-settings-section]")];

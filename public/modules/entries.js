@@ -548,7 +548,7 @@ export function initEntriesModule(ctx) {
 
   async function loadFolderTree() {
     const { folders: items } = await api("/api/folders");
-    if (!state.token) return;
+    if (!state.authenticated) return;
     const previousTrail = [...state.folders];
     state.folderIndex = new Map(items.map((folder) => [folder.id, { ...folder, kind: "folder" }]));
     const survivingId = [...previousTrail].reverse().find((folder) => state.folderIndex.has(folder.id))?.id ?? "";
@@ -782,6 +782,15 @@ export function initEntriesModule(ctx) {
       anchor.click();
       return;
     }
+    if (!state.token) {
+      const anchor = document.createElement("a");
+      anchor.href = itemPath(item) + "/download";
+      anchor.download = item.name;
+      document.body.append(anchor);
+      anchor.click();
+      anchor.remove();
+      return;
+    }
     const blob = await api(itemPath(item) + "/download", {}, "blob");
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
@@ -806,6 +815,11 @@ export function initEntriesModule(ctx) {
     }
     const url = new URL("/html-preview", location.origin);
     url.searchParams.set("id", item.id);
+    if (!state.token) {
+      const type = previewType(item);
+      if (type?.startsWith("video/")) url.searchParams.set("media", "video");
+      else if (type?.startsWith("audio/")) url.searchParams.set("media", "audio");
+    }
     return url.href;
   }
 
@@ -885,7 +899,7 @@ export function initEntriesModule(ctx) {
 
   async function runBatch(items, label, progressKey, operation) {
     if (state.batchBusy || !items.length) return;
-    const session = state.token;
+    const session = state.sessionEpoch;
     state.batchBusy = true;
     updateBatchControls();
     let completed = 0;
@@ -905,7 +919,7 @@ export function initEntriesModule(ctx) {
     );
     try {
       for (const item of items) {
-        if (!state.token || state.token !== session || cancelled) break;
+        if (!state.authenticated || state.sessionEpoch !== session || cancelled) break;
         try {
           if (await operation(item) !== false) completed += 1;
           else failures.push(item.name + " · " + translate("已跳过"));
@@ -915,7 +929,7 @@ export function initEntriesModule(ctx) {
         progressToast.update(translate(progressKey, { done: completed, total: items.length }));
       }
       progressToast.close();
-      if (!state.token || state.token !== session) return;
+      if (!state.authenticated || state.sessionEpoch !== session) return;
       state.selectedBatchMap.clear();
       const summaryLine = cancelled
         ? translate("已取消剩余任务（已完成 {done}/{total} 项）", { done: completed, total: items.length })
@@ -1346,7 +1360,8 @@ export function initEntriesModule(ctx) {
     entries.replaceChildren(...state.visibleEntries.map((item) => renderItem(item, state.visibleEntries)));
     updateBatchControls();
     syncAdminListColumns();
-    state.stopCovers = observeCovers(entries, { Authorization: "Bearer " + state.token });
+    const coverHeaders = state.token ? { Authorization: "Bearer " + state.token } : undefined;
+    state.stopCovers = observeCovers(entries, coverHeaders, { credentials: "same-origin" });
     if (focus) {
       const row = Array.from(entries.children).find((entry) => entry.dataset.entryId === focus);
       row?.classList.add("entry-located");

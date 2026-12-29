@@ -50,11 +50,27 @@ document.addEventListener("contextmenu", (event) => {
 
 async function bootstrap() {
   try {
-    const cfg = await api("/api/config");
-    applyConfig(cfg);
+    sessionStorage.removeItem("cloud-drive-token");
   } catch {}
+  const [cfgResult, sessionResult] = await Promise.allSettled([
+    api("/api/config"),
+    fetch("/api/session", {
+      credentials: "same-origin",
+      signal: typeof AbortSignal?.timeout === "function" ? AbortSignal.timeout(15000) : undefined
+    })
+  ]);
+  if (cfgResult.status === "fulfilled" && cfgResult.value) {
+    applyConfig(cfgResult.value);
+  }
+  const sessionResp = sessionResult.status === "fulfilled" ? sessionResult.value : null;
   if (state.isLocalClient) {
-    state.token = "local";
+    if (sessionResp && sessionResp.status === 401) {
+      $("session-loading").hidden = true;
+      $("login").hidden = false;
+      return;
+    }
+    state.authenticated = true;
+    state.sessionEpoch += 1;
     if (state.config.configured?.cloud === false) {
       syncWorkspaceLocation("#settings", { replace: true });
       $("session-loading").hidden = true;
@@ -69,7 +85,17 @@ async function bootstrap() {
     commands.connectDesktopEvents();
     return;
   }
-  if (state.token) void action(() => loggedIn(true))();
-  else $("login").hidden = false;
+  if (sessionResp?.ok) {
+    state.authenticated = true;
+    state.sessionEpoch += 1;
+    void action(() => loggedIn(true))();
+    return;
+  }
+  if (sessionResp && sessionResp.status >= 500) {
+    const payload = await sessionResp.json().catch(() => ({}));
+    ctx.notice(payload?.error || "服务暂不可用，请稍后重试。", true);
+  }
+  $("session-loading").hidden = true;
+  $("login").hidden = false;
 }
 void bootstrap();

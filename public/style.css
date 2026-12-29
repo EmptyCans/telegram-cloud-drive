@@ -452,7 +452,18 @@ body:has(#login:not([hidden])) main { padding-top: clamp(36px, 9vh, 96px); }
   flex: none;
 }
 .login-inline-icon .icon-lock { width: 18px; height: 18px; }
-#login label { display: block; margin: 20px 0 8px; font-size: 13.5px; font-weight: 650; }
+#login > label:not(.login-remember) { display: block; margin: 20px 0 8px; font-size: 13.5px; font-weight: 650; }
+#login label.login-remember {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 14px 0 0;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--text);
+  cursor: pointer;
+  user-select: none;
+}
 .password-field { position: relative; display: flex; align-items: center; }
 .password-field input { width: 100%; min-height: 46px; padding-right: 44px; }
 :is(.password-field, .settings-secret-field) input::-ms-reveal,
@@ -690,6 +701,15 @@ button.danger-solid {
   border-color: transparent;
 }
 button.danger-solid:hover:not(:disabled) { background: var(--danger-solid-hover); border-color: transparent; }
+button.danger-outline {
+  color: var(--danger-text);
+  border-color: var(--danger-border);
+  background: var(--surface);
+}
+button.danger-outline:hover:not(:disabled) {
+  background: var(--danger-background);
+  border-color: color-mix(in srgb, var(--danger-text) 28%, var(--danger-border));
+}
 
 .action-link-btn {
   display: inline-flex;
