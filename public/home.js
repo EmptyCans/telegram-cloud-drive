@@ -293,6 +293,7 @@ async function loadShares() {
     loadedEntries.push(...normalized);
     const fragment = document.createDocumentFragment();
     for (const item of normalized) fragment.append(renderShare(item));
+    if (covers) covers.observe(fragment);
     list.append(fragment);
     offset += entries.length;
     updateCountBadge();
@@ -304,7 +305,6 @@ async function loadShares() {
     localizeValue(more, () => translate("加载更多"));
     more.hidden = !hasMore;
     if (!covers) covers = observeCovers(list);
-    else covers.observe(list);
     syncHomeListColumns();
   } catch {
     clearSkeletons();

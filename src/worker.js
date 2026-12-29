@@ -1417,7 +1417,7 @@ async function streamTelegramItem(request, env, item, { inlineType = null, publi
   if (isClientOnlyEntry(item)) throw new HttpError(422, "该文件由本地客户端上传，请使用本地客户端下载或打开");
   if (!item.telegram_file_id) throw new HttpError(404, "文件不存在或内容暂不可用");
   if (item.size > downloadLimit) throw new HttpError(413, "文件超过下载大小限制");
-  const encodedName = encodeURIComponent(item.name.toWellFormed()).replace(/['()*]/g, (character) =>
+  const encodedName = encodeURIComponent(item.name.toWellFormed()).replace(/[!'()*]/g, (character) =>
     "%" + character.charCodeAt(0).toString(16).toUpperCase());
   const etag = `"${item.id}-${inlineType ? "i" : "a"}-${encodedName}"`;
   const baseHeaders = {
@@ -1550,14 +1550,20 @@ async function directImage(request, db, env, ctx, code, url) {
       }
     }
   }
-  if (request.method === "GET") {
+  const response = await streamTelegramItem(request, env, item, { inlineType: type, publicCache: true, ctx, cacheOrigin: url.origin });
+  const rangeHeader = request.headers.get("Range");
+  const isCountableGet = request.method === "GET" && (
+    response.status === 200 ||
+    (response.status === 206 && (!rangeHeader || /^bytes=0-\d*$/i.test(rangeHeader.trim())))
+  );
+  if (isCountableGet) {
     const recordView = db.prepare(
       "UPDATE entries SET image_views = image_views + 1, image_last_viewed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1"
     ).bind(item.id).run().catch(() => {});
     if (ctx?.waitUntil) ctx.waitUntil(recordView);
     else await recordView;
   }
-  return streamTelegramItem(request, env, item, { inlineType: type, publicCache: true, ctx, cacheOrigin: url.origin });
+  return response;
 }
 
 async function moveEntry(db, id, parent) {
@@ -2071,6 +2077,7 @@ async function syncEntries(db, url) {
     : Math.max(1, Math.min(1000, Number.parseInt(rawLimit, 10) || 500));
 
   const headStmt = db.prepare("SELECT value FROM sync_meta WHERE key = 'entries_seq'");
+  const activeOnlyClause = sinceSeq === 0 ? " AND deleted_at IS NULL" : "";
   const querySql = sinceId
     ? `SELECT id, parent_id, kind, name, mime, size,
             telegram_file_id, telegram_message_id, telegram_chat_id,
@@ -2078,7 +2085,7 @@ async function syncEntries(db, url) {
             image_host, image_code, referer_allowlist, image_blocked,
             storage_mode, storage_meta, sync_seq, created_at, deleted_at
      FROM entries
-     WHERE (sync_seq, id) > (?1, ?2)
+     WHERE (sync_seq, id) > (?1, ?2)${activeOnlyClause}
      ORDER BY sync_seq ASC, id ASC
      LIMIT ?3`
     : `SELECT id, parent_id, kind, name, mime, size,
@@ -2087,7 +2094,7 @@ async function syncEntries(db, url) {
             image_host, image_code, referer_allowlist, image_blocked,
             storage_mode, storage_meta, sync_seq, created_at, deleted_at
      FROM entries
-     WHERE sync_seq > ?1
+     WHERE sync_seq > ?1${activeOnlyClause}
      ORDER BY sync_seq ASC, id ASC
      LIMIT ?2`;
   const entriesStmt = sinceId

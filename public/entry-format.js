@@ -351,7 +351,7 @@ export function bindMiddleElidedPaths(list, selector) {
   }
 
   function schedule() {
-    if (scheduled) cancelAnimationFrame(scheduled);
+    if (scheduled) return;
     scheduled = requestAnimationFrame(measure);
   }
 
@@ -544,7 +544,7 @@ export function bindListActionsSync(container, heading, list, isListMode, rowAct
   }
 
   function schedule() {
-    if (scheduled) cancelAnimationFrame(scheduled);
+    if (scheduled) return;
     scheduled = requestAnimationFrame(measure);
   }
 
@@ -775,7 +775,15 @@ export function bindListActionsSync(container, heading, list, isListMode, rowAct
     window.addEventListener("blur", restore, { once: true });
   }, { capture: true });
   if (typeof MutationObserver !== "undefined") {
-    const listObserver = new MutationObserver(schedule);
+    const isCoverOnlyMutation = (record) => {
+      const el = record.target?.nodeType === 1 ? record.target : record.target?.parentElement;
+      return Boolean(el?.closest?.("[data-cover-type], .media-cover"));
+    };
+    const listObserver = new MutationObserver((records) => {
+      if (records.some((record) => !isCoverOnlyMutation(record))) {
+        schedule();
+      }
+    });
     listObserver.observe(list, {
       childList: true,
       subtree: true,

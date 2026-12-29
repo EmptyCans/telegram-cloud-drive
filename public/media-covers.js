@@ -87,6 +87,8 @@ export function observeCovers(grid, headers, options = {}) {
   const controller = new AbortController();
   const { signal } = controller;
   const urls = new Set();
+  const observedTiles = new WeakSet();
+  const tileObjectUrls = new WeakMap();
   const pendingImages = [];
   const pendingVideos = [];
   const hasBearer = Boolean(headers?.Authorization);
@@ -95,8 +97,14 @@ export function observeCovers(grid, headers, options = {}) {
   let active = 0;
 
   function mountCover(tile, cover, type, immediate = false) {
+    const prevUrl = tileObjectUrls.get(tile);
+    if (prevUrl) {
+      URL.revokeObjectURL(prevUrl);
+      urls.delete(prevUrl);
+    }
     const url = URL.createObjectURL(cover);
     urls.add(url);
+    tileObjectUrls.set(tile, url);
     const image = document.createElement("img");
     image.alt = "";
     image.decoding = "async";
@@ -161,7 +169,13 @@ export function observeCovers(grid, headers, options = {}) {
   }, { rootMargin: "160px" });
 
   function observe(container) {
-    for (const tile of container.querySelectorAll("[data-cover-type]")) {
+    if (!container) return;
+    const candidates = container.matches?.("[data-cover-type]")
+      ? [container]
+      : container.querySelectorAll("[data-cover-type]");
+    for (const tile of candidates) {
+      if (observedTiles.has(tile)) continue;
+      observedTiles.add(tile);
       const cacheKey = keyPrefix + tile.dataset.coverSource;
       const cached = coverBlobCache.get(cacheKey);
       if (cached) {

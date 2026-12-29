@@ -286,6 +286,35 @@ describe("Public Shares, Image Host Referer Guard & Streaming Edge Cases", () =>
       headers: { Referer: "https://blog.example.com/article-1" }
     });
     expect(okImg.status).toBe(200);
+    const imgEtag = okImg.headers.get("ETag");
+    expect(imgEtag).toBeTruthy();
+
+    // Wait briefly for waitUntil view counter write, then verify 304 and HEAD do NOT increment image_views
+    await new Promise((r) => setTimeout(r, 20));
+    const viewsAfter200 = await env.DB.prepare("SELECT image_views FROM entries WHERE id = ?1")
+      .bind(uploaded.id)
+      .first();
+    expect(viewsAfter200.image_views).toBe(1);
+
+    const img304 = await SELF.fetch(testUrl(`/i/${oldCode}.png`), {
+      headers: {
+        Referer: "https://blog.example.com/article-1",
+        "If-None-Match": imgEtag
+      }
+    });
+    expect(img304.status).toBe(304);
+
+    const imgHead = await SELF.fetch(testUrl(`/i/${oldCode}.png`), {
+      method: "HEAD",
+      headers: { Referer: "https://blog.example.com/article-1" }
+    });
+    expect(imgHead.status).toBe(200);
+
+    await new Promise((r) => setTimeout(r, 20));
+    const viewsAfter304AndHead = await env.DB.prepare("SELECT image_views FROM entries WHERE id = ?1")
+      .bind(uploaded.id)
+      .first();
+    expect(viewsAfter304AndHead.image_views).toBe(1);
 
     // Block single image -> 403
     await SELF.fetch(testUrl(`/api/entries/${uploaded.id}`), {

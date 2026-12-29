@@ -148,9 +148,7 @@ describe("WebDAV Protocol Compliance, Tree Guards & Concurrency", () => {
     expect(copiedRow.image_code).toMatch(/^[A-Za-z0-9_-]{12}$/);
   });
 
-  // Known Audit Defect [02-audit §1.3]: PROPFIND always emits `-a-` and encodes `!` as `%21`,
-  // whereas GET/HEAD emits `-i-` for inline media and leaves `!` unencoded.
-  it.fails("returns identical ETag between PROPFIND and HEAD/GET for media files and `!` filenames", async () => {
+  it("returns identical ETag between PROPFIND and HEAD/GET for media files and `!` filenames", async () => {
     await seedFile(env.DB, {
       name: "clip!1.mp4",
       mime: "video/mp4",
@@ -258,9 +256,7 @@ describe("WebDAV Protocol Compliance, Tree Guards & Concurrency", () => {
     expect(rowAfter.deleted_at).toBeNull();
   });
 
-  // Known Audit Defect [02-audit §1.3]: COPY with Depth: 0 on a folder skips checkMoveRefererCompatible
-  // while copying referer_allowlist verbatim under a stricter parent folder.
-  it.fails("rejects WebDAV COPY Depth: 0 when source folder referer_allowlist widens destination parent allowlist", async () => {
+  it("rejects WebDAV COPY Depth: 0 when source folder referer_allowlist widens destination parent allowlist", async () => {
     await seedFolder(env.DB, {
       name: "StrictParent",
       imageHost: true,
@@ -280,5 +276,42 @@ describe("WebDAV Protocol Compliance, Tree Guards & Concurrency", () => {
       })
     });
     expect(copyRes.status).toBe(409);
+  });
+
+  it("copies deep 55-subfolder hierarchies in a single recursive CTE query without exceeding D1 query limits", async () => {
+    const root = await seedFolder(env.DB, { name: "DeepSource" });
+    let curParent = root.id;
+    for (let i = 1; i <= 55; i += 1) {
+      const sub = await seedFolder(env.DB, {
+        parentId: curParent,
+        name: `sub-${String(i).padStart(2, "0")}`
+      });
+      if (i % 5 === 0) curParent = sub.id;
+    }
+    await seedFile(env.DB, { parentId: curParent, name: "leaf.txt", content: "deep-leaf" });
+
+    let selectQueries = 0;
+    const origPrepare = env.DB.prepare.bind(env.DB);
+    env.DB.prepare = (sql) => {
+      if (/^\s*(WITH|SELECT)\b/i.test(sql)) selectQueries += 1;
+      return origPrepare(sql);
+    };
+    try {
+      const copyRes = await SELF.fetch(testUrl("/dav/DeepSource"), {
+        method: "COPY",
+        headers: davAdmin({ Destination: testUrl("/dav/DeepCopy") })
+      });
+      expect(copyRes.status).toBe(201);
+    } finally {
+      env.DB.prepare = origPrepare;
+    }
+    // Auth + source/dest resolution + single recursive CTE must stay well under 15 SELECT queries (vs 60+ previously)
+    expect(selectQueries).toBeLessThan(15);
+
+    const copiedCount = await env.DB.prepare(
+      "SELECT COUNT(*) AS cnt FROM entries WHERE deleted_at IS NULL"
+    ).first();
+    // 1 root + 55 subfolders + 1 leaf = 57 source * 2 = 114 active entries
+    expect(copiedCount.cnt).toBe(114);
   });
 });

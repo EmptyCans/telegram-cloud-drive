@@ -188,9 +188,7 @@ describe("/api/sync Cursor Pagination, Tombstones & Sequence Monotonicity", () =
     expect(batchArity).toBe(2);
   });
 
-  // Known Audit Defect [02-audit §1.2]: Initial full sync (`since_seq = 0`) does not filter out
-  // historical tombstones (`deleted_at IS NULL`), forcing newly paired clients to pull all dead rows forever.
-  it.fails("excludes historical soft-deleted tombstones during initial full sync (since_seq=0)", async () => {
+  it("excludes historical soft-deleted tombstones during initial full sync (since_seq=0)", async () => {
     const alive = await seedFile(env.DB, { name: "alive.txt", content: "keep" });
     const doomed = await seedFile(env.DB, { name: "doomed.txt", content: "gone" });
 

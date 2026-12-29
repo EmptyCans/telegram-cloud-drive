@@ -835,9 +835,23 @@ export const translate = (source, values = {}) => {
 const bindings = new WeakMap();
 const nodeRefs = new WeakMap();
 const trackedRefs = new Set();
+let trackedSweepThreshold = 512;
+
+function sweepDeadTrackedRefs() {
+  for (const ref of trackedRefs) {
+    const live = ref.deref();
+    if (!live || !bindings.has(live)) {
+      trackedRefs.delete(ref);
+    }
+  }
+  trackedSweepThreshold = Math.max(512, trackedRefs.size * 2);
+}
 
 function trackNode(node) {
   if (!nodeRefs.has(node)) {
+    if (trackedRefs.size >= trackedSweepThreshold) {
+      sweepDeadTrackedRefs();
+    }
     const ref = new WeakRef(node);
     nodeRefs.set(node, ref);
     trackedRefs.add(ref);

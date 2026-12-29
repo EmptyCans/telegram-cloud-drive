@@ -83,9 +83,11 @@ function formatIsoDate(iso) {
   return new Date(Number.isFinite(ms) ? ms : Date.now()).toISOString();
 }
 
-function davEtag(entry) {
+function davEtag(entry, deps = null) {
   const encoded = encodeDavSegment((entry.name ?? "file").toWellFormed());
-  return `"${entry.id}-a-${encoded}"`;
+  const preview = entry.kind === "file" && deps ? previewType(entry) : null;
+  const isInline = Boolean(preview && (deps.imageTypes.has(preview) || deps.inlineMediaPrefix.test(preview)));
+  return `"${entry.id}-${isInline ? "i" : "a"}-${encoded}"`;
 }
 
 function davContentType(entry, imageTypes, inlineMediaPrefix) {
@@ -162,7 +164,7 @@ function buildPropXml(entry, isCollection, propSpec, deps) {
     displayname: escapeXml(entry?.name || "dav"),
     getlastmodified: escapeXml(formatHttpDate(createdAt)),
     creationdate: escapeXml(formatIsoDate(createdAt)),
-    getetag: entry ? escapeXml(davEtag(entry)) : '"dav-root"',
+    getetag: entry ? escapeXml(davEtag(entry, deps)) : '"dav-root"',
     supportedlock: "<D:lockentry><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockentry>",
     ...(isCollection ? {} : {
       getcontentlength: String(entry?.size ?? 0),
@@ -257,18 +259,22 @@ async function removeAllDuplicatesAt(db, env, parentId, name) {
   }
 }
 
-async function checkMoveRefererCompatible(db, folderId, destParentId, deps) {
+async function checkMoveRefererCompatible(db, folderId, destParentId, deps, { rootOnly = false } = {}) {
   if (!destParentId) return;
   const parentChain = await deps.getFolderChain(db, destParentId);
   if (!parentChain.exists) throw new deps.HttpError(409, "目标目录已不存在");
   if (parentChain.effectiveAllowlist === null) return;
-  const { results: subtree } = await db.prepare(`WITH RECURSIVE sub(id, kind, referer_allowlist) AS (
-      SELECT id, kind, referer_allowlist FROM entries WHERE id = ?1 AND deleted_at IS NULL
-      UNION ALL
-      SELECT e.id, e.kind, e.referer_allowlist FROM entries e JOIN sub ON e.parent_id = sub.id
-      WHERE e.kind = 'folder' AND e.deleted_at IS NULL
-    )
-    SELECT referer_allowlist FROM sub WHERE kind = 'folder' AND referer_allowlist IS NOT NULL`).bind(folderId).all();
+  const { results: subtree } = rootOnly
+    ? await db.prepare(
+        "SELECT referer_allowlist FROM entries WHERE id = ?1 AND kind = 'folder' AND deleted_at IS NULL AND referer_allowlist IS NOT NULL"
+      ).bind(folderId).all()
+    : await db.prepare(`WITH RECURSIVE sub(id, kind, referer_allowlist) AS (
+        SELECT id, kind, referer_allowlist FROM entries WHERE id = ?1 AND deleted_at IS NULL
+        UNION ALL
+        SELECT e.id, e.kind, e.referer_allowlist FROM entries e JOIN sub ON e.parent_id = sub.id
+        WHERE e.kind = 'folder' AND e.deleted_at IS NULL
+      )
+      SELECT referer_allowlist FROM sub WHERE kind = 'folder' AND referer_allowlist IS NOT NULL`).bind(folderId).all();
   for (const row of subtree) {
     const list = deps.parseAllowlistColumn(row.referer_allowlist);
     if (list !== null && !deps.isAllowlistSubset(list, parentChain.effectiveAllowlist)) {
@@ -278,27 +284,60 @@ async function checkMoveRefererCompatible(db, folderId, destParentId, deps) {
 }
 
 async function collectCopyTree(db, sourceEntry, maxDepth) {
-  const rows = [];
-  async function walk(entry, parentKey, depth) {
-    if (rows.length >= DAV_MAX_COPY_ENTRIES) {
-      throw new Error("COPY_LIMIT_EXCEEDED");
+  const rootNode = { ...sourceEntry, _parentKey: null };
+  if (sourceEntry.kind !== "folder" || maxDepth === "0") {
+    return [rootNode];
+  }
+  const rowScanCap = DAV_MAX_COPY_ENTRIES * 2 + 64;
+  const { results } = await db.prepare(`WITH RECURSIVE subtree(
+      id, parent_id, kind, name, mime, size, telegram_file_id, telegram_message_id, telegram_chat_id,
+      tags, image_host, image_code, referer_allowlist, storage_mode, storage_meta, created_at, depth
+    ) AS (
+      SELECT id, parent_id, kind, name, mime, size, telegram_file_id, telegram_message_id, telegram_chat_id,
+             tags, image_host, image_code, referer_allowlist, storage_mode, storage_meta, created_at, 1
+      FROM entries
+      WHERE parent_id = ?1 AND deleted_at IS NULL
+      UNION ALL
+      SELECT e.id, e.parent_id, e.kind, e.name, e.mime, e.size, e.telegram_file_id, e.telegram_message_id, e.telegram_chat_id,
+             e.tags, e.image_host, e.image_code, e.referer_allowlist, e.storage_mode, e.storage_meta, e.created_at, s.depth + 1
+      FROM entries e
+      JOIN subtree s ON e.parent_id = s.id
+      WHERE s.kind = 'folder' AND e.deleted_at IS NULL AND s.depth < 64
+    )
+    SELECT id, parent_id, kind, name, mime, size, telegram_file_id, telegram_message_id, telegram_chat_id,
+           tags, image_host, image_code, referer_allowlist, storage_mode, storage_meta, created_at
+    FROM subtree
+    ORDER BY depth ASC, created_at DESC, id DESC
+    LIMIT ?2`).bind(sourceEntry.id, rowScanCap).all();
+
+  const byParent = new Map();
+  for (const child of results) {
+    let bucket = byParent.get(child.parent_id);
+    if (!bucket) {
+      bucket = { seen: new Set(), items: [] };
+      byParent.set(child.parent_id, bucket);
     }
-    const row = { ...entry, _parentKey: parentKey };
-    rows.push(row);
-    if (entry.kind !== "folder" || depth === "0") return;
-    const children = await db.prepare(
-      `SELECT id, parent_id, kind, name, mime, size, telegram_file_id, telegram_message_id, telegram_chat_id,
-              tags, image_host, image_code, referer_allowlist, storage_mode, storage_meta, created_at
-       FROM entries WHERE parent_id = ?1 AND deleted_at IS NULL ORDER BY created_at DESC, id DESC`
-    ).bind(entry.id).all();
-    const seen = new Set();
-    for (const child of children.results) {
-      if (seen.has(child.name)) continue;
-      seen.add(child.name);
-      await walk(child, entry.id, depth);
+    if (bucket.seen.has(child.name)) continue;
+    bucket.seen.add(child.name);
+    bucket.items.push(child);
+  }
+
+  const rows = [rootNode];
+  const queue = [sourceEntry.id];
+  for (let qi = 0; qi < queue.length; qi += 1) {
+    const parentId = queue[qi];
+    const bucket = byParent.get(parentId);
+    if (!bucket) continue;
+    for (const child of bucket.items) {
+      if (rows.length >= DAV_MAX_COPY_ENTRIES) {
+        throw new Error("COPY_LIMIT_EXCEEDED");
+      }
+      rows.push({ ...child, _parentKey: parentId });
+      if (child.kind === "folder") {
+        queue.push(child.id);
+      }
     }
   }
-  await walk(sourceEntry, null, maxDepth);
   return rows;
 }
 
@@ -390,7 +429,7 @@ export async function handleWebDav(request, workerEnv, ctx, url, deps) {
     if ((entry.storage_mode ?? "direct") !== "direct") {
       throw new deps.HttpError(422, "该文件由本地客户端上传，请使用本地客户端的 WebDAV 访问");
     }
-    const etag = davEtag(entry);
+    const etag = davEtag(entry, deps);
     const lastModified = formatHttpDate(entry.created_at);
     if (!entry.telegram_file_id || !entry.size) {
       const ifNoneMatch = request.headers.get("If-None-Match");
@@ -649,8 +688,8 @@ export async function handleWebDav(request, workerEnv, ctx, url, deps) {
     if (target.entry.kind === "folder" && copyDepth !== "infinity" && copyDepth !== "0") {
       throw new deps.HttpError(400, "无效的 Depth 请求头");
     }
-    if (target.entry.kind === "folder" && copyDepth !== "0") {
-      await checkMoveRefererCompatible(db, target.entry.id, destTarget.parentId, deps);
+    if (target.entry.kind === "folder") {
+      await checkMoveRefererCompatible(db, target.entry.id, destTarget.parentId, deps, { rootOnly: copyDepth === "0" });
     }
 
     let copyNodes;
