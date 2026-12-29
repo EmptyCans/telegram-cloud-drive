@@ -10,10 +10,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1144,5 +1146,176 @@ func TestModeExternalLANPasswordSessionAndStreamTokens(t *testing.T) {
 	extHandler.ServeHTTP(staleW, staleReq)
 	if staleW.Code != http.StatusUnauthorized {
 		t.Fatalf("expected rotated password to immediately invalidate old cookie (401), got %d", staleW.Code)
+	}
+}
+
+type countingThumbMedia struct {
+	*mockMedia
+	thumbCalls atomic.Int32
+	gate       chan struct{}
+}
+
+func (c *countingThumbMedia) FetchThumbnail(_ context.Context, _ int64, _ int) ([]byte, string, error) {
+	c.thumbCalls.Add(1)
+	<-c.gate
+	return []byte{0xff, 0xd8, 0xff, 0xd9}, "image/jpeg", nil
+}
+
+func TestP1CacheReuseLockPersistenceSingleflightAndOrphanTempCleanup(t *testing.T) {
+	dataDir := t.TempDir()
+	tmpDir := filepath.Join(dataDir, "tmp")
+	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	startupOrphan := filepath.Join(tmpDir, "webui-up-crashed.tmp")
+	if err := os.WriteFile(startupOrphan, []byte("leftover"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(filepath.Join(dataDir, "mirror.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	fileID := "00000000-0000-0000-0000-000000000777"
+	sz := int64(12)
+	msgStr := "1001"
+	mimeStr := "image/jpeg"
+	if err := st.ApplySyncBatch(context.Background(), []store.Entry{
+		{
+			ID:                fileID,
+			Kind:              "file",
+			Name:              "locked.jpg",
+			Mime:              &mimeStr,
+			Size:              &sz,
+			TelegramMessageID: &msgStr,
+			StorageMode:       "mtproto",
+			SyncSeq:           1,
+			CreatedAt:         "2026-12-29T00:00:00Z",
+		},
+	}, 1, "", 1, "2026-12-29T00:00:00Z"); err != nil {
+		t.Fatal(err)
+	}
+
+	cloudSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"entries":[],"head_seq":1,"next_seq":1,"next_id":"","has_more":false}`))
+	}))
+	defer cloudSrv.Close()
+
+	cfg, err := config.Default(filepath.Join(dataDir, "config.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = dataDir
+	trueVal := true
+	cfg.Server.EnableWebUI = &trueVal
+	cfg.Server.EnableWebDAV = &trueVal
+	cfg.Server.MediaCacheMaxMiB = 128
+	cfg.Telegram.StorageChatID = -1001234567890
+
+	baseMedia := newMockMedia()
+	baseMedia.files[1001] = []byte("0123456789ab")
+	media := &countingThumbMedia{mockMedia: baseMedia, gate: make(chan struct{})}
+	cl := cloud.New(cloudSrv.URL, "secret-token")
+	sy := syncer.New(cl, st, 100)
+
+	srv := NewServer(cfg, st, cl, sy, media, Options{
+		DesktopApp:    true,
+		InternalToken: "tok-p1",
+	})
+
+	// 1. Startup must have cleaned crashed orphan .tmp file automatically.
+	if _, err := os.Stat(startupOrphan); !os.IsNotExist(err) {
+		t.Fatalf("expected startup orphan temp file to be removed, stat err=%v", err)
+	}
+
+	// 2. Acquire a WebDAV LOCK on /dav/locked.jpg, then trigger UpdateRuntime:
+	// DiskCache pointers and active WebDAV locks must both survive!
+	snapBefore := srv.snapshot()
+	extH := srv.HandlerWithMode(ModeExternal)
+
+	lockBody := `<?xml version="1.0" encoding="utf-8" ?><D:lockinfo xmlns:D='DAV:'><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>`
+	lockReq := httptest.NewRequest("LOCK", "/dav/locked.jpg", strings.NewReader(lockBody))
+	lockW := httptest.NewRecorder()
+	extH.ServeHTTP(lockW, lockReq)
+	if lockW.Code != http.StatusOK {
+		t.Fatalf("WebDAV LOCK failed: %d %s", lockW.Code, lockW.Body.String())
+	}
+	lockToken := lockW.Header().Get("Lock-Token")
+	if lockToken == "" {
+		t.Fatalf("expected Lock-Token response header")
+	}
+
+	cfgUpdated := cfg.Clone()
+	cfgUpdated.Server.MediaCacheMaxMiB = 256
+	srv.UpdateRuntime(cfgUpdated, cl, sy, media)
+	snapAfter := srv.snapshot()
+
+	if snapBefore.thumbCache != snapAfter.thumbCache || snapBefore.mediaCache != snapAfter.mediaCache {
+		t.Fatalf("expected DiskCache instances to be reused across UpdateRuntime")
+	}
+	if snapAfter.mediaCache.MaxBytes() != 256*miBBytes {
+		t.Fatalf("expected updated mediaCache maxBytes=256 MiB, got %d", snapAfter.mediaCache.MaxBytes())
+	}
+
+	// Second conflicting LOCK after UpdateRuntime must still see the lock (423 Locked).
+	conflictLock := httptest.NewRequest("LOCK", "/dav/locked.jpg", strings.NewReader(lockBody))
+	conflictW := httptest.NewRecorder()
+	extH.ServeHTTP(conflictW, conflictLock)
+	if conflictW.Code != http.StatusLocked {
+		t.Fatalf("expected WebDAV lock to survive UpdateRuntime (423 Locked), got %d", conflictW.Code)
+	}
+
+	unlockReq := httptest.NewRequest("UNLOCK", "/dav/locked.jpg", nil)
+	unlockReq.Header.Set("Lock-Token", lockToken)
+	unlockW := httptest.NewRecorder()
+	extH.ServeHTTP(unlockW, unlockReq)
+	if unlockW.Code != http.StatusNoContent {
+		t.Fatalf("expected UNLOCK with preserved token -> 204, got %d", unlockW.Code)
+	}
+
+	// 3. Concurrent uncached ?thumb=1 requests must coalesce via singleflight into 1 FetchThumbnail call.
+	intH := srv.HandlerWithMode(ModeInternal)
+	var wg sync.WaitGroup
+	codes := make([]int, 6)
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodGet, "/api/entries/"+fileID+"/preview?thumb=1", nil)
+			req.Header.Set("X-Desktop-Token", "tok-p1")
+			w := httptest.NewRecorder()
+			intH.ServeHTTP(w, req)
+			codes[idx] = w.Code
+		}(i)
+	}
+	time.Sleep(25 * time.Millisecond)
+	close(media.gate)
+	wg.Wait()
+	for i, code := range codes {
+		if code != http.StatusOK {
+			t.Fatalf("concurrent thumb request %d status=%d, want 200", i, code)
+		}
+	}
+	if calls := media.thumbCalls.Load(); calls != 1 {
+		t.Fatalf("expected singleflight to coalesce 6 concurrent thumb requests into 1 RPC, got %d", calls)
+	}
+
+	// 4. POST /api/local/clear-cache must also sweep non-active orphan .tmp files.
+	laterOrphan := filepath.Join(tmpDir, "dav-put-abandoned.tmp")
+	if err := os.WriteFile(laterOrphan, []byte("abandoned"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	clearReq := httptest.NewRequest(http.MethodPost, "/api/local/clear-cache", nil)
+	clearReq.Header.Set("X-Desktop-Token", "tok-p1")
+	clearW := httptest.NewRecorder()
+	intH.ServeHTTP(clearW, clearReq)
+	if clearW.Code != http.StatusOK {
+		t.Fatalf("clear-cache failed: %d", clearW.Code)
+	}
+	if _, err := os.Stat(laterOrphan); !os.IsNotExist(err) {
+		t.Fatalf("expected clear-cache to sweep orphan .tmp file, stat err=%v", err)
 	}
 }

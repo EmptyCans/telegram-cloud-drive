@@ -27,6 +27,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/net/webdav"
+
 	"github.com/innboom/telegram-cloud-drive/client/internal/cache"
 	"github.com/innboom/telegram-cloud-drive/client/internal/cloud"
 	"github.com/innboom/telegram-cloud-drive/client/internal/config"
@@ -43,6 +45,7 @@ var fallbackStaticAssets embed.FS
 const (
 	miBBytes                   = 1024 * 1024
 	maxLocalUploadMiB          = 2000
+	uploadMemoryThreshold      = 4 * miBBytes
 	desktopTokenCookie         = "tcd_desktop"
 	localSessionCookie         = "tcd_local_session"
 	localSessionDefaultTTL     = 24 * time.Hour
@@ -144,6 +147,13 @@ type Server struct {
 	loginMu       sync.Mutex
 	loginFailures map[string][]time.Time
 
+	thumbMu      sync.Mutex
+	thumbFlights map[string]*thumbFlightCall
+	thumbSem     chan struct{}
+
+	davLockSys  webdav.LockSystem
+	tempTracker *cache.TempTracker
+
 	cmdMu          sync.Mutex
 	cmdSubs        map[chan sysopen.DesktopCommand]struct{}
 	pendingCmds    []sysopen.DesktopCommand
@@ -169,9 +179,27 @@ func NewServer(cfg *config.Config, st *store.Store, cl *cloud.Client, sy *syncer
 		ctrl:             opt.Controller,
 		transfers:        make(map[string]*TransferState),
 		streamTokens:     make(map[string]streamToken),
+		thumbFlights:     make(map[string]*thumbFlightCall),
+		thumbSem:         make(chan struct{}, 4),
+		davLockSys:       webdav.NewMemLS(),
+		tempTracker:      cache.NewTempTracker(),
+	}
+	if cfg != nil && cfg.DataDir != "" {
+		s.tempTracker.CleanOrphans(filepath.Join(cfg.DataDir, "tmp"))
 	}
 	s.UpdateRuntime(cfg, cl, sy, media)
 	return s
+}
+
+type thumbFlightResult struct {
+	data []byte
+	ct   string
+	ok   bool
+}
+
+type thumbFlightCall struct {
+	done chan struct{}
+	res  thumbFlightResult
 }
 
 func (s *Server) UpdateRuntime(cfg *config.Config, cl *cloud.Client, sy *syncer.Syncer, media dav.MediaBackend) {
@@ -189,14 +217,30 @@ func (s *Server) UpdateRuntime(cfg *config.Config, cl *cloud.Client, sy *syncer.
 			Cloud:         cl,
 			Syncer:        sy,
 			Media:         media,
+			LockSystem:    s.davLockSys,
+			TempTracker:   s.tempTracker,
 		})
 	}
+	s.rtMu.Lock()
 	var thumbC, mediaC *cache.DiskCache
 	if cfgCopy != nil && cfgCopy.DataDir != "" {
-		thumbC = cache.NewDiskCache(filepath.Join(cfgCopy.DataDir, "cache", "thumbs"), 64*miBBytes)
-		mediaC = cache.NewDiskCache(filepath.Join(cfgCopy.DataDir, "cache", "media"), int64(cfgCopy.Server.MediaCacheMaxMiB)*miBBytes)
+		thumbDir := filepath.Join(cfgCopy.DataDir, "cache", "thumbs")
+		mediaDir := filepath.Join(cfgCopy.DataDir, "cache", "media")
+		const thumbMax = 64 * miBBytes
+		mediaMax := int64(cfgCopy.Server.MediaCacheMaxMiB) * miBBytes
+		if s.rt.thumbCache != nil && s.rt.thumbCache.Dir() == thumbDir {
+			thumbC = s.rt.thumbCache
+			thumbC.SetMaxBytes(thumbMax)
+		} else {
+			thumbC = cache.NewDiskCache(thumbDir, thumbMax)
+		}
+		if s.rt.mediaCache != nil && s.rt.mediaCache.Dir() == mediaDir {
+			mediaC = s.rt.mediaCache
+			mediaC.SetMaxBytes(mediaMax)
+		} else {
+			mediaC = cache.NewDiskCache(mediaDir, mediaMax)
+		}
 	}
-	s.rtMu.Lock()
 	s.rt = runtimeSnapshot{
 		cfg:        cfgCopy,
 		cloud:      cl,
@@ -1716,6 +1760,9 @@ func (s *Server) handleClearCache(mode HandlerMode) http.HandlerFunc {
 		if snap.mediaCache != nil {
 			_ = snap.mediaCache.Clear()
 		}
+		if snap.cfg != nil && snap.cfg.DataDir != "" && s.tempTracker != nil {
+			s.tempTracker.CleanOrphans(filepath.Join(snap.cfg.DataDir, "tmp"))
+		}
 		clearOpenCache(snap.cfg)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "cache_files": 0, "cache_bytes": 0})
 	}
@@ -1910,21 +1957,11 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		txID = fmt.Sprintf("tx-%d", time.Now().UnixNano())
 	}
 
-	tempDir := filepath.Join(snap.cfg.DataDir, "tmp")
-	if err := os.MkdirAll(tempDir, 0o755); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+	maxBytes := int64(maxLocalUploadMiB) * miBBytes
+	if r.ContentLength > maxBytes {
+		writeErr(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("单文件不能超过 %d MiB", maxLocalUploadMiB))
 		return
 	}
-	tmp, err := os.CreateTemp(tempDir, "webui-up-*.tmp")
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	tmpPath := tmp.Name()
-	defer func() {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-	}()
 
 	var fileReader io.Reader = r.Body
 	reqContentType := r.Header.Get("Content-Type")
@@ -1983,20 +2020,24 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	maxBytes := int64(maxLocalUploadMiB) * miBBytes
-	size, err := io.Copy(tmp, io.LimitReader(fileReader, maxBytes+1))
-	if err != nil {
-		markTransferErr("接收文件数据失败: " + err.Error())
-		writeErr(w, http.StatusBadRequest, "接收文件数据失败: "+err.Error())
-		return
-	}
-	if size > maxBytes {
+	tempDir := filepath.Join(snap.cfg.DataDir, "tmp")
+	upBuf, err := readUploadWithMemorySpill(fileReader, tempDir, s.tempTracker, uploadMemoryThreshold, maxBytes)
+	if errors.Is(err, errUploadTooLarge) {
 		msg := fmt.Sprintf("单文件不能超过 %d MiB", maxLocalUploadMiB)
 		markTransferErr(msg)
 		writeErr(w, http.StatusRequestEntityTooLarge, msg)
 		return
 	}
-	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+	if err != nil {
+		markTransferErr("接收文件数据失败: " + err.Error())
+		writeErr(w, http.StatusBadRequest, "接收文件数据失败: "+err.Error())
+		return
+	}
+	defer upBuf.Close()
+
+	size := upBuf.Size()
+	payloadReader, err := upBuf.RewindReader()
+	if err != nil {
 		markTransferErr(err.Error())
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -2021,12 +2062,12 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusRequestEntityTooLarge, msg)
 			return
 		}
-		s.proxySmallUploadToCloud(w, r, snap, tmp, size, reqContentType, txID, parentID, name, overwrite)
+		s.proxySmallUploadToCloud(w, r, snap, payloadReader, size, reqContentType, txID, parentID, name, overwrite)
 		return
 	}
 
 	if !forceMTProto && size > 0 && size <= int64(cloudLimitMiB)*miBBytes {
-		if s.proxySmallUploadToCloud(w, r, snap, tmp, size, reqContentType, txID, parentID, name, overwrite) {
+		if s.proxySmallUploadToCloud(w, r, snap, payloadReader, size, reqContentType, txID, parentID, name, overwrite) {
 			return
 		}
 		return
@@ -2050,7 +2091,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		mimeType = "application/octet-stream"
 	}
 
-	upRes, err := snap.media.UploadStream(r.Context(), snap.cfg.Telegram.StorageChatID, name, mimeType, tmp, size, func(uploaded, total int64) {
+	upRes, err := snap.media.UploadStream(r.Context(), snap.cfg.Telegram.StorageChatID, name, mimeType, payloadReader, size, func(uploaded, total int64) {
 		s.updateTransfer(txID, func(t *TransferState) {
 			if uploaded > t.Uploaded {
 				t.Uploaded = uploaded
@@ -2153,7 +2194,116 @@ func (p *progressReader) Read(b []byte) (int, error) {
 	return n, err
 }
 
-func (s *Server) proxySmallUploadToCloud(w http.ResponseWriter, r *http.Request, snap runtimeSnapshot, tmp *os.File, size int64, contentType string, txID string, parentID *string, name string, overwrite bool) bool {
+var errUploadTooLarge = errors.New("upload exceeds maximum allowed size")
+
+type uploadSpillBuffer struct {
+	mem     []byte
+	tmp     *os.File
+	tmpPath string
+	tracker *cache.TempTracker
+	size    int64
+}
+
+func readUploadWithMemorySpill(r io.Reader, tempDir string, tracker *cache.TempTracker, memThreshold int64, maxBytes int64) (*uploadSpillBuffer, error) {
+	if memThreshold <= 0 {
+		memThreshold = 4 * miBBytes
+	}
+	if memThreshold > maxBytes {
+		memThreshold = maxBytes
+	}
+
+	// Read up to memThreshold+1 bytes in memory first so <=4 MiB uploads incur 0 disk writes.
+	var memBuf bytes.Buffer
+	n, err := io.Copy(&memBuf, io.LimitReader(r, memThreshold+1))
+	if err != nil {
+		return nil, err
+	}
+	if n > maxBytes {
+		return nil, errUploadTooLarge
+	}
+	if n <= memThreshold {
+		return &uploadSpillBuffer{
+			mem:  memBuf.Bytes(),
+			size: n,
+		}, nil
+	}
+
+	// Spill >memThreshold payloads once to <data_dir>/tmp/webui-up-*.tmp.
+	if err := os.MkdirAll(tempDir, 0o755); err != nil {
+		return nil, err
+	}
+	tmp, err := os.CreateTemp(tempDir, "webui-up-*.tmp")
+	if err != nil {
+		return nil, err
+	}
+	tmpPath := tmp.Name()
+	if tracker != nil {
+		tracker.Register(tmpPath)
+	}
+	cleanup := func() {
+		_ = tmp.Close()
+		if tracker != nil {
+			tracker.Unregister(tmpPath)
+		}
+		_ = os.Remove(tmpPath)
+	}
+
+	if _, err := tmp.Write(memBuf.Bytes()); err != nil {
+		cleanup()
+		return nil, err
+	}
+	memBuf.Reset()
+
+	remLimit := (maxBytes + 1) - n
+	more, err := io.Copy(tmp, io.LimitReader(r, remLimit))
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
+	total := n + more
+	if total > maxBytes {
+		cleanup()
+		return nil, errUploadTooLarge
+	}
+	return &uploadSpillBuffer{
+		tmp:     tmp,
+		tmpPath: tmpPath,
+		tracker: tracker,
+		size:    total,
+	}, nil
+}
+
+func (b *uploadSpillBuffer) Size() int64 {
+	return b.size
+}
+
+func (b *uploadSpillBuffer) RewindReader() (io.ReadSeeker, error) {
+	if b.tmp != nil {
+		if _, err := b.tmp.Seek(0, io.SeekStart); err != nil {
+			return nil, err
+		}
+		return b.tmp, nil
+	}
+	return bytes.NewReader(b.mem), nil
+}
+
+func (b *uploadSpillBuffer) Close() error {
+	b.mem = nil
+	if b.tmp != nil {
+		_ = b.tmp.Close()
+		b.tmp = nil
+	}
+	if b.tmpPath != "" {
+		if b.tracker != nil {
+			b.tracker.Unregister(b.tmpPath)
+		}
+		_ = os.Remove(b.tmpPath)
+		b.tmpPath = ""
+	}
+	return nil
+}
+
+func (s *Server) proxySmallUploadToCloud(w http.ResponseWriter, r *http.Request, snap runtimeSnapshot, payload io.Reader, size int64, contentType string, txID string, parentID *string, name string, overwrite bool) bool {
 	var (
 		overwriteCandidates []store.TelegramRef
 		overwriteIDs        []string
@@ -2176,10 +2326,10 @@ func (s *Server) proxySmallUploadToCloud(w http.ResponseWriter, r *http.Request,
 	} else {
 		clone.Header.Set("Content-Type", "application/octet-stream")
 	}
-	var body io.Reader = tmp
+	var body io.Reader = payload
 	if txID != "" && size > 0 {
 		body = &progressReader{
-			r:     tmp,
+			r:     payload,
 			total: size,
 			onRead: func(uploaded, total int64) {
 				s.updateTransfer(txID, func(t *TransferState) {
@@ -2366,6 +2516,54 @@ func writeThumbBytes(w http.ResponseWriter, r *http.Request, etag, ct string, da
 	}
 }
 
+func (s *Server) doThumbSingleflight(ctx context.Context, key string, fn func(context.Context) thumbFlightResult) (thumbFlightResult, bool) {
+	s.thumbMu.Lock()
+	if s.thumbFlights == nil {
+		s.thumbFlights = make(map[string]*thumbFlightCall)
+	}
+	if call, ok := s.thumbFlights[key]; ok {
+		s.thumbMu.Unlock()
+		select {
+		case <-call.done:
+			return call.res, true
+		case <-ctx.Done():
+			return thumbFlightResult{}, false
+		}
+	}
+	call := &thumbFlightCall{done: make(chan struct{})}
+	s.thumbFlights[key] = call
+	s.thumbMu.Unlock()
+
+	go func() {
+		workCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		call.res = fn(workCtx)
+		s.thumbMu.Lock()
+		delete(s.thumbFlights, key)
+		s.thumbMu.Unlock()
+		close(call.done)
+	}()
+
+	select {
+	case <-call.done:
+		return call.res, true
+	case <-ctx.Done():
+		return thumbFlightResult{}, false
+	}
+}
+
+func (s *Server) generateThumbBounded(ctx context.Context, raw []byte, maxDim int) ([]byte, bool) {
+	if s.thumbSem != nil {
+		select {
+		case s.thumbSem <- struct{}{}:
+			defer func() { <-s.thumbSem }()
+		case <-ctx.Done():
+			return nil, false
+		}
+	}
+	return cache.GenerateThumbJPEG(raw, maxDim)
+}
+
 func (s *Server) serveEntryThumb(w http.ResponseWriter, r *http.Request, snap runtimeSnapshot, entry *store.Entry) bool {
 	etag := fmt.Sprintf(`"thumb-%s-%d"`, entry.ID, entry.SyncSeq)
 	if etagMatches(r.Header.Get("If-None-Match"), etag) {
@@ -2383,78 +2581,88 @@ func (s *Server) serveEntryThumb(w http.ResponseWriter, r *http.Request, snap ru
 		}
 	}
 
-	chatID, msgID := resolveEntryChatMsg(snap.cfg, entry)
-
-	// 1. Fastest path: Telegram's native small JPEG thumbnail (~10-30 KiB, 1 RPC).
-	if snap.media != nil && msgID > 0 {
-		if tf, ok := snap.media.(ThumbnailFetcher); ok {
-			if data, ct, err := tf.FetchThumbnail(r.Context(), chatID, msgID); err == nil && len(data) > 0 {
-				if snap.thumbCache != nil {
-					snap.thumbCache.Put(cacheKey, data)
-				}
-				writeThumbBytes(w, r, etag, ct, data)
-				return true
-			}
-		}
-	}
-
-	// 2. Fallback for images without Telegram native thumbnails (e.g. large PNGs):
-	// fetch full image once (<=20 MiB), store full image in LRU mediaCache, and
-	// downscale locally into a compact JPEG thumbnail in thumbCache so future opens are <1ms.
-	if entry.FileSize() <= 0 || entry.FileSize() > 20*miBBytes {
-		return false
-	}
-
-	var raw []byte
-	var rawCT string
-	if snap.mediaCache != nil {
-		if cached, ok := snap.mediaCache.Get(cacheKey); ok {
-			raw = cached
-		}
-	}
-	if len(raw) == 0 && snap.cfg.Server.PreferCloudPreview && entry.StorageMode == "direct" && snap.cloud != nil {
-		if data, ct, err := snap.cloud.FetchEntryMedia(r.Context(), entry.ID, true, 20*miBBytes); err == nil && len(data) > 0 {
-			raw = data
-			rawCT = ct
-		}
-	}
-	if len(raw) == 0 && snap.media != nil && msgID > 0 {
-		if stream, _, err := snap.media.OpenStream(r.Context(), chatID, msgID, entry.FileSize()); err == nil {
-			data, rerr := io.ReadAll(io.LimitReader(stream, 20*miBBytes+1))
-			_ = stream.Close()
-			if rerr == nil && len(data) > 0 && int64(len(data)) <= 20*miBBytes {
-				raw = data
-			}
-		}
-	}
-	if len(raw) == 0 && entry.StorageMode == "direct" && snap.cloud != nil {
-		if data, ct, err := snap.cloud.FetchEntryMedia(r.Context(), entry.ID, true, 20*miBBytes); err == nil && len(data) > 0 {
-			raw = data
-			rawCT = ct
-		}
-	}
-	if len(raw) == 0 {
-		return false
-	}
-
-	if snap.mediaCache != nil {
-		snap.mediaCache.Put(cacheKey, raw)
-	}
-	if thumb, ok := cache.GenerateThumbJPEG(raw, 360); ok && len(thumb) > 0 {
+	res, completed := s.doThumbSingleflight(r.Context(), cacheKey, func(sfCtx context.Context) thumbFlightResult {
 		if snap.thumbCache != nil {
-			snap.thumbCache.Put(cacheKey, thumb)
+			if data, ok := snap.thumbCache.Get(cacheKey); ok {
+				return thumbFlightResult{data: data, ok: true}
+			}
 		}
-		writeThumbBytes(w, r, etag, "image/jpeg", thumb)
-		return true
+
+		chatID, msgID := resolveEntryChatMsg(snap.cfg, entry)
+
+		// 1. Fastest path: Telegram's native small JPEG thumbnail (~10-30 KiB, 1 RPC).
+		if snap.media != nil && msgID > 0 {
+			if tf, ok := snap.media.(ThumbnailFetcher); ok {
+				if data, ct, err := tf.FetchThumbnail(sfCtx, chatID, msgID); err == nil && len(data) > 0 {
+					if snap.thumbCache != nil {
+						snap.thumbCache.Put(cacheKey, data)
+					}
+					return thumbFlightResult{data: data, ct: ct, ok: true}
+				}
+			}
+		}
+
+		// 2. Fallback for images without Telegram native thumbnails (e.g. large PNGs):
+		// fetch full image once (<=20 MiB), store full image in LRU mediaCache, and
+		// downscale locally under concurrency semaphore into thumbCache.
+		if entry.FileSize() <= 0 || entry.FileSize() > 20*miBBytes {
+			return thumbFlightResult{}
+		}
+
+		var raw []byte
+		var rawCT string
+		if snap.mediaCache != nil {
+			if cached, ok := snap.mediaCache.Get(cacheKey); ok {
+				raw = cached
+			}
+		}
+		if len(raw) == 0 && snap.cfg.Server.PreferCloudPreview && entry.StorageMode == "direct" && snap.cloud != nil {
+			if data, ct, err := snap.cloud.FetchEntryMedia(sfCtx, entry.ID, true, 20*miBBytes); err == nil && len(data) > 0 {
+				raw = data
+				rawCT = ct
+			}
+		}
+		if len(raw) == 0 && snap.media != nil && msgID > 0 {
+			if stream, _, err := snap.media.OpenStream(sfCtx, chatID, msgID, entry.FileSize()); err == nil {
+				data, rerr := io.ReadAll(io.LimitReader(stream, 20*miBBytes+1))
+				_ = stream.Close()
+				if rerr == nil && len(data) > 0 && int64(len(data)) <= 20*miBBytes {
+					raw = data
+				}
+			}
+		}
+		if len(raw) == 0 && entry.StorageMode == "direct" && snap.cloud != nil {
+			if data, ct, err := snap.cloud.FetchEntryMedia(sfCtx, entry.ID, true, 20*miBBytes); err == nil && len(data) > 0 {
+				raw = data
+				rawCT = ct
+			}
+		}
+		if len(raw) == 0 {
+			return thumbFlightResult{}
+		}
+
+		if snap.mediaCache != nil {
+			snap.mediaCache.Put(cacheKey, raw)
+		}
+		if thumb, ok := s.generateThumbBounded(sfCtx, raw, 360); ok && len(thumb) > 0 {
+			if snap.thumbCache != nil {
+				snap.thumbCache.Put(cacheKey, thumb)
+			}
+			return thumbFlightResult{data: thumb, ct: "image/jpeg", ok: true}
+		}
+		// Undecodable format (e.g. WebP/AVIF): cache directly if small enough.
+		if snap.thumbCache != nil && len(raw) <= 2*miBBytes {
+			snap.thumbCache.Put(cacheKey, raw)
+		}
+		if rawCT == "" {
+			rawCT = entry.MimeType()
+		}
+		return thumbFlightResult{data: raw, ct: rawCT, ok: true}
+	})
+	if !completed || !res.ok {
+		return false
 	}
-	// Undecodable format (e.g. WebP/AVIF): cache directly if small enough.
-	if snap.thumbCache != nil && len(raw) <= 2*miBBytes {
-		snap.thumbCache.Put(cacheKey, raw)
-	}
-	if rawCT == "" {
-		rawCT = entry.MimeType()
-	}
-	writeThumbBytes(w, r, etag, rawCT, raw)
+	writeThumbBytes(w, r, etag, res.ct, res.data)
 	return true
 }
 
@@ -2521,9 +2729,10 @@ func (s *Server) serveEntryMedia(w http.ResponseWriter, r *http.Request, id stri
 
 	cacheKey := fmt.Sprintf("%s-%d", entry.ID, entry.SyncSeq)
 	if snap.mediaCache != nil {
-		if data, ok := snap.mediaCache.Get(cacheKey); ok {
+		if f, _, ok := snap.mediaCache.Open(cacheKey); ok {
+			defer f.Close()
 			setMediaHeaders()
-			http.ServeContent(w, r, entry.Name, entry.CreatedTime(), bytes.NewReader(data))
+			http.ServeContent(w, r, entry.Name, entry.CreatedTime(), f)
 			return
 		}
 	}
@@ -2574,30 +2783,74 @@ func (s *Server) serveEntryMedia(w http.ResponseWriter, r *http.Request, id stri
 			writeErr(w, http.StatusBadGateway, "读取 Telegram 文件失败: "+err.Error())
 			return
 		}
-		// Cache inline small previews (<=20 MiB) into local disk LRU for instant re-opens.
+		// Stream inline small previews (<=20 MiB) immediately for low TTFB while teeing
+		// contiguous bytes into local disk LRU when the full payload finishes reading.
 		if inline && entry.FileSize() > 0 && entry.FileSize() <= 20*miBBytes &&
 			r.Header.Get("Range") == "" && r.Method == http.MethodGet &&
 			snap.mediaCache != nil && snap.mediaCache.MaxBytes() > 0 {
-			data, rerr := io.ReadAll(io.LimitReader(stream, 20*miBBytes+1))
-			_ = stream.Close()
-			if rerr != nil {
-				log.Printf("[stream] read %s failed: %v", entry.ID, rerr)
-				writeErr(w, http.StatusBadGateway, "读取 Telegram 文件失败: "+rerr.Error())
-				return
-			}
-			if int64(len(data)) <= 20*miBBytes {
-				snap.mediaCache.Put(cacheKey, data)
-			}
-			setMediaHeaders()
-			http.ServeContent(w, r, entry.Name, entry.CreatedTime(), bytes.NewReader(data))
-			return
+			reader = newCachingReadSeekCloser(stream, entry.FileSize(), snap.mediaCache, cacheKey)
+		} else {
+			reader = stream
 		}
-		reader = stream
 	}
 	defer reader.Close()
 
 	setMediaHeaders()
 	http.ServeContent(w, r, entry.Name, entry.CreatedTime(), reader)
+}
+
+type cachingReadSeekCloser struct {
+	inner     io.ReadSeekCloser
+	totalSize int64
+	disk      *cache.DiskCache
+	cacheKey  string
+	pos       int64
+	buf       bytes.Buffer
+	aborted   bool
+}
+
+func newCachingReadSeekCloser(inner io.ReadSeekCloser, totalSize int64, disk *cache.DiskCache, cacheKey string) *cachingReadSeekCloser {
+	c := &cachingReadSeekCloser{
+		inner:     inner,
+		totalSize: totalSize,
+		disk:      disk,
+		cacheKey:  cacheKey,
+	}
+	if totalSize > 0 && totalSize <= 20*miBBytes {
+		c.buf.Grow(int(totalSize))
+	}
+	return c
+}
+
+func (c *cachingReadSeekCloser) Read(p []byte) (int, error) {
+	n, err := c.inner.Read(p)
+	if n > 0 {
+		if !c.aborted && c.pos == int64(c.buf.Len()) && int64(c.buf.Len()+n) <= c.totalSize {
+			_, _ = c.buf.Write(p[:n])
+		} else {
+			c.aborted = true
+			c.buf.Reset()
+		}
+		c.pos += int64(n)
+	}
+	return n, err
+}
+
+func (c *cachingReadSeekCloser) Seek(offset int64, whence int) (int64, error) {
+	next, err := c.inner.Seek(offset, whence)
+	if err == nil {
+		c.pos = next
+	}
+	return next, err
+}
+
+func (c *cachingReadSeekCloser) Close() error {
+	if !c.aborted && c.disk != nil && c.totalSize > 0 && int64(c.buf.Len()) == c.totalSize {
+		data := append([]byte(nil), c.buf.Bytes()...)
+		c.disk.Put(c.cacheKey, data)
+	}
+	c.buf.Reset()
+	return c.inner.Close()
 }
 
 func (s *Server) proxyEntryMediaFromCloud(w http.ResponseWriter, r *http.Request, snap runtimeSnapshot, entryID string, inline bool) {

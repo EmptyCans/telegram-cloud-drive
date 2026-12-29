@@ -20,6 +20,7 @@ import (
 
 	"golang.org/x/net/webdav"
 
+	"github.com/innboom/telegram-cloud-drive/client/internal/cache"
 	"github.com/innboom/telegram-cloud-drive/client/internal/cloud"
 	"github.com/innboom/telegram-cloud-drive/client/internal/store"
 	"github.com/innboom/telegram-cloud-drive/client/internal/syncer"
@@ -42,6 +43,8 @@ type Config struct {
 	Cloud         *cloud.Client
 	Syncer        *syncer.Syncer
 	Media         MediaBackend
+	LockSystem    webdav.LockSystem
+	TempTracker   *cache.TempTracker
 }
 
 const maxDavUploadBytes int64 = 2000 * 1024 * 1024
@@ -126,8 +129,13 @@ func NewHandler(cfg Config) http.Handler {
 	if cfg.Prefix == "" {
 		cfg.Prefix = "/dav"
 	}
+	lockSys := cfg.LockSystem
+	if lockSys == nil {
+		lockSys = webdav.NewMemLS()
+	}
 	davFS := &driveFS{
 		tempDir:       cfg.TempDir,
+		tempTracker:   cfg.TempTracker,
 		storageChatID: cfg.StorageChatID,
 		store:         cfg.Store,
 		cloud:         cfg.Cloud,
@@ -137,7 +145,7 @@ func NewHandler(cfg Config) http.Handler {
 	h := &webdav.Handler{
 		Prefix:     cfg.Prefix,
 		FileSystem: davFS,
-		LockSystem: webdav.NewMemLS(),
+		LockSystem: lockSys,
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if cfg.Username != "" || cfg.Password != "" {
@@ -152,6 +160,10 @@ func NewHandler(cfg Config) http.Handler {
 		}
 		switch r.Method {
 		case http.MethodPut:
+			if r.ContentLength > maxDavUploadBytes {
+				http.Error(w, fmt.Sprintf("file size exceeds %d MiB limit", maxDavUploadBytes/(1024*1024)), http.StatusRequestEntityTooLarge)
+				return
+			}
 			tracker := &putBodyTracker{
 				rc:       r.Body,
 				expected: r.ContentLength,
@@ -167,6 +179,7 @@ func NewHandler(cfg Config) http.Handler {
 
 type driveFS struct {
 	tempDir       string
+	tempTracker   *cache.TempTracker
 	storageChatID int64
 	store         *store.Store
 	cloud         *cloud.Client
@@ -349,6 +362,10 @@ func (d *driveFS) OpenFile(ctx context.Context, name string, flag int, _ os.File
 		if err != nil {
 			return nil, err
 		}
+		tmpPath := tmpFile.Name()
+		if d.tempTracker != nil {
+			d.tempTracker.Register(tmpPath)
+		}
 		putTracker, _ := ctx.Value(putTrackerKey{}).(*putBodyTracker)
 		copyTracker, _ := ctx.Value(copyReadTrackerKey{}).(*copyReadTracker)
 		return &davWriteFile{
@@ -359,7 +376,7 @@ func (d *driveFS) OpenFile(ctx context.Context, name string, flag int, _ os.File
 			parentID:    res.ParentID,
 			name:        res.Name,
 			tmp:         tmpFile,
-			tmpPath:     tmpFile.Name(),
+			tmpPath:     tmpPath,
 		}, nil
 	}
 
@@ -653,6 +670,9 @@ func (w *davWriteFile) Close() error {
 	w.closed = true
 	defer func() {
 		_ = w.tmp.Close()
+		if w.fs.tempTracker != nil {
+			w.fs.tempTracker.Unregister(w.tmpPath)
+		}
 		_ = os.Remove(w.tmpPath)
 	}()
 
