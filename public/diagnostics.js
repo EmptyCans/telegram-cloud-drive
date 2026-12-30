@@ -203,6 +203,8 @@ function ensureBroadcastChannel() {
           diagState.activeBitmaps.set(msg.id, { ...msg.info, updatedAt: Date.now() });
         }
         notifyListeners("media");
+      } else if (msg.type === "diag-toggle-drawer") {
+        toggleDiagnosticsDrawer();
       }
     });
   } catch {}
@@ -1270,12 +1272,16 @@ export function mountDiagnosticsConsole({
   }
 
   // 2. Bottom-Docked Diagnostics Console Drawer
+  // Uses HTML Popover API (popover="manual") so it enters the browser's native #top-layer
+  // and always renders & remains interactive ABOVE modal <dialog> (showModal) overlays.
   const drawer = document.createElement("aside");
   drawer.id = "diag-console-drawer";
   drawer.className = "diag-console-drawer";
+  drawer.setAttribute("popover", "manual");
   drawer.hidden = true;
   drawer.setAttribute("role", "region");
   localizeValue(drawer, () => translate("开发者诊断控制台"), "@aria-label");
+  const supportsPopover = typeof drawer.showPopover === "function";
 
   let savedH = 360;
   try {
@@ -1535,29 +1541,67 @@ export function mountDiagnosticsConsole({
 
   body.append(paneOverview, paneStreams, paneWaterfall);
   drawer.append(resizeHandle, head, body);
+  // Isolate pointer/click/arrow-key bubbling from ancestor modal <dialog> backdrop & navigation listeners.
+  for (const evtName of ["pointerdown", "mousedown", "click", "dblclick"]) {
+    drawer.addEventListener(evtName, (ev) => ev.stopPropagation());
+  }
+  drawer.addEventListener("keydown", (ev) => {
+    if (ev.key === "ArrowLeft" || ev.key === "ArrowRight") {
+      ev.stopPropagation();
+    }
+  });
   document.body.append(drawer);
 
-  // Resize drag handler
-  resizeHandle.addEventListener("pointerdown", (event) => {
+  // Resize drag handler (works both on the 15px top border hit-zone and empty header bar space,
+  // disabling iframe pointer capture during drag so modal preview iframes never swallow pointermove).
+  function startDrawerResize(event, captureTarget) {
     if (event.button !== 0) return;
     event.preventDefault();
+    const pointerId = event.pointerId;
     const startY = event.clientY;
-    const startH = drawer.getBoundingClientRect().height;
-    resizeHandle.setPointerCapture?.(event.pointerId);
+    const parsedVar = Number.parseFloat(drawer.style.getPropertyValue("--diag-drawer-h"));
+    const startH = Number.isFinite(parsedVar) && parsedVar > 0
+      ? parsedVar
+      : Math.max(240, Math.round(drawer.getBoundingClientRect().height - 8));
+    let curH = startH;
+    let finished = false;
+
+    document.body.classList.add("is-resizing-diag");
+    try { captureTarget.setPointerCapture?.(pointerId); } catch {}
+
     const onMove = (ev) => {
-      const maxH = Math.floor(window.innerHeight * 0.78);
-      const nextH = Math.max(240, Math.min(maxH, Math.round(startH + (startY - ev.clientY))));
-      drawer.style.setProperty("--diag-drawer-h", `${nextH}px`);
+      if (finished) return;
+      const maxH = Math.floor(window.innerHeight * 0.8);
+      curH = Math.max(220, Math.min(maxH, Math.round(startH + (startY - ev.clientY))));
+      drawer.style.setProperty("--diag-drawer-h", `${curH}px`);
       scheduleRender();
     };
-    const onUp = () => {
+    const onFinish = () => {
+      if (finished) return;
+      finished = true;
+      document.body.classList.remove("is-resizing-diag");
+      try {
+        if (captureTarget.hasPointerCapture?.(pointerId)) {
+          captureTarget.releasePointerCapture(pointerId);
+        }
+      } catch {}
       window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
-      const finalH = Math.round(drawer.getBoundingClientRect().height);
-      try { localStorage.setItem(DIAG_HEIGHT_KEY, String(finalH)); } catch {}
+      window.removeEventListener("pointerup", onFinish);
+      window.removeEventListener("pointercancel", onFinish);
+      captureTarget.removeEventListener("lostpointercapture", onFinish);
+      try { localStorage.setItem(DIAG_HEIGHT_KEY, String(curH)); } catch {}
     };
+
     window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointerup", onFinish);
+    window.addEventListener("pointercancel", onFinish);
+    captureTarget.addEventListener("lostpointercapture", onFinish);
+  }
+
+  resizeHandle.addEventListener("pointerdown", (event) => startDrawerResize(event, resizeHandle));
+  head.addEventListener("pointerdown", (event) => {
+    if (event.target.closest("button, input, label, a, select, .diag-tabs")) return;
+    startDrawerResize(event, head);
   });
 
   function renderPill() {
@@ -1979,15 +2023,108 @@ export function mountDiagnosticsConsole({
     requestAnimationFrame(renderNow);
   }
 
+  // Per WHATWG HTML §6.4.4 ("Blocked by a modal dialog"), dialog.showModal() marks EVERY node
+  // outside the active modal <dialog> as inert (skipping hit-testing so clicks/hovers pass right
+  // through to the dialog underneath), even if that node is a top-layer popover!
+  // Re-parenting drawer inside the topmost active modal <dialog> (and back to document.body on close)
+  // keeps it exempt from modal inertness while popover="manual" keeps it full-viewport on #top-layer.
+  function resolveTopModalDialog() {
+    const dialogs = document.querySelectorAll("dialog[open]");
+    for (let i = dialogs.length - 1; i >= 0; i -= 1) {
+      const dlg = dialogs[i];
+      try {
+        if (dlg.matches(":modal")) return dlg;
+      } catch {
+        return dlg;
+      }
+    }
+    return null;
+  }
+
+  function syncDrawerHost({ forceTop = false } = {}) {
+    const desiredHost = (isOpen && resolveTopModalDialog()) || document.body;
+    if (!desiredHost) return;
+    const hostChanged = !drawer.isConnected || drawer.parentElement !== desiredHost;
+    if (hostChanged) {
+      desiredHost.append(drawer);
+    }
+    if (!isOpen) {
+      if (supportsPopover) {
+        try {
+          if (drawer.matches(":popover-open")) drawer.hidePopover();
+        } catch {}
+      }
+      return;
+    }
+    if (supportsPopover && (hostChanged || forceTop || !drawer.matches(":popover-open"))) {
+      try {
+        if (drawer.matches(":popover-open")) drawer.hidePopover();
+        drawer.showPopover();
+      } catch {}
+    }
+    if (hostChanged) {
+      scheduleRender();
+    }
+  }
+
   function setOpen(nextOpen) {
     const target = Boolean(nextOpen && diagState.enabled);
     if (isOpen === target) return;
     isOpen = target;
-    drawer.hidden = !isOpen;
+    if (isOpen) {
+      drawer.hidden = false;
+      syncDrawerHost({ forceTop: true });
+    } else {
+      syncDrawerHost();
+      drawer.hidden = true;
+      if (drawer.parentElement !== document.body && document.body) {
+        document.body.append(drawer);
+      }
+    }
     document.body.classList.toggle("has-diag-drawer", isOpen);
     pill.setAttribute("aria-expanded", String(isOpen));
     if (isOpen) scheduleRender();
   }
+
+  // Re-host & re-promote drawer whenever any modal <dialog> opens, closes, or is dynamically added/removed
+  if (typeof MutationObserver === "function") {
+    const dialogObserver = new MutationObserver((mutations) => {
+      if (!isOpen) return;
+      let shouldSync = !drawer.isConnected;
+      if (!shouldSync) {
+        for (const m of mutations) {
+          if (m.type === "attributes" && m.target?.nodeName === "DIALOG") {
+            shouldSync = true;
+            break;
+          }
+          if (m.type === "childList") {
+            for (const n of m.addedNodes) {
+              if (n?.nodeName === "DIALOG") { shouldSync = true; break; }
+            }
+            if (shouldSync) break;
+            for (const n of m.removedNodes) {
+              if (n?.nodeName === "DIALOG") { shouldSync = true; break; }
+            }
+            if (shouldSync) break;
+          }
+        }
+      }
+      if (shouldSync) {
+        queueMicrotask(() => syncDrawerHost({ forceTop: true }));
+      }
+    });
+    dialogObserver.observe(document.documentElement, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ["open"]
+    });
+  }
+  document.addEventListener("close", (ev) => {
+    if (isOpen && ev.target?.nodeName === "DIALOG") {
+      syncDrawerHost({ forceTop: true });
+    }
+  }, true);
 
   pill.addEventListener("click", () => setOpen(!isOpen));
 
@@ -2032,6 +2169,15 @@ export function mountDiagnosticsConsole({
 // Auto-arm passive browser observers if Diagnostics Mode was persisted ON across reloads.
 if (typeof window !== "undefined") {
   ensureBroadcastChannel();
+  if (window.parent !== window && typeof document !== "undefined") {
+    document.addEventListener("keydown", (event) => {
+      if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "d") {
+        if (!diagState.enabled) return;
+        event.preventDefault();
+        postBroadcast({ type: "diag-toggle-drawer" });
+      }
+    });
+  }
   if (diagState.enabled) {
     writeDiagCookie(true);
     startPerformanceObserver();

@@ -3945,7 +3945,10 @@ dialog.media-preview[open] {
   align-items: center;
   gap: 6px;
   pointer-events: none;
-  transition: opacity 200ms ease;
+  transition: opacity 200ms ease, right 160ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.tcd-video-player:has(.tcd-stats-hud.is-video:not([hidden])) .tcd-video-badges {
+  right: 374px;
 }
 .tcd-video-player.is-idle .tcd-video-badges {
   opacity: 0;
@@ -5944,49 +5947,68 @@ label.settings-item-title { cursor: pointer; }
   color: #1e40af;
 }
 
+.diag-console-drawer[hidden] {
+  display: none !important;
+}
 .diag-console-drawer:not([hidden]) {
   position: fixed;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  z-index: 60;
-  height: var(--diag-drawer-h, 360px);
-  max-height: 80dvh;
+  inset: auto 0 0 0;
+  width: 100%;
+  box-sizing: border-box;
+  margin: 0;
+  /* 8px transparent top cushion keeps the outer border hover/drag zone inside the #top-layer popover box */
+  padding: 8px 0 0 0;
+  z-index: 2147483640;
+  height: calc(var(--diag-drawer-h, 360px) + 8px);
+  max-height: calc(80dvh + 8px);
+  overflow: visible;
   display: flex;
   flex-direction: column;
-  background: #ffffff;
+  background: transparent;
   color: #09090b;
-  border-top: 1px solid #e4e4e7;
-  box-shadow: 0 -10px 24px rgba(9, 9, 11, 0.08), 0 -2px 6px rgba(9, 9, 11, 0.03);
+  border: 0;
+  box-shadow: none;
 }
 body.has-diag-drawer .drive-footer {
   padding-bottom: calc(var(--diag-drawer-h, 360px) + 8px);
 }
+body.is-resizing-diag,
+body.is-resizing-diag * {
+  cursor: ns-resize !important;
+  user-select: none !important;
+}
+body.is-resizing-diag iframe {
+  pointer-events: none !important;
+}
 
 .diag-resize-handle {
   position: absolute;
-  top: -4px;
+  top: 0;
   left: 0;
   right: 0;
-  height: 8px;
+  height: 15px;
+  background: rgba(0, 0, 0, 0.001);
   cursor: ns-resize;
-  z-index: 2;
+  touch-action: none;
+  z-index: 4;
 }
 .diag-resize-handle::after {
   content: "";
   position: absolute;
-  top: 3px;
+  top: 10px;
   left: 50%;
   transform: translateX(-50%);
   width: 36px;
-  height: 2px;
+  height: 3px;
   border-radius: 999px;
   background: #d4d4d8;
-  opacity: 0;
-  transition: opacity 140ms ease;
+  opacity: 0.65;
+  transition: opacity 140ms ease, background-color 140ms ease;
 }
-.diag-resize-handle:hover::after {
+.diag-resize-handle:hover::after,
+body.is-resizing-diag .diag-resize-handle::after {
   opacity: 1;
+  background: #244cc8;
 }
 
 .diag-drawer-head {
@@ -5994,9 +6016,11 @@ body.has-diag-drawer .drive-footer {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 7px 16px;
+  padding: 8px 16px 7px;
   background: #fafafa;
+  border-top: 1px solid #e4e4e7;
   border-bottom: 1px solid #e4e4e7;
+  box-shadow: 0 -10px 24px rgba(9, 9, 11, 0.12), 0 -2px 6px rgba(9, 9, 11, 0.04);
   flex: none;
   flex-wrap: wrap;
 }
@@ -6099,6 +6123,7 @@ body.has-diag-drawer .drive-footer {
   overflow: hidden;
   display: flex;
   flex-direction: column;
+  background: #ffffff;
 }
 .diag-pane:not([hidden]) {
   flex: 1 1 auto;
@@ -6488,9 +6513,9 @@ body.has-diag-drawer .drive-footer {
 .tcd-stats-hud.is-video:not([hidden]) {
   position: absolute;
   top: 14px;
-  left: 14px;
+  right: 14px;
   z-index: 5;
-  width: min(332px, calc(100% - 28px));
+  width: min(352px, calc(100% - 28px));
   padding: 10px 12px;
   border-radius: 10px;
   background: rgba(15, 23, 42, 0.86);
@@ -6500,12 +6525,18 @@ body.has-diag-drawer .drive-footer {
   pointer-events: auto;
 }
 .tcd-stats-hud.is-audio:not([hidden]) {
-  width: 100%;
-  padding: 9px 12px;
-  border-radius: 9px;
-  background: #f8f8fa;
+  position: fixed;
+  top: 14px;
+  right: 14px;
+  z-index: 20;
+  width: min(352px, calc(100vw - 28px));
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.96);
   border: 1px solid #e4e4e7;
   color: #09090b;
+  box-shadow: 0 8px 20px rgba(9, 9, 11, 0.08), 0 2px 6px rgba(9, 9, 11, 0.04);
+  pointer-events: auto;
 }
 
 .tcd-stats-head {
@@ -6555,7 +6586,7 @@ body.has-diag-drawer .drive-footer {
 }
 .tcd-stats-row:not([hidden]) {
   display: grid;
-  grid-template-columns: 78px minmax(0, 1fr);
+  grid-template-columns: 70px minmax(0, 1fr);
   align-items: baseline;
   gap: 8px;
   font-size: 11px;
