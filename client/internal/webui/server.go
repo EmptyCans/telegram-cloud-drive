@@ -930,6 +930,7 @@ func (s *Server) configPayload(ctx context.Context, mode HandlerMode, r *http.Re
 		"title":             siteCfg.Title,
 		"description":       siteCfg.Description,
 		"maxUploadMiB":      siteCfg.MaxUploadMiB,
+		"mediaEdgeCache":    siteCfg.MediaEdgeCache,
 		"cookieAuth":        true,
 		"localClient":       true,
 		"desktopApp":        s.desktopApp && mode == ModeInternal,
@@ -2249,13 +2250,20 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	inImageHost, _ := s.store.IsInImageHost(r.Context(), parentID)
 
 	if inImageHost {
+		if !isHostableMediaFileName(name) {
+			msg := "图床目录仅支持上传图片、音视频或配套字幕歌词文件"
+			markTransferErr(msg)
+			writeErr(w, http.StatusBadRequest, msg)
+			return
+		}
 		if size > int64(cloudLimitMiB)*miBBytes {
 			msg := fmt.Sprintf("图床目录单文件不能超过 %d MiB", cloudLimitMiB)
 			markTransferErr(msg)
 			writeErr(w, http.StatusRequestEntityTooLarge, msg)
 			return
 		}
-		s.proxySmallUploadToCloud(w, r, snap, payloadReader, size, reqContentType, txID, parentID, name, overwrite, tUploadStart, diagPhases, nil)
+		injectMediaHeadersForCloudProxy(r.Header, metaInfo)
+		s.proxySmallUploadToCloud(w, r, snap, payloadReader, size, reqContentType, txID, parentID, name, overwrite, tUploadStart, diagPhases, cacheUploadedArtifacts)
 		return
 	}
 
@@ -4483,4 +4491,17 @@ func (s *Server) triggerAsyncSpriteGeneration(snap runtimeSnapshot, entry *store
 		}
 	}()
 	return true
+}
+
+func isHostableMediaFileName(name string) bool {
+	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(strings.TrimSpace(name)), "."))
+	switch ext {
+	case "jpg", "jpeg", "png", "gif", "webp", "avif",
+		"mp4", "m4v", "mov", "webm", "ogv",
+		"mp3", "wav", "m4a", "aac", "ogg", "opus", "flac", "weba",
+		"lrc", "srt", "vtt", "ass", "ssa":
+		return true
+	default:
+		return false
+	}
 }

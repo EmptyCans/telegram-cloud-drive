@@ -11,7 +11,8 @@ import {
   bindWebpToggle,
   compressImageForUpload,
   copyLinkText,
-  isHostableImageFile
+  isHostableImageFile,
+  isHostableMediaFile
 } from "../image-bed.js";
 import { bindAddDock } from "../ui-feedback.js";
 
@@ -138,6 +139,9 @@ export function initTransferQueue(ctx) {
           if (!file) {
             await ensurePath(path);
             continue;
+          }
+          if (inImageHost && !isHostableMediaFile(file)) {
+            throw new Error(translate("图床目录仅支持上传图片、音视频或配套字幕歌词文件"));
           }
           if (inImageHost && isHostableImageFile(file) && file.size <= 80 * MiB) {
             file = await compressImageForUpload(file, shouldCompressWebp());

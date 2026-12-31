@@ -16,6 +16,7 @@ describe("Worker Vitest Harness & Migration Smoke Suite", () => {
       title: "云盘",
       description: "",
       maxUploadMiB: 20,
+      mediaEdgeCache: false,
       cookieAuth: true
     });
 

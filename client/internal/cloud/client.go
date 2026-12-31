@@ -21,9 +21,10 @@ import (
 )
 
 type SiteConfig struct {
-	Title        string `json:"title"`
-	Description  string `json:"description"`
-	MaxUploadMiB int    `json:"maxUploadMiB"`
+	Title          string `json:"title"`
+	Description    string `json:"description"`
+	MaxUploadMiB   int    `json:"maxUploadMiB"`
+	MediaEdgeCache bool   `json:"mediaEdgeCache"`
 }
 
 type Client struct {

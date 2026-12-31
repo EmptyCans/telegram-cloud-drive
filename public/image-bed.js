@@ -3,13 +3,43 @@ import { localizeValue, translate } from "./drive-i18n.js";
 import { copyTextSafely } from "./ui-feedback.js";
 
 const hostableImages = new Set(["image/jpeg", "image/png", "image/gif", "image/webp", "image/avif"]);
+const companionTracks = new Set(["text/vtt", "application/x-subrip", "text/x-ssa", "text/x-lrc"]);
+const companionTrackExtMap = new Map([
+  ["vtt", "text/vtt"],
+  ["srt", "application/x-subrip"],
+  ["ass", "text/x-ssa"],
+  ["ssa", "text/x-ssa"],
+  ["lrc", "text/x-lrc"]
+]);
+const hostableMedia = new Set([
+  ...hostableImages,
+  "video/mp4", "video/quicktime", "video/webm", "video/ogg",
+  "audio/mpeg", "audio/wav", "audio/mp4", "audio/aac", "audio/ogg", "audio/flac", "audio/webm",
+  ...companionTracks
+]);
 const mimeExtensions = new Map([
   ["image/jpeg", "jpg"],
   ["image/png", "png"],
   ["image/gif", "gif"],
   ["image/webp", "webp"],
-  ["image/avif", "avif"]
+  ["image/avif", "avif"],
+  ["video/mp4", "mp4"],
+  ["video/quicktime", "mov"],
+  ["video/webm", "webm"],
+  ["video/ogg", "ogv"],
+  ["audio/mpeg", "mp3"],
+  ["audio/wav", "wav"],
+  ["audio/mp4", "m4a"],
+  ["audio/aac", "aac"],
+  ["audio/ogg", "ogg"],
+  ["audio/flac", "flac"],
+  ["audio/webm", "weba"],
+  ["text/vtt", "vtt"],
+  ["application/x-subrip", "srt"],
+  ["text/x-ssa", "ass"],
+  ["text/x-lrc", "lrc"]
 ]);
+const hostableMediaExtPattern = /\.(jpe?g|png|gif|webp|avif|mp4|m4v|mov|webm|ogv|mp3|wav|m4a|aac|ogg|opus|flac|weba|lrc|srt|vtt|ass|ssa)$/i;
 const maxImageDimension = 2560;
 const webpStorageKey = "cloud-drive-image-webp";
 
@@ -19,10 +49,22 @@ export function isHostableImageFile(file) {
   return /\.(?:jpe?g|png|gif|webp|avif)$/i.test(file.name ?? "");
 }
 
+export function isHostableMediaFile(file) {
+  if (!file) return false;
+  const name = String(file.name ?? "");
+  if (/\.[a-z0-9]{1,8}$/i.test(name)) {
+    return hostableMediaExtPattern.test(name);
+  }
+  return hostableMedia.has(file.type);
+}
+
 export function entryImageType(item) {
   if (!item || item.kind === "folder") return null;
-  const type = hostableImages.has(item.mime) ? item.mime : previewType(item);
-  return hostableImages.has(type) ? type : null;
+  const trackExt = String(item.name ?? "").toLowerCase().match(/\.(lrc|srt|vtt|ass|ssa)$/)?.[1];
+  if (trackExt) return companionTrackExtMap.get(trackExt) ?? null;
+  if (hostableMedia.has(item.mime)) return item.mime;
+  const type = previewType(item);
+  return hostableMedia.has(type) ? type : null;
 }
 
 export function directImageAddress(item, origin = location.origin) {
@@ -31,14 +73,43 @@ export function directImageAddress(item, origin = location.origin) {
   if (!type) return null;
   const code = item?.image_code;
   if (!code) return null;
-  const ext = mimeExtensions.get(type) ??
-    item.name?.match(/\.(jpe?g|png|gif|webp|avif)$/i)?.[1]?.toLowerCase()?.replace("jpeg", "jpg") ?? "png";
+  const ext = item.name?.match(hostableMediaExtPattern)?.[1]?.toLowerCase()?.replace("jpeg", "jpg") ??
+    mimeExtensions.get(type) ?? "png";
   return `${origin}/i/${code}.${ext}`;
 }
 
-export function formatImageLinks(url, name = "image") {
+export function formatImageLinks(url, name = "image", mime = "") {
   const safeAlt = name.replace(/["<>]/g, "");
   const safeMd = name.replace(/[[\]\r\n]/g, "");
+  const trackExt = String(name ?? "").toLowerCase().match(/\.(lrc|srt|vtt|ass|ssa)$/)?.[1];
+  const resolvedMime = (trackExt ? companionTrackExtMap.get(trackExt) : "") || mime || previewType({ name, mime: "" }) || "";
+  if (resolvedMime.startsWith("audio/")) {
+    const audioTag = `<audio controls preload="metadata" src="${url}"></audio>`;
+    return {
+      url,
+      markdown: audioTag,
+      html: audioTag,
+      bbcode: `[audio]${url}[/audio]`
+    };
+  }
+  if (resolvedMime.startsWith("video/")) {
+    const videoTag = `<video controls preload="metadata" playsinline src="${url}"></video>`;
+    return {
+      url,
+      markdown: videoTag,
+      html: videoTag,
+      bbcode: `[video]${url}[/video]`
+    };
+  }
+  if (companionTracks.has(resolvedMime)) {
+    const isLyrics = resolvedMime === "text/x-lrc";
+    return {
+      url,
+      markdown: `[${safeMd}](${url})`,
+      html: isLyrics ? url : `<track kind="subtitles" src="${url}" default>`,
+      bbcode: `[url=${url}]${safeAlt}[/url]`
+    };
+  }
   return {
     url,
     markdown: `![${safeMd}](${url})`,

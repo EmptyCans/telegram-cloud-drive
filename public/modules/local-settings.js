@@ -567,6 +567,8 @@ export function initSettingsModule(ctx) {
     const form = $("settings-form");
     clearFormValidation(form, $("settings-form-error"));
     for (const name of ["title", "description", "maxUploadMiB"]) form.elements.namedItem(name).value = state.config[name];
+    const mediaEdgeInput = form.elements.namedItem("mediaEdgeCache");
+    if (mediaEdgeInput) mediaEdgeInput.checked = Boolean(state.config.mediaEdgeCache);
     if ($("settings-session-row")) {
       $("settings-session-row").hidden = state.isLocalClient || state.config.cookieAuth === false;
     }
@@ -936,7 +938,8 @@ export function initSettingsModule(ctx) {
       const payload = {
         title,
         description: form.elements.namedItem("description").value.trim(),
-        maxUploadMiB
+        maxUploadMiB,
+        mediaEdgeCache: Boolean(form.elements.namedItem("mediaEdgeCache")?.checked)
       };
       applyConfig(await api("/api/config", { method: "PUT", json: payload }));
       $("settings-dialog").close();

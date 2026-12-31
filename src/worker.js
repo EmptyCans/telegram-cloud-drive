@@ -4,18 +4,52 @@ import { handleWebDav } from "./webdav.js";
 
 const MiB = 1024 * 1024;
 const downloadLimit = 20 * MiB;
-const defaults = { title: "云盘", description: "", maxUploadMiB: 20 };
+const defaults = { title: "云盘", description: "", maxUploadMiB: 20, mediaEdgeCache: false };
 const configKey = "site:config";
 const validStorageModes = new Set(["direct", "mtproto"]);
 const currentSyncSeqExpr = "(SELECT value FROM sync_meta WHERE key = 'entries_seq')";
 const imageTypes = new Set(["image/jpeg", "image/png", "image/gif", "image/webp", "image/avif"]);
+const companionTrackTypes = new Set([
+  "text/vtt", "application/x-subrip", "text/x-ssa", "text/x-lrc"
+]);
+const hostableMediaTypes = new Set([
+  ...imageTypes,
+  "video/mp4", "video/quicktime", "video/webm", "video/ogg",
+  "audio/mpeg", "audio/wav", "audio/mp4", "audio/aac", "audio/ogg", "audio/flac", "audio/webm",
+  ...companionTrackTypes
+]);
 const imageExtensions = new Map([
   ["image/jpeg", "jpg"],
   ["image/png", "png"],
   ["image/gif", "gif"],
   ["image/webp", "webp"],
-  ["image/avif", "avif"]
+  ["image/avif", "avif"],
+  ["video/mp4", "mp4"],
+  ["video/quicktime", "mov"],
+  ["video/webm", "webm"],
+  ["video/ogg", "ogv"],
+  ["audio/mpeg", "mp3"],
+  ["audio/wav", "wav"],
+  ["audio/mp4", "m4a"],
+  ["audio/aac", "aac"],
+  ["audio/ogg", "ogg"],
+  ["audio/flac", "flac"],
+  ["audio/webm", "weba"],
+  ["text/vtt", "vtt"],
+  ["application/x-subrip", "srt"],
+  ["text/x-ssa", "ass"],
+  ["text/x-lrc", "lrc"]
 ]);
+const hostableMediaExtPattern = /\.(jpe?g|png|gif|webp|avif|mp4|m4v|mov|webm|ogv|mp3|wav|m4a|aac|ogg|opus|flac|weba|lrc|srt|vtt|ass|ssa)$/i;
+const companionTrackExtMap = new Map([
+  ["vtt", "text/vtt"],
+  ["srt", "application/x-subrip"],
+  ["ass", "text/x-ssa"],
+  ["ssa", "text/x-ssa"],
+  ["lrc", "text/x-lrc"]
+]);
+const maxCompanionLyricsBytes = 1 * MiB;
+const maxCompanionSubtitleBytes = 8 * MiB;
 const inlineMediaPrefix = /^(?:video|audio)\//;
 const columns = "id, parent_id, kind, name, mime, size, tags, share_code, share_expires_at, allow_upload, image_host, image_code, referer_allowlist, image_blocked, image_views, image_last_viewed_at, storage_mode, storage_meta, sync_seq, created_at";
 const activeShare = "(share_expires_at IS NULL OR share_expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))";
@@ -31,7 +65,15 @@ const tokenApiPath = /^\/api\/tokens(?:\/([a-f0-9-]{36})(\/rotate)?)?$/;
 const imageApiCorsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Authorization, Content-Type",
+  "Access-Control-Allow-Headers": "Authorization, Content-Type, X-Media-Meta, X-Media-Thumb",
+  "Access-Control-Max-Age": "86400"
+};
+
+const directMediaCorsPreflightHeaders = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+  "Access-Control-Allow-Headers": "Range, If-None-Match, If-Range",
+  "Access-Control-Expose-Headers": "Accept-Ranges, Content-Range, Content-Length, ETag, X-Media-Meta, X-Edge-Cache",
   "Access-Control-Max-Age": "86400"
 };
 
@@ -135,15 +177,31 @@ function hasImageHostAncestor(folder) {
   )`;
 }
 
-function detectImageMime(chunks) {
-  const header = new Uint8Array(64);
+const ftypAudioBrands = new Set(["M4A ", "M4B ", "F4A "]);
+const ftypQuickTimeBrands = new Set(["qt  "]);
+const ftypVideoBrands = new Set([
+  "isom", "iso2", "iso3", "iso4", "iso5", "iso6",
+  "mp41", "mp42", "avc1", "mp71", "M4V ", "F4V ", "dash",
+  "3gp4", "3gp5", "3gp6", "3gp7", "MSNV",
+  "NDAS", "NDSC", "NDSH", "NDSM", "NDSP", "NDSS",
+  "NDXC", "NDXH", "NDXM", "NDXP", "NDXS"
+]);
+const ftypRejectedImageBrands = new Set(["heic", "heix", "hevc", "hevx", "heim", "heis", "hevm", "hevs"]);
+
+function readHeaderSample(chunks, maxLen = 64) {
+  const header = new Uint8Array(maxLen);
   let filled = 0;
   for (const chunk of chunks) {
-    const slice = chunk.subarray(0, 64 - filled);
+    const slice = chunk.subarray(0, maxLen - filled);
     header.set(slice, filled);
     filled += slice.byteLength;
-    if (filled >= 64) break;
+    if (filled >= maxLen) break;
   }
+  return { header, filled };
+}
+
+function detectImageMime(chunks) {
+  const { header, filled } = readHeaderSample(chunks, 64);
   if (filled >= 3 && header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff) return "image/jpeg";
   if (filled >= 8 && header[0] === 0x89 && header[1] === 0x50 && header[2] === 0x4e && header[3] === 0x47 &&
       header[4] === 0x0d && header[5] === 0x0a && header[6] === 0x1a && header[7] === 0x0a) return "image/png";
@@ -166,15 +224,191 @@ function detectImageMime(chunks) {
   return null;
 }
 
+function detectHostableMediaMime(chunks, name = "", contentType = "", totalSize = null) {
+  const imageMime = detectImageMime(chunks);
+  if (imageMime) return imageMime;
+  const { header, filled } = readHeaderSample(chunks, 64);
+  const lowerName = String(name ?? "").toLowerCase();
+  const normType = String(contentType ?? "").split(";")[0].trim().toLowerCase();
+
+  // WAV: RIFF....WAVE
+  if (filled >= 12 && header[0] === 0x52 && header[1] === 0x49 && header[2] === 0x46 && header[3] === 0x46 &&
+      header[8] === 0x57 && header[9] === 0x41 && header[10] === 0x56 && header[11] === 0x45) {
+    return "audio/wav";
+  }
+  // FLAC: fLaC
+  if (filled >= 4 && header[0] === 0x66 && header[1] === 0x4c && header[2] === 0x61 && header[3] === 0x43) {
+    return "audio/flac";
+  }
+  // Ogg: OggS (Vorbis / Opus / Theora)
+  if (filled >= 4 && header[0] === 0x4f && header[1] === 0x67 && header[2] === 0x67 && header[3] === 0x53) {
+    const ascii = String.fromCharCode(...header.subarray(0, filled));
+    if (ascii.includes("\x80theora") || lowerName.endsWith(".ogv") || normType === "video/ogg") {
+      return "video/ogg";
+    }
+    return "audio/ogg";
+  }
+  // WebM (EBML header 1A 45 DF A3 with "webm" DocType)
+  if (filled >= 16 && header[0] === 0x1a && header[1] === 0x45 && header[2] === 0xdf && header[3] === 0xa3) {
+    const ascii = String.fromCharCode(...header.subarray(0, filled)).toLowerCase();
+    if (ascii.includes("webm")) {
+      return (lowerName.endsWith(".weba") || normType === "audio/webm") ? "audio/webm" : "video/webm";
+    }
+    return null;
+  }
+  // ISO BMFF: ....ftyp (MP4 / M4V / MOV / M4A, excluding HEIC/HEIF non-AVIF images)
+  if (filled >= 12 && header[4] === 0x66 && header[5] === 0x74 && header[6] === 0x79 && header[7] === 0x70) {
+    const majorBrand = String.fromCharCode(header[8], header[9], header[10], header[11]);
+    const boxSize = ((header[0] << 24) >>> 0) | (header[1] << 16) | (header[2] << 8) | header[3];
+    const scanEnd = boxSize >= 16 ? Math.min(filled, boxSize) : filled;
+    const brands = [majorBrand];
+    for (let off = 16; off + 4 <= scanEnd; off += 4) {
+      brands.push(String.fromCharCode(header[off], header[off + 1], header[off + 2], header[off + 3]));
+    }
+    if (brands.some((b) => ftypRejectedImageBrands.has(b))) return null;
+    if (brands.some((b) => ftypQuickTimeBrands.has(b))) return "video/quicktime";
+    if (brands.some((b) => ftypAudioBrands.has(b))) return "audio/mp4";
+    if (brands.some((b) => ftypVideoBrands.has(b))) {
+      if (lowerName.endsWith(".m4a") || normType === "audio/mp4" || normType === "audio/x-m4a") return "audio/mp4";
+      if (lowerName.endsWith(".mov") || normType === "video/quicktime") return "video/quicktime";
+      return "video/mp4";
+    }
+    return null;
+  }
+  // ID3v2-tagged audio (MP3 / FLAC / AAC)
+  if (filled >= 10 && header[0] === 0x49 && header[1] === 0x44 && header[2] === 0x33 &&
+      header[3] < 0xff && header[4] < 0xff &&
+      (header[6] & 0x80) === 0 && (header[7] & 0x80) === 0 && (header[8] & 0x80) === 0 && (header[9] & 0x80) === 0) {
+    if (lowerName.endsWith(".flac") || normType === "audio/flac") return "audio/flac";
+    if (lowerName.endsWith(".aac") || normType === "audio/aac" || normType === "audio/aacp") return "audio/aac";
+    return "audio/mpeg";
+  }
+  // Raw MPEG Audio frame sync (MP3) or AAC ADTS sync
+  if (filled >= 4 && header[0] === 0xff && (header[1] & 0xe0) === 0xe0) {
+    const versionBits = (header[1] >> 3) & 0x03;
+    const layerBits = (header[1] >> 1) & 0x03;
+    if (layerBits === 0 && (header[1] & 0xf6) === 0xf0) {
+      const sampleIdx = (header[2] >> 2) & 0x0f;
+      if (sampleIdx < 13) return "audio/aac";
+    } else if (versionBits !== 0x01 && layerBits !== 0) {
+      const bitrateIdx = (header[2] >> 4) & 0x0f;
+      const sampleIdx = (header[2] >> 2) & 0x03;
+      if (bitrateIdx !== 0x0f && sampleIdx !== 0x03) return "audio/mpeg";
+    }
+  }
+  return detectCompanionTrackMime(chunks, name, totalSize);
+}
+
+function detectCompanionTrackMime(chunks, name = "", totalSize = null) {
+  const extMatch = String(name ?? "").toLowerCase().match(/\.(lrc|srt|vtt|ass|ssa)$/);
+  if (!extMatch) return null;
+  const ext = extMatch[1];
+  const maxBytes = ext === "lrc" ? maxCompanionLyricsBytes : maxCompanionSubtitleBytes;
+  if (Number.isFinite(totalSize) && totalSize > maxBytes) return null;
+  const { header, filled } = readHeaderSample(chunks, 512);
+  if (filled === 0) return null;
+  // Reject binary executables / archives / PDFs disguised with subtitle/lyrics extension
+  if ((filled >= 2 && header[0] === 0x4d && header[1] === 0x5a) || // MZ
+      (filled >= 4 && header[0] === 0x7f && header[1] === 0x45 && header[2] === 0x4c && header[3] === 0x46) || // ELF
+      (filled >= 4 && header[0] === 0x50 && header[1] === 0x4b && header[2] === 0x03 && header[3] === 0x04) || // ZIP
+      (filled >= 5 && header[0] === 0x25 && header[1] === 0x50 && header[2] === 0x44 && header[3] === 0x46 && header[4] === 0x2d) || // %PDF-
+      (filled >= 2 && header[0] === 0x1f && header[1] === 0x8b)) { // GZIP
+    return null;
+  }
+  const hasUtf16Bom = filled >= 2 && (
+    (header[0] === 0xff && header[1] === 0xfe) ||
+    (header[0] === 0xfe && header[1] === 0xff)
+  );
+  if (!hasUtf16Bom) {
+    for (let i = 0; i < filled; i += 1) {
+      if (header[i] === 0x00) return null;
+    }
+  }
+  let textSample = "";
+  try {
+    textSample = hasUtf16Bom
+      ? new TextDecoder(header[0] === 0xff ? "utf-16le" : "utf-16be").decode(header.subarray(2, filled))
+      : new TextDecoder("utf-8").decode(header.subarray(0, filled));
+  } catch {
+    return null;
+  }
+  const leading = textSample.replace(/^\uFEFF/, "").trimStart().slice(0, 64).toLowerCase();
+  if (!leading) return null;
+  if (leading.startsWith("<!doctype html") || leading.startsWith("<html") || leading.startsWith("<script") || leading.startsWith("<?php")) {
+    return null;
+  }
+  return companionTrackExtMap.get(ext) ?? null;
+}
+
+function isHostableMediaFileName(name) {
+  return hostableMediaExtPattern.test(String(name ?? ""));
+}
+
+function entryHostableMediaType(item) {
+  if (!item || item.kind === "folder") return null;
+  const extMatch = String(item.name ?? "").toLowerCase().match(/\.(lrc|srt|vtt|ass|ssa)$/);
+  if (extMatch) return companionTrackExtMap.get(extMatch[1]) ?? null;
+  if (hostableMediaTypes.has(item.mime)) return item.mime;
+  const inferred = previewType(item);
+  return hostableMediaTypes.has(inferred) ? inferred : null;
+}
+
+function directMediaContentType(type) {
+  if (type === "text/vtt") return "text/vtt; charset=utf-8";
+  if (companionTrackTypes.has(type)) return "text/plain; charset=utf-8";
+  return type;
+}
+
+function isAllowedInMediaHost(item) {
+  if (!item || item.kind !== "file") return true;
+  if (isClientOnlyEntry(item)) return false;
+  const mediaType = entryHostableMediaType(item);
+  if (!mediaType) return false;
+  const hasExt = /\.[a-z0-9]{1,8}$/i.test(String(item.name ?? ""));
+  if (hasExt && !isHostableMediaFileName(item.name)) return false;
+  return true;
+}
+
 function imageExtension(name, mime) {
-  return imageExtensions.get(mime) ??
-    name?.match(/\.(jpe?g|png|gif|webp|avif)$/i)?.[1]?.toLowerCase()?.replace("jpeg", "jpg") ?? "png";
+  const matchedExt = name?.match(hostableMediaExtPattern)?.[1]?.toLowerCase()?.replace("jpeg", "jpg");
+  return matchedExt ?? imageExtensions.get(mime) ?? "png";
 }
 
 function imageLinkPayload(origin, code, name, mime) {
   const url = `${origin}/i/${code}.${imageExtension(name, mime)}`;
   const safeAlt = name.replace(/["<>]/g, "");
   const safeMd = name.replace(/[[\]\r\n]/g, "");
+  if (typeof mime === "string" && mime.startsWith("audio/")) {
+    const audioTag = `<audio controls preload="metadata" src="${url}"></audio>`;
+    return {
+      image_code: code,
+      url,
+      markdown: audioTag,
+      html: audioTag,
+      bbcode: `[audio]${url}[/audio]`
+    };
+  }
+  if (typeof mime === "string" && mime.startsWith("video/")) {
+    const videoTag = `<video controls preload="metadata" playsinline src="${url}"></video>`;
+    return {
+      image_code: code,
+      url,
+      markdown: videoTag,
+      html: videoTag,
+      bbcode: `[video]${url}[/video]`
+    };
+  }
+  if (companionTrackTypes.has(mime)) {
+    const isLyrics = mime === "text/x-lrc";
+    const trackHtml = isLyrics ? url : `<track kind="subtitles" src="${url}" default>`;
+    return {
+      image_code: code,
+      url,
+      markdown: `[${safeMd}](${url})`,
+      html: trackHtml,
+      bbcode: `[url=${url}]${safeAlt}[/url]`
+    };
+  }
   return {
     image_code: code,
     url,
@@ -827,7 +1061,17 @@ function validateConfig(value) {
       !Number.isInteger(maxUploadMiB) || maxUploadMiB < 1 || maxUploadMiB > 20) {
     throw new HttpError(400, "请填写站点名称，上传限制须为 1–20 MiB");
   }
-  return { title, description, maxUploadMiB };
+  if (value?.mediaEdgeCache !== undefined && typeof value.mediaEdgeCache !== "boolean") {
+    throw new HttpError(400, "无效的媒体边缘缓存设置");
+  }
+  return { title, description, maxUploadMiB, mediaEdgeCache: Boolean(value?.mediaEdgeCache) };
+}
+
+function shouldEdgeCachePublicMedia(env, config, isImage) {
+  if (isImage) return true;
+  if (config?.mediaEdgeCache) return true;
+  const rawEnv = String(env?.MEDIA_EDGE_CACHE ?? "").trim().toLowerCase();
+  return rawEnv === "1" || rawEnv === "true";
 }
 
 async function getConfig(env, fresh = false) {
@@ -1235,7 +1479,7 @@ async function addFolderEntryCodes(db, entries, folderCode = null) {
 async function ensureImageCodes(db, entries, knownInImageHost = null) {
   const candidates = entries.filter((entry) =>
     entry.kind === "file" && Number(entry.size) > 0 && !entry.image_code && !isClientOnlyEntry(entry) &&
-    (imageTypes.has(entry.mime) || imageTypes.has(previewType(entry)))
+    Boolean(entryHostableMediaType(entry))
   );
   if (!candidates.length || knownInImageHost === false) return entries;
   let eligible = candidates;
@@ -1549,14 +1793,30 @@ async function telegram(env, method, body) {
 async function saveTelegramFile(db, env, { blob = null, chunks = null, size, contentType, name, parent, inboxCode = null, inImageHost = false, requireImage = false, tags = [], tokenRow = null, createdFolders = 0, origin = null, mediaMeta = null, mediaThumb = null }) {
   if (!size) throw new HttpError(400, "请选择非空文件");
   precheckTokenDailyQuota(tokenRow, size);
-  const headerChunks = chunks ?? [new Uint8Array(await blob.slice(0, 64).arrayBuffer())];
-  const detectedMime = detectImageMime(headerChunks);
-  if (requireImage && !detectedMime) {
-    throw new HttpError(400, "图床仅支持上传 JPG、PNG、GIF、WebP 或 AVIF 图片");
+  const mustBeMedia = Boolean(inImageHost || requireImage);
+  if (mustBeMedia && name && !isHostableMediaFileName(name)) {
+    throw new HttpError(400, "图床目录仅支持上传图片、音视频或配套字幕歌词文件");
   }
-  const mime = detectedMime ?? (imageTypes.has(contentType) ? contentType : "application/octet-stream");
+  const companionExt = mustBeMedia ? String(name ?? "").toLowerCase().match(/\.(lrc|srt|vtt|ass|ssa)$/)?.[1] : null;
+  if (companionExt) {
+    const maxTrackBytes = companionExt === "lrc" ? maxCompanionLyricsBytes : maxCompanionSubtitleBytes;
+    if (size > maxTrackBytes) {
+      throw new HttpError(413, companionExt === "lrc" ? "歌词文件不能超过 1 MiB" : "字幕文件不能超过 8 MiB");
+    }
+  }
+  const sampleLen = companionExt ? 512 : 64;
+  const headerChunks = chunks ?? [new Uint8Array(await blob.slice(0, sampleLen).arrayBuffer())];
+  const detectedMime = mustBeMedia
+    ? detectHostableMediaMime(headerChunks, name, contentType, size)
+    : detectImageMime(headerChunks);
+  if (mustBeMedia && !detectedMime) {
+    throw new HttpError(400, "图床目录仅支持上传图片、音视频或配套字幕歌词文件");
+  }
+  const normType = String(contentType ?? "").split(";")[0].trim().toLowerCase();
+  const mime = detectedMime ?? (hostableMediaTypes.has(normType) ? normType : "application/octet-stream");
   if (!name) {
-    name = `image-${new Date().toISOString().replace(/[:.]/g, "-")}-${crypto.randomUUID().slice(0, 6)}.${imageExtension("", mime)}`;
+    const prefix = mime.startsWith("video/") ? "video" : mime.startsWith("audio/") ? "audio" : "image";
+    name = `${prefix}-${new Date().toISOString().replace(/[:.]/g, "-")}-${crypto.randomUUID().slice(0, 6)}.${imageExtension("", mime)}`;
   }
   const baseName = assertAllowedEntryName(name);
   let savedName = await resolveUniqueUploadName(db, parent, baseName);
@@ -1567,7 +1827,7 @@ async function saveTelegramFile(db, env, { blob = null, chunks = null, size, con
     ? (blob.type === mime ? blob : blob.slice(0, blob.size, mime))
     : new Blob(chunks, { type: mime });
   form.set("document", documentBlob, savedName);
-  if (mediaThumb && !detectedMime) {
+  if (mediaThumb && !imageTypes.has(mime) && !companionTrackTypes.has(mime)) {
     form.set("thumbnail", new Blob([mediaThumb], { type: "image/jpeg" }), "thumb.jpg");
   }
   const message = await telegram(env, "sendDocument", form);
@@ -1586,7 +1846,7 @@ async function saveTelegramFile(db, env, { blob = null, chunks = null, size, con
         ...(thumbFileId ? { thumb_file_id: thumbFileId } : {})
       }
     : null;
-  const imageCode = (inImageHost || requireImage) && imageTypes.has(mime) ? newShareCode() : null;
+  const imageCode = mustBeMedia && hostableMediaTypes.has(mime) ? newShareCode() : null;
   let created;
   for (let attempt = 0; attempt < 4; attempt += 1) {
     try {
@@ -1667,9 +1927,22 @@ async function upload(request, db, env, { name, parent, inboxCode, maxUploadMiB,
     chunks.push(value);
   }
   if (!size) throw new HttpError(400, "请选择非空文件");
-  const mustBeImage = requireImage || Boolean(inboxCode && baseTarget.inImageHost);
-  if (mustBeImage && !detectImageMime(chunks)) {
-    throw new HttpError(400, "图床仅支持上传 JPG、PNG、GIF、WebP 或 AVIF 图片");
+  const reqContentType = request.headers.get("Content-Type");
+  const mustBeMediaEarly = requireImage || Boolean(baseTarget.inImageHost);
+  const validateTrackCap = (fileName, byteSize) => {
+    const cExt = String(fileName ?? "").toLowerCase().match(/\.(lrc|srt|vtt|ass|ssa)$/)?.[1];
+    if (!cExt) return;
+    const cap = cExt === "lrc" ? maxCompanionLyricsBytes : maxCompanionSubtitleBytes;
+    if (byteSize > cap) throw new HttpError(413, cExt === "lrc" ? "歌词文件不能超过 1 MiB" : "字幕文件不能超过 8 MiB");
+  };
+  if (mustBeMediaEarly) {
+    if (name && !isHostableMediaFileName(name)) {
+      throw new HttpError(400, "图床目录仅支持上传图片、音视频或配套字幕歌词文件");
+    }
+    validateTrackCap(name, size);
+    if (!detectHostableMediaMime(chunks, name, reqContentType)) {
+      throw new HttpError(400, "图床目录仅支持上传图片、音视频或配套字幕歌词文件");
+    }
   }
   let targetParent = parent;
   let inImageHost = baseTarget.inImageHost;
@@ -1689,18 +1962,24 @@ async function upload(request, db, env, { name, parent, inboxCode, maxUploadMiB,
     inImageHost = target.inImageHost;
   }
   if (requireImage && !inImageHost) throw new HttpError(403, "目标目录未开启图床权限");
-  if ((inboxCode && inImageHost) && !mustBeImage && !detectImageMime(chunks)) {
-    throw new HttpError(400, "图床仅支持上传 JPG、PNG、GIF、WebP 或 AVIF 图片");
+  if (inImageHost && !mustBeMediaEarly) {
+    if (name && !isHostableMediaFileName(name)) {
+      throw new HttpError(400, "图床目录仅支持上传图片、音视频或配套字幕歌词文件");
+    }
+    validateTrackCap(name, size);
+    if (!detectHostableMediaMime(chunks, name, reqContentType)) {
+      throw new HttpError(400, "图床目录仅支持上传图片、音视频或配套字幕歌词文件");
+    }
   }
   return saveTelegramFile(db, env, {
     chunks,
     size,
-    contentType: request.headers.get("Content-Type"),
+    contentType: reqContentType,
     name,
     parent: targetParent,
     inboxCode: inboxCode ?? null,
     inImageHost,
-    requireImage: requireImage || Boolean(inboxCode && inImageHost),
+    requireImage: requireImage || Boolean(inImageHost),
     tags,
     tokenRow,
     createdFolders,
@@ -1769,7 +2048,59 @@ function parseSingleByteRange(rawRange, knownSize) {
   return { type: "valid", header: trimmed };
 }
 
-async function streamTelegramItem(request, env, item, { inlineType = null, publicCache = false, ctx = null, cacheOrigin = null } = {}) {
+function resolveByteRangeBounds(rangeHeader, totalSize) {
+  if (!Number.isSafeInteger(totalSize) || totalSize <= 0) return null;
+  const match = String(rangeHeader ?? "").trim().match(/^bytes=(\d*)-(\d*)$/i);
+  if (!match) return null;
+  const [, startStr, endStr] = match;
+  if (startStr === "") {
+    const suffixLen = Number(endStr);
+    if (!Number.isSafeInteger(suffixLen) || suffixLen <= 0) return null;
+    const len = Math.min(suffixLen, totalSize);
+    return { start: totalSize - len, end: totalSize - 1 };
+  }
+  const start = Number(startStr);
+  if (!Number.isSafeInteger(start) || start < 0 || start >= totalSize) return null;
+  const end = endStr === "" ? totalSize - 1 : Math.min(Number(endStr), totalSize - 1);
+  if (!Number.isSafeInteger(end) || end < start) return null;
+  return { start, end };
+}
+
+function sliceReadableStream(stream, start, end) {
+  const reader = stream.getReader();
+  let offset = 0;
+  return new ReadableStream({
+    async pull(controller) {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) {
+          controller.close();
+          return;
+        }
+        const chunkStart = offset;
+        const chunkEnd = offset + value.byteLength - 1;
+        offset += value.byteLength;
+        if (chunkEnd < start) continue;
+        const sliceFrom = Math.max(0, start - chunkStart);
+        const sliceTo = Math.min(value.byteLength, end - chunkStart + 1);
+        if (sliceTo > sliceFrom) {
+          controller.enqueue(value.subarray(sliceFrom, sliceTo));
+        }
+        if (chunkEnd >= end) {
+          controller.close();
+          await reader.cancel().catch(() => {});
+          return;
+        }
+        return;
+      }
+    },
+    cancel(reason) {
+      return reader.cancel(reason);
+    }
+  });
+}
+
+async function streamTelegramItem(request, env, item, { inlineType = null, publicCache = false, edgeCacheEnabled = true, ctx = null, cacheOrigin = null } = {}) {
   if (isClientOnlyEntry(item)) throw new HttpError(422, "该文件由本地客户端上传，请使用本地客户端下载或打开");
   const isZeroByteDirect = Number(item.size) === 0 && !item.telegram_file_id;
   if (!item.telegram_file_id && !isZeroByteDirect) throw new HttpError(404, "文件不存在或内容暂不可用");
@@ -1779,16 +2110,19 @@ async function streamTelegramItem(request, env, item, { inlineType = null, publi
   const versionTag = item.sync_seq !== undefined && item.sync_seq !== null ? String(item.sync_seq) : String(item.size ?? 0);
   const etag = `"${item.id}-${versionTag}-${inlineType ? "i" : "a"}-${encodedName}"`;
   const isInlineAV = Boolean(inlineType && inlineMediaPrefix.test(inlineType));
+  const useEdgeCache = Boolean(publicCache && edgeCacheEnabled && cacheOrigin && typeof caches !== "undefined");
   const baseHeaders = {
     "Content-Type": inlineType || "application/octet-stream",
-    "X-File-Mime": imageTypes.has(item.mime) ? item.mime : "application/octet-stream",
+    "X-File-Mime": hostableMediaTypes.has(item.mime) ? item.mime : "application/octet-stream",
     "Content-Disposition": `${inlineType ? "inline" : "attachment"}; filename*=UTF-8''${encodedName}`,
-    "Cache-Control": isInlineAV ? "private, max-age=1800" : "private, no-cache",
+    "Cache-Control": isInlineAV ? (useEdgeCache ? "public, max-age=604800" : "private, max-age=1800") : "private, no-cache",
     "ETag": etag,
     ...(item._mediaMetaHdr ? { "X-Media-Meta": item._mediaMetaHdr } : {}),
     ...(publicCache ? {
       "Cross-Origin-Resource-Policy": "cross-origin",
-      "Access-Control-Allow-Origin": "*"
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Expose-Headers": "Accept-Ranges, Content-Range, Content-Length, ETag, X-Media-Meta, X-Edge-Cache",
+      "X-Edge-Cache": useEdgeCache ? "MISS" : "BYPASS"
     } : {
       "Cross-Origin-Resource-Policy": "same-origin",
       "X-Frame-Options": "SAMEORIGIN",
@@ -1826,27 +2160,86 @@ async function streamTelegramItem(request, env, item, { inlineType = null, publi
     });
   }
   const diag = env?.__diag ?? null;
-  const edgeCache = publicCache && !upstreamHeaders && cacheOrigin && typeof caches !== "undefined" ? caches.default : null;
+  const edgeCache = useEdgeCache ? caches.default : null;
   const cacheKey = edgeCache
     ? new Request(new URL(`/_internal_tg_cache/${encodeURIComponent(item.telegram_file_id)}`, cacheOrigin).href)
     : null;
   if (edgeCache && cacheKey) {
     const tCache = diag ? performance.now() : 0;
-    const cached = await edgeCache.match(cacheKey).catch(() => null);
+    const matchReq = upstreamHeaders
+      ? new Request(cacheKey.url, { headers: { Range: parsedRange.header } })
+      : cacheKey;
+    const cached = await edgeCache.match(matchReq).catch(() => null);
     if (cached) {
       if (diag) diag.addSpan("edge_cache", performance.now() - tCache, "HIT");
       const headers = new Headers(baseHeaders);
       headers.set("Accept-Ranges", "bytes");
-      const contentLength = cached.headers.get("Content-Length");
-      if (contentLength) headers.set("Content-Length", contentLength);
-      else if (Number.isSafeInteger(item.size) && item.size >= 0) headers.set("Content-Length", String(item.size));
-      if (request.method === "HEAD") {
+      headers.set("X-Edge-Cache", "HIT");
+      if (cached.status === 416) {
+        const cachedCR = cached.headers.get("Content-Range");
         await cached.body?.cancel().catch(() => {});
-        return new Response(null, { status: 200, headers });
+        const crSize = Number.isSafeInteger(item.size) && item.size >= 0 ? String(item.size) : "*";
+        return new Response(null, {
+          status: 416,
+          headers: {
+            ...baseHeaders,
+            "Accept-Ranges": "bytes",
+            "Content-Range": cachedCR || `bytes */${crSize}`,
+            "Cache-Control": "no-store"
+          }
+        });
       }
-      return new Response(cached.body, { status: 200, headers });
+      if (upstreamHeaders && cached.status === 206) {
+        const cr = cached.headers.get("Content-Range");
+        if (cr) headers.set("Content-Range", cr);
+        const cl = cached.headers.get("Content-Length");
+        if (cl) headers.set("Content-Length", cl);
+        if (request.method === "HEAD") {
+          await cached.body?.cancel().catch(() => {});
+          return new Response(null, { status: 206, headers });
+        }
+        return new Response(cached.body, { status: 206, headers });
+      }
+      const cachedLen = Number(cached.headers.get("Content-Length"));
+      const totalSize = Number.isSafeInteger(cachedLen) && cachedLen > 0
+        ? cachedLen
+        : (Number.isSafeInteger(item.size) && item.size > 0 ? item.size : null);
+      if (upstreamHeaders && totalSize) {
+        const bounds = resolveByteRangeBounds(parsedRange.header, totalSize);
+        if (!bounds) {
+          await cached.body?.cancel().catch(() => {});
+          return new Response(null, {
+            status: 416,
+            headers: {
+              ...baseHeaders,
+              "Accept-Ranges": "bytes",
+              "Content-Range": `bytes */${totalSize}`,
+              "Cache-Control": "no-store"
+            }
+          });
+        }
+        headers.set("Content-Range", `bytes ${bounds.start}-${bounds.end}/${totalSize}`);
+        headers.set("Content-Length", String(bounds.end - bounds.start + 1));
+        if (request.method === "HEAD") {
+          await cached.body?.cancel().catch(() => {});
+          return new Response(null, { status: 206, headers });
+        }
+        return new Response(sliceReadableStream(cached.body, bounds.start, bounds.end), { status: 206, headers });
+      }
+      if (!upstreamHeaders) {
+        const contentLength = cached.headers.get("Content-Length");
+        if (contentLength) headers.set("Content-Length", contentLength);
+        else if (Number.isSafeInteger(item.size) && item.size >= 0) headers.set("Content-Length", String(item.size));
+        if (request.method === "HEAD") {
+          await cached.body?.cancel().catch(() => {});
+          return new Response(null, { status: 200, headers });
+        }
+        return new Response(cached.body, { status: 200, headers });
+      }
+      await cached.body?.cancel().catch(() => {});
+    } else if (diag) {
+      diag.addSpan("edge_cache", performance.now() - tCache, "MISS");
     }
-    if (diag) diag.addSpan("edge_cache", performance.now() - tCache, "MISS");
   }
   const token = telegramToken(env);
   const hadCachedPath = filePathCache.has(item.telegram_file_id);
@@ -1918,17 +2311,42 @@ async function streamTelegramItem(request, env, item, { inlineType = null, publi
     await upstream.body.cancel().catch(() => {});
     return new Response(null, { status: upstream.status, headers });
   }
-  if (edgeCache && cacheKey && upstream.status === 200 && request.method === "GET") {
-    const [clientBody, cacheBody] = upstream.body.tee();
+  if (edgeCache && cacheKey && request.method === "GET") {
     const cacheHeaders = new Headers({
       "Content-Type": inlineType || "application/octet-stream",
       "Cache-Control": "public, max-age=604800"
     });
-    const contentLength = headers.get("Content-Length");
-    if (contentLength) cacheHeaders.set("Content-Length", contentLength);
-    const cachePut = edgeCache.put(cacheKey, new Response(cacheBody, { status: 200, headers: cacheHeaders })).catch(() => {});
-    if (ctx?.waitUntil) ctx.waitUntil(cachePut);
-    return new Response(clientBody, { status: 200, headers });
+    if (upstream.status === 200) {
+      const [clientBody, cacheBody] = upstream.body.tee();
+      const contentLength = headers.get("Content-Length");
+      if (contentLength) cacheHeaders.set("Content-Length", contentLength);
+      const cachePut = edgeCache.put(cacheKey, new Response(cacheBody, { status: 200, headers: cacheHeaders })).catch(() => {});
+      if (ctx?.waitUntil) ctx.waitUntil(cachePut);
+      return new Response(clientBody, { status: 200, headers });
+    }
+    if (upstream.status === 206) {
+      const crMatch = (headers.get("Content-Range") ?? "").match(/^bytes\s+0-(\d+)\/(\d+)$/i);
+      const endByte = crMatch ? Number(crMatch[1]) : -1;
+      const totalBytes = crMatch ? Number(crMatch[2]) : -1;
+      if (totalBytes > 0 && endByte === totalBytes - 1) {
+        const [clientBody, cacheBody] = upstream.body.tee();
+        cacheHeaders.set("Content-Length", String(totalBytes));
+        const cachePut = edgeCache.put(cacheKey, new Response(cacheBody, { status: 200, headers: cacheHeaders })).catch(() => {});
+        if (ctx?.waitUntil) ctx.waitUntil(cachePut);
+        return new Response(clientBody, { status: 206, headers });
+      }
+      const warmCache = (async () => {
+        const fullResp = await fetch(`https://api.telegram.org/file/bot${token}/${filePath}`, { redirect: "manual" }).catch(() => null);
+        if (!fullResp || fullResp.status !== 200 || !fullResp.body) {
+          await fullResp?.body?.cancel().catch(() => {});
+          return;
+        }
+        const fullLen = fullResp.headers.get("Content-Length") || (Number.isSafeInteger(item.size) && item.size > 0 ? String(item.size) : null);
+        if (fullLen) cacheHeaders.set("Content-Length", fullLen);
+        await edgeCache.put(cacheKey, new Response(fullResp.body, { status: 200, headers: cacheHeaders })).catch(() => {});
+      })();
+      if (ctx?.waitUntil) ctx.waitUntil(warmCache);
+    }
   }
   return new Response(upstream.body, { status: upstream.status, headers });
 }
@@ -1965,14 +2383,14 @@ async function content(request, db, env, column, id, preview, inboxCode = null, 
 
 async function directImage(request, db, env, ctx, code, url) {
   const item = await db.prepare(
-    "SELECT id, parent_id, name, mime, size, telegram_file_id, image_blocked, sync_seq, storage_mode FROM entries WHERE image_code = ?1 AND kind = 'file' AND deleted_at IS NULL LIMIT 1"
+    "SELECT id, parent_id, name, mime, size, telegram_file_id, image_blocked, sync_seq, storage_mode, storage_meta FROM entries WHERE image_code = ?1 AND kind = 'file' AND deleted_at IS NULL LIMIT 1"
   ).bind(code).first();
-  if (!item || !item.parent_id || isClientOnlyEntry(item)) throw new HttpError(404, "图片不存在或外链已失效");
-  const type = imageTypes.has(item.mime) ? item.mime : previewType(item);
-  if (!imageTypes.has(type)) throw new HttpError(404, "图片不存在或外链已失效");
+  if (!item || !item.parent_id || isClientOnlyEntry(item)) throw new HttpError(404, "媒体不存在或外链已失效");
+  const type = entryHostableMediaType(item);
+  if (!type) throw new HttpError(404, "媒体不存在或外链已失效");
   const chain = await getFolderChain(db, item.parent_id);
-  if (!chain.exists || !chain.inImageHost) throw new HttpError(404, "图片不存在或外链已失效");
-  if (item.image_blocked) throw new HttpError(403, "该图片外链已被管理员阻断");
+  if (!chain.exists || !chain.inImageHost) throw new HttpError(404, "媒体不存在或外链已失效");
+  if (item.image_blocked) throw new HttpError(403, "该媒体外链已被管理员阻断");
   if (chain.effectiveAllowlist !== null) {
     const secSite = request.headers.get("Sec-Fetch-Site");
     const referer = request.headers.get("Referer");
@@ -1989,7 +2407,45 @@ async function directImage(request, db, env, ctx, code, url) {
       }
     }
   }
-  const response = await streamTelegramItem(request, env, item, { inlineType: type, publicCache: true, ctx, cacheOrigin: url.origin });
+  if (url.searchParams.get("thumb") === "1") {
+    const parsedMeta = parseJsonColumn(item.storage_meta);
+    if (parsedMeta?.thumb_file_id) {
+      return streamTelegramItem(request, env, {
+        ...item,
+        id: `${item.id}-thumb`,
+        mime: "image/jpeg",
+        size: 0,
+        telegram_file_id: parsedMeta.thumb_file_id
+      }, {
+        inlineType: "image/jpeg",
+        publicCache: true,
+        edgeCacheEnabled: true,
+        ctx,
+        cacheOrigin: url.origin
+      });
+    }
+    if (!imageTypes.has(type)) {
+      return new Response(null, {
+        status: 204,
+        headers: {
+          "Access-Control-Allow-Origin": "*",
+          "Cross-Origin-Resource-Policy": "cross-origin",
+          "Cache-Control": "no-store"
+        }
+      });
+    }
+  }
+  item._mediaMetaHdr = encodeMediaMetaHeader(item.storage_meta);
+  const isImage = imageTypes.has(type);
+  const config = isImage ? null : await getConfig(env);
+  const edgeCacheEnabled = shouldEdgeCachePublicMedia(env, config, isImage);
+  const response = await streamTelegramItem(request, env, item, {
+    inlineType: directMediaContentType(type),
+    publicCache: true,
+    edgeCacheEnabled,
+    ctx,
+    cacheOrigin: url.origin
+  });
   const rangeHeader = request.headers.get("Range");
   const isCountableGet = request.method === "GET" && (
     response.status === 200 ||
@@ -2005,15 +2461,43 @@ async function directImage(request, db, env, ctx, code, url) {
   return response;
 }
 
+async function assertSubtreeMediaOnly(db, folderId, errorMessage) {
+  const { results: files } = await db.prepare(`WITH RECURSIVE sub(id, kind, name, mime, size, storage_mode) AS (
+      SELECT id, kind, name, mime, size, storage_mode FROM entries WHERE id = ?1 AND deleted_at IS NULL
+      UNION ALL
+      SELECT e.id, e.kind, e.name, e.mime, e.size, e.storage_mode FROM entries e JOIN sub ON e.parent_id = sub.id
+      WHERE sub.kind = 'folder' AND e.deleted_at IS NULL
+    )
+    SELECT id, kind, name, mime, size, storage_mode FROM sub WHERE kind = 'file'`).bind(folderId).all();
+  for (const file of files) {
+    if (!isAllowedInMediaHost(file) || Number(file.size) <= 0) {
+      throw new HttpError(409, errorMessage);
+    }
+  }
+}
+
 async function moveEntry(db, id, parent) {
   if (parent !== null && (typeof parent !== "string" || !uuidPattern.test(parent))) {
     throw new HttpError(400, "目标目录无效");
   }
-  const target = await db.prepare("SELECT id, kind, name FROM entries WHERE id = ?1 AND deleted_at IS NULL").bind(id).first();
+  const target = await db.prepare(
+    "SELECT id, kind, name, mime, size, storage_mode FROM entries WHERE id = ?1 AND deleted_at IS NULL"
+  ).bind(id).first();
   if (!target) throw new HttpError(404, "项目不存在");
+  const parentChain = parent ? await getFolderChain(db, parent) : null;
+  if (parent && !parentChain.exists) {
+    throw new HttpError(409, "无法移动：目标目录已不存在");
+  }
+  if (parentChain?.inImageHost) {
+    if (target.kind === "file") {
+      if (!isAllowedInMediaHost(target) || Number(target.size) <= 0) {
+        throw new HttpError(400, "图床目录仅允许存放图片、音频或视频媒体文件");
+      }
+    } else if (target.kind === "folder") {
+      await assertSubtreeMediaOnly(db, id, "无法移动：该目录包含非媒体文件，图床目录仅允许存放图片、音频或视频");
+    }
+  }
   if (target.kind === "folder" && parent) {
-    const parentChain = await getFolderChain(db, parent);
-    if (!parentChain.exists) throw new HttpError(409, "无法移动：目标目录已不存在");
     if (parentChain.effectiveAllowlist !== null) {
       const { results: subtree } = await db.prepare(`WITH RECURSIVE sub(id, kind, referer_allowlist) AS (
           SELECT id, kind, referer_allowlist FROM entries WHERE id = ?1 AND deleted_at IS NULL
@@ -2070,6 +2554,9 @@ async function updateEntry(db, id, body, url) {
     if (body.allow_upload !== undefined && typeof body.allow_upload !== "boolean") {
       throw new HttpError(400, "无效的访客上传设置");
     }
+    if (body.image_host === true) {
+      await assertSubtreeMediaOnly(db, id, "该目录包含非媒体文件，请先移出或清理后再开启图床");
+    }
     const duration = body.duration;
     if (duration != null && !shareDurations.has(duration)) throw new HttpError(400, "无效的链接有效期");
     const expires = duration ? new Date(Date.now() + duration * 1000).toISOString() : null;
@@ -2117,6 +2604,9 @@ async function updateEntry(db, id, body, url) {
   }
   if (body?.image_host !== undefined) {
     if (typeof body.image_host !== "boolean") throw new HttpError(400, "无效的图床设置");
+    if (body.image_host) {
+      await assertSubtreeMediaOnly(db, id, "该目录包含非媒体文件，请先移出或清理后再开启图床");
+    }
     const [, { results: [folder] }] = await db.batch([
       bumpSyncSeqStmt(db),
       db.prepare(
@@ -2206,11 +2696,11 @@ async function updateEntry(db, id, body, url) {
     ).bind(id).first();
     if (!file) throw new HttpError(404, "文件不存在");
     if (isClientOnlyEntry(file)) throw new HttpError(403, "客户端大文件不支持图床直链");
-    const type = imageTypes.has(file.mime) ? file.mime : previewType(file);
-    if (!imageTypes.has(type)) throw new HttpError(400, "仅支持为图片文件重置图床短码");
+    const type = entryHostableMediaType(file);
+    if (!type) throw new HttpError(400, "仅支持为图片、音频或视频媒体文件重置图床短码");
     const chain = await getFolderChain(db, file.parent_id);
     if (!file.parent_id || !chain.exists || !chain.inImageHost) {
-      throw new HttpError(403, "仅图床目录内的图片支持重置图床短码");
+      throw new HttpError(403, "仅图床目录内的媒体文件支持重置图床短码");
     }
     const nextCode = newShareCode();
     await db.batch([
@@ -2228,6 +2718,16 @@ async function updateEntry(db, id, body, url) {
   }
   if (body?.name !== undefined) {
     const nextName = assertAllowedEntryName(body.name);
+    const targetRow = await db.prepare(
+      "SELECT id, parent_id, kind FROM entries WHERE id = ?1 AND deleted_at IS NULL"
+    ).bind(id).first();
+    if (!targetRow) throw new HttpError(404, "项目不存在");
+    if (targetRow.kind === "file" && targetRow.parent_id) {
+      const targetParent = await inspectTargetFolder(db, targetRow.parent_id);
+      if (targetParent.inImageHost && !isHostableMediaFileName(nextName)) {
+        throw new HttpError(400, "图床目录内的文件必须保持图片、音频或视频扩展名");
+      }
+    }
     const [, { meta }] = await db.batch([
       bumpSyncSeqStmt(db),
       db.prepare(
@@ -2724,7 +3224,14 @@ async function registerEntry(db, env, body, url, tokenRow = null) {
 
   const target = await inspectTargetFolder(db, parent);
   if (!target.exists) throw new HttpError(404, "目录已不存在");
-  const imageCode = storageMode === "direct" && size > 0 && target.inImageHost && imageTypes.has(mime)
+  if (target.inImageHost) {
+    const regCandidate = { kind: "file", name: baseName, mime, size, storage_mode: storageMode };
+    if (storageMode !== "direct" || size <= 0 || !isAllowedInMediaHost(regCandidate) || !isHostableMediaFileName(baseName)) {
+      throw new HttpError(400, "图床目录仅允许存放云端可直出的图片、音频或视频媒体文件");
+    }
+  }
+  const regMediaType = entryHostableMediaType({ kind: "file", name: baseName, mime });
+  const imageCode = storageMode === "direct" && size > 0 && target.inImageHost && regMediaType
     ? newShareCode()
     : null;
 
@@ -3114,9 +3621,19 @@ async function uploadImageBody(request, db, env, url, { rootFolderId = null, max
     const explicitName = url.searchParams.get("name") || (typeof part.name === "string" && part.name !== "blob" ? part.name : "");
     if (explicitName) assertAllowedEntryName(explicitName);
     await resolveImageUploadFolder(db, { rootFolderId, rawPath, allowCreate: true, dryRun: true });
-    const headerBytes = new Uint8Array(await part.slice(0, 64).arrayBuffer());
-    if (!detectImageMime([headerBytes])) {
-      throw new HttpError(400, "图床仅支持上传 JPG、PNG、GIF、WebP 或 AVIF 图片");
+    const sampleBytes = new Uint8Array(await part.slice(0, 512).arrayBuffer());
+    if (explicitName && !isHostableMediaFileName(explicitName)) {
+      throw new HttpError(400, "图床目录仅支持上传图片、音视频或配套字幕歌词文件");
+    }
+    const mpCompanionExt = String(explicitName ?? "").toLowerCase().match(/\.(lrc|srt|vtt|ass|ssa)$/)?.[1];
+    if (mpCompanionExt) {
+      const maxTrackBytes = mpCompanionExt === "lrc" ? maxCompanionLyricsBytes : maxCompanionSubtitleBytes;
+      if (part.size > maxTrackBytes) {
+        throw new HttpError(413, mpCompanionExt === "lrc" ? "歌词文件不能超过 1 MiB" : "字幕文件不能超过 8 MiB");
+      }
+    }
+    if (!detectHostableMediaMime([sampleBytes], explicitName, part.type)) {
+      throw new HttpError(400, "图床目录仅支持上传图片、音视频或配套字幕歌词文件");
     }
     const { folderId, createdFolders } = await resolveImageUploadFolder(db, { rootFolderId, rawPath, allowCreate: true });
     response = await saveTelegramFile(db, env, {
@@ -3130,7 +3647,9 @@ async function uploadImageBody(request, db, env, url, { rootFolderId = null, max
       tags,
       tokenRow,
       createdFolders,
-      origin: url.origin
+      origin: url.origin,
+      mediaMeta: decodeMediaMetaHeader(request),
+      mediaThumb: decodeMediaThumbHeader(request)
     });
   } else {
     precheckTokenDailyQuota(tokenRow, 0);
@@ -3377,8 +3896,14 @@ async function handle(request, env, ctx) {
       sameSecret,
       sha256Hex,
       imageTypes,
+      hostableMediaTypes,
       inlineMediaPrefix,
       detectImageMime,
+      detectHostableMediaMime,
+      isHostableMediaFileName,
+      entryHostableMediaType,
+      isAllowedInMediaHost,
+      assertSubtreeMediaOnly,
       telegram,
       getFolderChain,
       parseAllowlistColumn,
@@ -3404,8 +3929,11 @@ async function handle(request, env, ctx) {
     if (method === "POST") return imageHostApiUpload(request, env, url, imageApi[1] ?? null);
   }
   const directImg = pathname.match(directImagePath);
-  if (directImg && (method === "GET" || method === "HEAD")) {
-    return directImage(request, await database(env), env, ctx, directImg[1], url);
+  if (directImg) {
+    if (method === "OPTIONS") return new Response(null, { status: 204, headers: directMediaCorsPreflightHeaders });
+    if (method === "GET" || method === "HEAD") {
+      return directImage(request, await database(env), env, ctx, directImg[1], url);
+    }
   }
   const shortShare = pathname.match(shortSharePath);
   if (shortShare && (method === "GET" || method === "HEAD")) {

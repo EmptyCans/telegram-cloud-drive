@@ -370,6 +370,9 @@ func (d *driveFS) OpenFile(ctx context.Context, name string, flag int, _ os.File
 		if flag&os.O_EXCL != 0 && res.Exists {
 			return nil, os.ErrExist
 		}
+		if inImg, _ := d.store.IsInImageHost(ctx, res.ParentID); inImg {
+			return nil, os.ErrPermission
+		}
 		if d.media == nil {
 			return nil, errors.New("未启用 Telegram MTProto 引擎，当前本地 WebDAV 仅支持只读浏览")
 		}

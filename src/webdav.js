@@ -507,17 +507,30 @@ export async function handleWebDav(request, workerEnv, ctx, url, deps) {
     }
     deps.precheckTokenDailyQuota(auth.tokenRow, size);
 
+    const parentChain = target.parentId ? await deps.getFolderChain(db, target.parentId) : { exists: true, inImageHost: false };
+    if (!parentChain.exists) {
+      throw new deps.HttpError(409, "上级目录已不存在");
+    }
+    if (parentChain.inImageHost && !deps.isHostableMediaFileName(name)) {
+      throw new deps.HttpError(400, "图床目录仅允许存放图片、音频或视频媒体文件");
+    }
+
     let fileId = null;
     let messageId = null;
     let chatId = null;
     let mime = "application/octet-stream";
     if (size > 0) {
+      const reqMime = request.headers.get("Content-Type")?.split(";")[0]?.trim()?.toLowerCase() ?? "";
+      const detectedMime = parentChain.inImageHost
+        ? deps.detectHostableMediaMime(chunks, name, reqMime, size)
+        : deps.detectImageMime(chunks);
+      if (parentChain.inImageHost && !detectedMime) {
+        throw new deps.HttpError(400, "图床目录仅允许存放图片、音频或视频媒体文件");
+      }
       if (!/^-?\d+$/.test(workerEnv.TELEGRAM_STORAGE_CHAT_ID ?? "")) {
         throw new deps.HttpError(503, "文件服务暂不可用，请联系管理员");
       }
-      const detectedMime = deps.detectImageMime(chunks);
-      const reqMime = request.headers.get("Content-Type")?.split(";")[0]?.trim()?.toLowerCase() ?? "";
-      mime = detectedMime ?? (deps.imageTypes.has(reqMime) ? reqMime : "application/octet-stream");
+      mime = detectedMime ?? (deps.hostableMediaTypes.has(reqMime) ? reqMime : "application/octet-stream");
       const form = new FormData();
       form.set("chat_id", workerEnv.TELEGRAM_STORAGE_CHAT_ID);
       form.set("disable_content_type_detection", "true");
@@ -529,12 +542,7 @@ export async function handleWebDav(request, workerEnv, ctx, url, deps) {
       chatId = String(message.chat?.id ?? workerEnv.TELEGRAM_STORAGE_CHAT_ID);
     }
 
-    const parentChain = target.parentId ? await deps.getFolderChain(db, target.parentId) : { exists: true, inImageHost: false };
-    if (!parentChain.exists) {
-      if (messageId) await deps.telegram(workerEnv, "deleteMessage", new URLSearchParams({ chat_id: chatId, message_id: messageId })).catch(() => {});
-      throw new deps.HttpError(409, "上级目录已不存在");
-    }
-    const imageCode = size > 0 && parentChain.inImageHost && deps.imageTypes.has(mime) ? deps.newShareCode() : null;
+    const imageCode = size > 0 && parentChain.inImageHost && deps.hostableMediaTypes.has(mime) ? deps.newShareCode() : null;
 
     const folderConflict = await db.prepare(
       "SELECT id FROM entries WHERE parent_id IS ?1 AND name = ?2 AND kind = 'folder' AND deleted_at IS NULL LIMIT 1"
@@ -644,7 +652,22 @@ export async function handleWebDav(request, workerEnv, ctx, url, deps) {
       throw new deps.HttpError(412, "目标位置已存在同名项目");
     }
 
+    const destParentChain = destTarget.parentId ? await deps.getFolderChain(db, destTarget.parentId) : { exists: true, inImageHost: false };
+    if (!destParentChain.exists) {
+      throw new deps.HttpError(409, "目标上级目录不存在");
+    }
+
     if (method === "MOVE") {
+      if (destParentChain.inImageHost) {
+        if (target.entry.kind === "file") {
+          const movedCandidate = { ...target.entry, name: destTarget.name };
+          if (!deps.isAllowedInMediaHost(movedCandidate) || !deps.isHostableMediaFileName(destTarget.name) || Number(target.entry.size) <= 0) {
+            throw new deps.HttpError(409, "图床目录仅允许存放图片、音频或视频媒体文件");
+          }
+        } else if (target.entry.kind === "folder") {
+          await deps.assertSubtreeMediaOnly(db, target.entry.id, "图床目录仅允许存放图片、音频或视频媒体文件");
+        }
+      }
       if (target.entry.kind === "folder") {
         await checkMoveRefererCompatible(db, target.entry.id, destTarget.parentId, deps);
       }
@@ -737,7 +760,6 @@ export async function handleWebDav(request, workerEnv, ctx, url, deps) {
         ).bind(destTarget.parentId, destTarget.name).all()).results
       : [];
 
-    const destParentChain = destTarget.parentId ? await deps.getFolderChain(db, destTarget.parentId) : { inImageHost: false };
     const idMap = new Map();
     const imageHostMap = new Map();
     const stmts = [];
@@ -755,8 +777,14 @@ export async function handleWebDav(request, workerEnv, ctx, url, deps) {
         imageHostMap.set(src.id, parentInImageHost || Boolean(src.image_host));
       }
       const srcMode = src.storage_mode || "direct";
-      const copyImageType = deps.imageTypes.has(src.mime) ? src.mime : previewType(src);
-      const nextImageCode = src.kind === "file" && srcMode === "direct" && src.size > 0 && parentInImageHost && deps.imageTypes.has(copyImageType)
+      if (src.kind === "file" && parentInImageHost) {
+        const copyCandidate = { ...src, name: newName, storage_mode: srcMode };
+        if (!deps.isAllowedInMediaHost(copyCandidate) || !deps.isHostableMediaFileName(newName) || Number(src.size) <= 0) {
+          throw new deps.HttpError(409, "图床目录仅允许存放图片、音频或视频媒体文件");
+        }
+      }
+      const copyMediaType = deps.entryHostableMediaType({ ...src, name: newName });
+      const nextImageCode = src.kind === "file" && srcMode === "direct" && src.size > 0 && parentInImageHost && copyMediaType
         ? deps.newShareCode()
         : null;
       stmts.push(

@@ -1,5 +1,6 @@
 import { SELF, env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+import { encodeMediaMetaHeader } from "../public/media-meta.js";
 import {
   TEST_ADMIN_TOKEN,
   TEST_ORIGIN,
@@ -132,9 +133,9 @@ describe("Public Shares, Image Host Referer Guard & Streaming Edge Cases", () =>
     const subGet = await (await SELF.fetch(testUrl(`/api/inbox/${subCode}`))).json();
     expect(subGet.allowUpload).toBe(true);
 
-    const guestUp = await SELF.fetch(testUrl(`/api/inbox/${subCode}?name=homework.txt`), {
+    const guestUp = await SELF.fetch(testUrl(`/api/inbox/${subCode}?name=homework.png`), {
       method: "POST",
-      body: "guest-content"
+      body: TINY_PNG_BYTES
     });
     expect(guestUp.status).toBe(201);
 
@@ -727,5 +728,225 @@ describe("Public Shares, Image Host Referer Guard & Streaming Edge Cases", () =>
     expect(afterUpdateRes.status).toBe(206);
     expect(afterUpdateRes.headers.get("ETag")).not.toBe(etagV1);
     await afterUpdateRes.body?.cancel();
+  });
+
+  it("upgrades image-host folders to media-host (audio/video hotlinks + optional CDN edge cache) and strictly rejects non-media entries", async () => {
+    const mediaDir = await seedFolder(env.DB, { name: "MediaWall", imageHost: true });
+    const normalDir = await seedFolder(env.DB, { name: "DocsMixed", imageHost: false });
+
+    // Build valid MP4 (ftypisom) and MP3 (ID3v2) binary payloads
+    const mp4Bytes = new Uint8Array([
+      0x00, 0x00, 0x00, 0x18,
+      0x66, 0x74, 0x79, 0x70, // "ftyp"
+      0x69, 0x73, 0x6f, 0x6d, // "isom"
+      0x00, 0x00, 0x02, 0x00,
+      0x69, 0x73, 0x6f, 0x6d,
+      0x6d, 0x70, 0x34, 0x32,
+      ...new TextEncoder().encode("0123456789ABCDEF-MP4-MEDIA-PAYLOAD")
+    ]);
+    const mp3Bytes = new Uint8Array([
+      0x49, 0x44, 0x33, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // ID3v2.4 header
+      ...new TextEncoder().encode("AUDIO-PAYLOAD-BYTES-FOR-RANGE-TEST")
+    ]);
+
+    // 1. Uploading MP4 (with X-Media-Meta & X-Media-Thumb) via /api/upload and MP3 via /api/image into media-host succeeds
+    const encodedMeta = encodeMediaMetaHeader({ duration: 125.4, width: 1920, height: 1080, codec: "H.264" });
+    const fakeJpeg = new Uint8Array(64);
+    fakeJpeg[0] = 0xff;
+    fakeJpeg[1] = 0xd8;
+    fakeJpeg[2] = 0xff;
+    fakeJpeg[3] = 0xe0;
+    fakeJpeg[62] = 0xff;
+    fakeJpeg[63] = 0xd9;
+    const thumbB64 = btoa(String.fromCharCode(...fakeJpeg));
+    const upVidRes = await SELF.fetch(testUrl(`/api/upload?parent=${mediaDir.id}&name=demo.mp4`), {
+      method: "POST",
+      headers: adminHeaders({
+        "Content-Type": "video/mp4",
+        "X-Media-Meta": encodedMeta,
+        "X-Media-Thumb": thumbB64
+      }),
+      body: mp4Bytes
+    });
+    expect(upVidRes.status).toBe(201);
+    const vidPayload = await upVidRes.json();
+    expect(vidPayload.image_code).toMatch(/^[A-Za-z0-9_-]{12}$/);
+    expect(vidPayload.url).toContain(`/i/${vidPayload.image_code}.mp4`);
+    expect(vidPayload.html).toContain("<video controls");
+    expect(vidPayload.markdown).toContain("<video controls");
+
+    // Verify CORS OPTIONS preflight for cross-origin JS Range players & embedded lyrics head-slice probes
+    const preflightRes = await SELF.fetch(testUrl(`/i/${vidPayload.image_code}.mp4`), {
+      method: "OPTIONS"
+    });
+    expect(preflightRes.status).toBe(204);
+    expect(preflightRes.headers.get("Access-Control-Allow-Origin")).toBe("*");
+    expect(preflightRes.headers.get("Access-Control-Allow-Headers")).toContain("Range");
+    expect(preflightRes.headers.get("Access-Control-Expose-Headers")).toContain("Content-Range");
+    expect(preflightRes.headers.get("Access-Control-Expose-Headers")).toContain("X-Media-Meta");
+
+    const mp3Form = new FormData();
+    mp3Form.set("file", new Blob([mp3Bytes], { type: "audio/mpeg" }), "bgm.mp3");
+    const upAudRes = await SELF.fetch(testUrl(`/api/image/${mediaDir.id}`), {
+      method: "POST",
+      headers: adminHeaders(),
+      body: mp3Form
+    });
+    expect(upAudRes.status).toBe(201);
+    const audPayload = await upAudRes.json();
+    expect(audPayload.url).toContain(`/i/${audPayload.image_code}.mp3`);
+    expect(audPayload.html).toContain("<audio controls");
+
+    // Companion subtitle (.vtt) and lyrics (.lrc) sidecar files are accepted in media-host folders, while disguised HTML/binary is blocked
+    const upVttRes = await SELF.fetch(testUrl(`/api/upload?parent=${mediaDir.id}&name=demo.zh.vtt`), {
+      method: "POST",
+      headers: adminHeaders({ "Content-Type": "text/vtt" }),
+      body: "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\n流式视频外挂字幕测试\n"
+    });
+    expect(upVttRes.status).toBe(201);
+    const vttPayload = await upVttRes.json();
+    expect(vttPayload.html).toContain('<track kind="subtitles"');
+    const vttDirect = await SELF.fetch(testUrl(`/i/${vttPayload.image_code}.vtt`));
+    expect(vttDirect.status).toBe(200);
+    expect(vttDirect.headers.get("Content-Type")).toBe("text/vtt; charset=utf-8");
+    expect(await readResponseText(vttDirect)).toContain("流式视频外挂字幕测试");
+
+    const upLrcRes = await SELF.fetch(testUrl(`/api/upload?parent=${mediaDir.id}&name=bgm.lrc`), {
+      method: "POST",
+      headers: adminHeaders({ "Content-Type": "text/plain" }),
+      body: "[ti:BGM]\n[00:01.00]第一句同步歌词\n"
+    });
+    expect(upLrcRes.status).toBe(201);
+
+    const fakeHtmlSrt = await SELF.fetch(testUrl(`/api/upload?parent=${mediaDir.id}&name=xss.srt`), {
+      method: "POST",
+      headers: adminHeaders({ "Content-Type": "text/plain" }),
+      body: "<!doctype html><html><script>alert(1)</script></html>"
+    });
+    expect(fakeHtmlSrt.status).toBe(400);
+
+    // 2. By default (mediaEdgeCache = false), audio/video /i/ streams bypass Cloudflare edge cache (X-Edge-Cache: BYPASS) and expose X-Media-Meta & ?thumb=1
+    const vidThumbRes = await SELF.fetch(testUrl(`/i/${vidPayload.image_code}.mp4?thumb=1`));
+    expect(vidThumbRes.status).toBe(200);
+    expect(vidThumbRes.headers.get("Content-Type")).toBe("image/jpeg");
+    await vidThumbRes.body?.cancel();
+
+    const vidRangeBypass = await SELF.fetch(testUrl(`/i/${vidPayload.image_code}.mp4`), {
+      headers: { Range: "bytes=0-15" }
+    });
+    expect(vidRangeBypass.status).toBe(206);
+    expect(vidRangeBypass.headers.get("Content-Type")).toBe("video/mp4");
+    expect(vidRangeBypass.headers.get("X-Edge-Cache")).toBe("BYPASS");
+    expect(vidRangeBypass.headers.get("X-Media-Meta")).toBeTruthy();
+    expect(vidRangeBypass.headers.get("Access-Control-Expose-Headers")).toContain("Content-Range");
+    expect(vidRangeBypass.headers.get("Cache-Control")).toBe("private, max-age=1800");
+    expect((await vidRangeBypass.arrayBuffer()).byteLength).toBe(16);
+
+    // 3. Enabling mediaEdgeCache = true via PUT /api/config activates edge caching + Range slicing on /i/ audio/video
+    const enableCdnRes = await SELF.fetch(testUrl("/api/config"), {
+      method: "PUT",
+      headers: adminHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ title: "云盘", description: "", maxUploadMiB: 20, mediaEdgeCache: true })
+    });
+    expect(enableCdnRes.status).toBe(200);
+    expect((await enableCdnRes.json()).mediaEdgeCache).toBe(true);
+
+    // First full-range stream (Range: bytes=0-) misses edge cache and populates caches.default via zero-copy tee
+    const firstStream = await SELF.fetch(testUrl(`/i/${audPayload.image_code}.mp3`), {
+      headers: { Range: "bytes=0-" }
+    });
+    expect(firstStream.status).toBe(206);
+    expect(firstStream.headers.get("X-Edge-Cache")).toBe("MISS");
+    expect(firstStream.headers.get("Cache-Control")).toBe("public, max-age=604800");
+    expect((await firstStream.arrayBuffer()).byteLength).toBe(mp3Bytes.byteLength);
+    await new Promise((r) => setTimeout(r, 25));
+
+    // Subsequent Range seek hits Cloudflare edge cache directly without contacting Telegram!
+    const tgReqCountBeforeHit = telegramMock.requests.length;
+    const seekHit = await SELF.fetch(testUrl(`/i/${audPayload.image_code}.mp3`), {
+      headers: { Range: "bytes=10-22" }
+    });
+    expect(seekHit.status).toBe(206);
+    expect(seekHit.headers.get("X-Edge-Cache")).toBe("HIT");
+    expect(seekHit.headers.get("Content-Range")).toBe(`bytes 10-22/${mp3Bytes.byteLength}`);
+    expect(await readResponseText(seekHit)).toBe("AUDIO-PAYLOAD");
+    expect(telegramMock.requests.length).toBe(tgReqCountBeforeHit);
+
+    // Resetting short code also works for audio/video entries
+    const resetAudRes = await SELF.fetch(testUrl(`/api/entries/${audPayload.id}`), {
+      method: "PATCH",
+      headers: adminHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ reset_image_code: true })
+    });
+    expect(resetAudRes.status).toBe(200);
+
+    // 4. Non-media purity enforcement across upload, rename, move, register, and enabling image_host
+    // 4a. Uploading .txt or disguised non-media file into mediaDir via /api/upload -> 400
+    const txtInMedia = await SELF.fetch(testUrl(`/api/upload?parent=${mediaDir.id}&name=note.txt`), {
+      method: "POST",
+      headers: adminHeaders({ "Content-Type": "text/plain" }),
+      body: "plain text note not allowed in media wall"
+    });
+    expect(txtInMedia.status).toBe(400);
+
+    const fakeMp3TxtExt = await SELF.fetch(testUrl(`/api/upload?parent=${mediaDir.id}&name=sneaky.txt`), {
+      method: "POST",
+      headers: adminHeaders({ "Content-Type": "audio/mpeg" }),
+      body: mp3Bytes
+    });
+    expect(fakeMp3TxtExt.status).toBe(400);
+
+    // 4b. Renaming a media file inside mediaDir to a non-media extension (.txt) -> 400
+    const badRename = await SELF.fetch(testUrl(`/api/entries/${vidPayload.id}`), {
+      method: "PATCH",
+      headers: adminHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ name: "demo.txt" })
+    });
+    expect(badRename.status).toBe(400);
+
+    // 4c. Moving a non-media file or a folder containing non-media files into mediaDir -> 400 / 409
+    const docFile = await seedFile(env.DB, {
+      parentId: normalDir.id,
+      name: "report.pdf",
+      mime: "application/pdf",
+      content: "%PDF-1.7-fake"
+    });
+    const moveDocIntoMedia = await SELF.fetch(testUrl(`/api/entries/${docFile.id}`), {
+      method: "PATCH",
+      headers: adminHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ parent: mediaDir.id })
+    });
+    expect(moveDocIntoMedia.status).toBe(400);
+
+    const moveMixedDirIntoMedia = await SELF.fetch(testUrl(`/api/entries/${normalDir.id}`), {
+      method: "PATCH",
+      headers: adminHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ parent: mediaDir.id })
+    });
+    expect(moveMixedDirIntoMedia.status).toBe(409);
+
+    // 4d. Enabling image_host on a folder that already contains non-media files -> 409
+    const enableOnMixed = await SELF.fetch(testUrl(`/api/entries/${normalDir.id}`), {
+      method: "PATCH",
+      headers: adminHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ image_host: true })
+    });
+    expect(enableOnMixed.status).toBe(409);
+
+    // 4e. Registering an mtproto or non-media entry into mediaDir -> 400
+    const regMtprotoInMedia = await SELF.fetch(testUrl("/api/entries/register"), {
+      method: "POST",
+      headers: adminHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        parent: mediaDir.id,
+        name: "big.mp4",
+        mime: "video/mp4",
+        size: 50 * 1024 * 1024,
+        storage_mode: "mtproto",
+        telegram_chat_id: "-1001234567890",
+        telegram_message_id: "999"
+      })
+    });
+    expect(regMtprotoInMedia.status).toBe(400);
   });
 });

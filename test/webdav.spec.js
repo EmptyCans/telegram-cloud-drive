@@ -146,6 +146,42 @@ describe("WebDAV Protocol Compliance, Tree Guards & Concurrency", () => {
       "SELECT image_code FROM entries WHERE name = 'logo-hosted.png' AND deleted_at IS NULL"
     ).first();
     expect(copiedRow.image_code).toMatch(/^[A-Za-z0-9_-]{12}$/);
+
+    // WebDAV PUT/MOVE/COPY of non-media files into an image_host folder must be rejected, while audio/video succeeds
+    const putTxtInGallery = await SELF.fetch(testUrl("/dav/Gallery/readme.txt"), {
+      method: "PUT",
+      headers: davAdmin({ "Content-Type": "text/plain" }),
+      body: "not media"
+    });
+    expect(putTxtInGallery.status).toBe(400);
+
+    const copyTxtInGallery = await SELF.fetch(testUrl("/dav/a.txt"), {
+      method: "COPY",
+      headers: davAdmin({ Destination: testUrl("/dav/Gallery/a.txt") })
+    });
+    expect(copyTxtInGallery.status).toBe(409);
+
+    const moveTxtInGallery = await SELF.fetch(testUrl("/dav/a.txt"), {
+      method: "MOVE",
+      headers: davAdmin({ Destination: testUrl("/dav/Gallery/a.txt") })
+    });
+    expect(moveTxtInGallery.status).toBe(409);
+
+    const wavBytes = new Uint8Array([
+      0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00,
+      0x57, 0x41, 0x56, 0x45, 0x66, 0x6d, 0x74, 0x20
+    ]);
+    const putWavInGallery = await SELF.fetch(testUrl("/dav/Gallery/chime.wav"), {
+      method: "PUT",
+      headers: davAdmin({ "Content-Type": "audio/wav" }),
+      body: wavBytes
+    });
+    expect(putWavInGallery.status).toBe(201);
+    const wavRow = await env.DB.prepare(
+      "SELECT mime, image_code FROM entries WHERE name = 'chime.wav' AND deleted_at IS NULL"
+    ).first();
+    expect(wavRow.mime).toBe("audio/wav");
+    expect(wavRow.image_code).toMatch(/^[A-Za-z0-9_-]{12}$/);
   });
 
   it("returns identical ETag between PROPFIND and HEAD/GET for media files and `!` filenames", async () => {

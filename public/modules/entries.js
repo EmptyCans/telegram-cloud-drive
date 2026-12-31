@@ -247,9 +247,13 @@ export function initEntriesModule(ctx) {
     const activeId = currentFolder();
     const toggle = $("toggle-image-host");
     const configToggle = $("admin-image-config-toggle");
+    const fileInput = $("file-input");
+    const noteTile = document.querySelector('#admin-add-menu [data-add-kind="note"]');
     if (!activeId) {
       toggle.hidden = true;
       configToggle.hidden = true;
+      if (fileInput) fileInput.accept = "";
+      if (noteTile) noteTile.hidden = false;
       setImageConfigOpen(false);
       return;
     }
@@ -257,6 +261,8 @@ export function initEntriesModule(ctx) {
     const direct = Boolean(folder?.image_host);
     const inherited = !direct && isImageHostFolder(folder?.parent_id);
     const enabled = direct || inherited;
+    if (fileInput) fileInput.accept = enabled ? "image/*,audio/*,video/*,.lrc,.srt,.vtt,.ass,.ssa" : "";
+    if (noteTile) noteTile.hidden = enabled;
     toggle.hidden = false;
     toggle.disabled = inherited;
     toggle.setAttribute("aria-pressed", String(enabled));
@@ -452,7 +458,7 @@ export function initEntriesModule(ctx) {
       }
     }
     if (directUrl) {
-      const links = formatImageLinks(directUrl, item.name);
+      const links = formatImageLinks(directUrl, item.name, item.mime || type);
       imageGroup.push(
         localizedButton("复制直链", () => copyLinkText(directUrl, (msg) => notice(msg))),
         localizedButton("复制 Markdown", () => copyLinkText(links.markdown, (msg) => notice(msg), "已复制 Markdown 外链")),
@@ -536,7 +542,7 @@ export function initEntriesModule(ctx) {
       uploadDirBtn.disabled = state.uploading;
       addGroup.push(uploadDirBtn);
     }
-    if (!fromTree || (!currentFolder() && !$("file-view").hidden)) {
+    if ((!fromTree || (!currentFolder() && !$("file-view").hidden)) && !isImageHostFolder(targetParent)) {
       const noteBtn = localizedButton("文本便签", () => commands.openNoteDialog());
       noteBtn.disabled = state.uploading;
       addGroup.push(noteBtn);
@@ -1568,7 +1574,7 @@ export function initEntriesModule(ctx) {
       }
       if (directUrl) {
         menu.append(localizedButton("下载", () => download(item)));
-        const links = formatImageLinks(directUrl, item.name);
+        const links = formatImageLinks(directUrl, item.name, item.mime || type);
         menu.append(
           localizedButton("复制 Markdown", () => copyLinkText(links.markdown, (msg) => notice(msg), "已复制 Markdown 外链")),
           localizedButton("复制 HTML", () => copyLinkText(links.html, (msg) => notice(msg), "已复制 HTML 外链")),
@@ -1789,8 +1795,11 @@ export function initEntriesModule(ctx) {
         const uploadBtn = localizedButton("上传文件", () => commands.pickUpload("files"));
         uploadBtn.className = "primary";
         const mkdirBtn = localizedButton("新建文件夹", () => $("new-folder").click());
-        const noteBtn = localizedButton("文本便签", () => commands.openNoteDialog());
-        emptyActions.append(uploadBtn, mkdirBtn, noteBtn);
+        emptyActions.append(uploadBtn, mkdirBtn);
+        if (!isImageHostFolder(currentFolder())) {
+          const noteBtn = localizedButton("文本便签", () => commands.openNoteDialog());
+          emptyActions.append(noteBtn);
+        }
       }
     }
     currentFolderHasMore = Boolean(result.hasMore);
@@ -1897,7 +1906,7 @@ export function initEntriesModule(ctx) {
     const mds = [...state.selectedBatchMap.values()]
       .map((item) => {
         const url = entryDirectImageUrl(item);
-        return url ? formatImageLinks(url, item.name).markdown : null;
+        return url ? formatImageLinks(url, item.name, item.mime || previewType(item)).markdown : null;
       })
       .filter(Boolean);
     if (!mds.length) return;
