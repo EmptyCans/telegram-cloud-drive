@@ -949,6 +949,22 @@ const messages = new Map([
   ["歌词提前 0.5 秒",["Advance lyrics by 0.5s","가사 0.5초 앞당기기","歌詞を 0.5 秒早める"]],
   ["重置歌词时间偏移",["Reset lyrics timing offset","가사 싱크 오프셋 초기화","歌詞タイミング補正をリセット"]],
   ["暂无可展示的歌词内容",["No lyrics available to display.","표시할 가사가 없습니다.","表示できる歌詞がありません。"]],
+  ["字幕（C）",["Subtitles (C)","자막 (C)","字幕（C）"]],
+  ["关闭字幕",["Off","자막 끄기","字幕オフ"]],
+  ["默认字幕",["Default","기본 자막","デフォルト字幕"]],
+  ["本地字幕",["Local","로컬 자막","ローカル字幕"]],
+  ["加载本地字幕…",["Load local subtitles…","로컬 자막 불러오기…","ローカル字幕を読み込む…"]],
+  ["字幕字号",["Size","크기","文字サイズ"]],
+  ["小",["S","작게","小"]],
+  ["标准",["M","보통","標準"]],
+  ["大",["L","크게","大"]],
+  ["字幕底衬",["Backdrop","배경","背景スタイル"]],
+  ["描边",["Outline","외곽선","縁取り"]],
+  ["暗底",["Box","반투명 배경","背景ボックス"]],
+  ["时间偏移",["Sync","싱크","タイミング"]],
+  ["重置字幕时间偏移",["Reset subtitle timing offset","자막 싱크 오프셋 초기화","字幕タイミング補正をリセット"]],
+  ["同目录未检测到外挂字幕；若视频含内封或特效字幕，建议点击右侧「用系统应用打开」。",["No sidecar subtitles found in this folder. For embedded or styled ASS/PGS subtitles, use 'Open in system app'.","같은 폴더에 외부 자막이 없습니다. 내장 자막이나 특수효과 자막은 우측의 '시스템 앱으로 열기'를 권장합니다.","同じフォルダに外部字幕が見つかりません。内蔵字幕や特殊効果字幕は右側の「システムアプリで開く」をご利用ください。"]],
+  ["同目录未检测到外挂字幕，可加载本地 .srt / .vtt / .ass 字幕试看。",["No sidecar subtitles found in this folder. You can load a local .srt / .vtt / .ass file.","같은 폴더에 외부 자막이 없습니다. 로컬 .srt / .vtt / .ass 자막을 불러올 수 있습니다.","同じフォルダに外部字幕が見つかりません。ローカルの .srt / .vtt / .ass 字幕を読み込めます。"]],
 ]);
 
 function preferredLanguage() {

@@ -9,7 +9,8 @@ import {
   inferCoverMediaType
 } from "../media-meta.js";
 import { fileIcon } from "../file-icons.js";
-import { localizeValue, translate } from "../drive-i18n.js";
+import { language, localizeValue, translate } from "../drive-i18n.js";
+import { matchSidecarTracks, splitFileStem } from "../media-tracks.js";
 import {
   bindListActionsSync,
   createScrollLineBox,
@@ -72,6 +73,7 @@ export function initEntriesModule(ctx) {
 
   bindFilterDrawer($("admin-filter-toggle"), $("admin-toolbar-filters"));
   let batchScopeFolderId = null;
+  let currentFolderHasMore = false;
   const searchForm = $("search");
   let searchTimer;
 
@@ -825,6 +827,7 @@ export function initEntriesModule(ctx) {
       const url = new URL("/html-preview", location.origin);
       url.searchParams.set("id", item.id);
       url.searchParams.set("local", "1");
+      if (item.parent_id) url.searchParams.set("p", item.parent_id);
       if (ver !== "") url.searchParams.set("v", String(ver));
       if (mm) url.searchParams.set("mm", mm);
       return url.href;
@@ -837,6 +840,7 @@ export function initEntriesModule(ctx) {
     }
     const url = new URL("/html-preview", location.origin);
     url.searchParams.set("id", item.id);
+    if (item.parent_id) url.searchParams.set("p", item.parent_id);
     if (mm) url.searchParams.set("mm", mm);
     if (!state.token) {
       const type = previewType(item);
@@ -853,12 +857,50 @@ export function initEntriesModule(ctx) {
     return url.href;
   }
 
+  async function resolveAdminSidecars(item, signal) {
+    const type = previewType(item);
+    const kind = type?.startsWith("video/") ? "video" : (type?.startsWith("audio/") ? "audio" : "");
+    if (!kind) return [];
+    const targetParent = item.parent_id ?? "";
+    const fullFolderInMemory =
+      targetParent === currentFolder() &&
+      state.page === 0 &&
+      !currentFolderHasMore &&
+      !state.query &&
+      !state.tag &&
+      !state.fileType &&
+      !state.isRecursiveResults;
+
+    let candidates = state.visibleEntries;
+    if (!fullFolderInMemory) {
+      const { stem } = splitFileStem(item.name);
+      if (!stem) return [];
+      const params = new URLSearchParams({
+        parent: targetParent,
+        q: stem,
+        sort: "name",
+        offset: "0"
+      });
+      const res = await api("/api/entries?" + params.toString(), { signal });
+      candidates = res?.entries || [];
+    }
+
+    const usable = candidates.filter((cand) => !isWebRestricted(cand));
+    return matchSidecarTracks(item.name, kind, usable, {
+      mediaId: item.id,
+      preferredLang: language,
+      buildUrl: (cand) => itemPath(cand) + "/download"
+    }).map((t) => ({ ...t, credentials: "same-origin" }));
+  }
+
   const preview = createMediaPreview($("preview-dialog"), {
     load: (item, type, signal) => api(itemPath(item) + (type.startsWith("image/") ? "/preview" : "/download"), { signal }, "blob"),
     download,
     address: previewAddress,
     openTab: (item) => commands.openPreviewTab(item),
     openClient: (item) => commands.openInLocalClient(item),
+    resolveSidecars: resolveAdminSidecars,
+    allowLocalTrackLoad: true,
     isLocalMode: () => state.isLocalClient,
     isDesktopApp: () => state.isDesktopApp,
     translate
@@ -1465,6 +1507,7 @@ export function initEntriesModule(ctx) {
         emptyActions.append(uploadBtn, mkdirBtn, noteBtn);
       }
     }
+    currentFolderHasMore = Boolean(result.hasMore);
     $("pagination").hidden = !state.page && !result.hasMore;
     $("previous").disabled = state.page === 0;
     $("next").disabled = !result.hasMore;

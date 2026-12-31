@@ -11,7 +11,8 @@ import {
 } from "./media-meta.js";
 import { fileIcon } from "./file-icons.js";
 import { bindListActionsSync, createScrollLineBox, entryExtension, formatEntryDate, formatEntryKind, formatEntrySize, populateDisplayName } from "./entry-format.js";
-import { clearLocalizedValue, localizeDrive, localizeValue, translate } from "./drive-i18n.js";
+import { clearLocalizedValue, language, localizeDrive, localizeValue, translate } from "./drive-i18n.js";
+import { matchSidecarTracks, splitFileStem } from "./media-tracks.js";
 import { mountDiagnosticsConsole } from "./diagnostics.js";
 import { bindViewSwitch } from "./view-switch.js";
 import { createUploadFeedback, droppedItems, pastedFiles, selectedDirectoryItems, uploadDirectories, uploadFile } from "./uploads.js";
@@ -83,6 +84,7 @@ let navigating = false;
 let loadingMore = false;
 let searchTimer;
 let treeSnapshot;
+let folderCodeById = new Map();
 let uploadAbort = null;
 
 const setSidebarOpen = bindSidebarTreeToggle({
@@ -223,6 +225,37 @@ function openInLocalClient(item) {
   toasts.show(translate("正在唤起本地客户端… 若未弹出，请先启动一次桌面客户端以注册 tcd:// 协议。"), { level: "info" });
 }
 
+async function resolveInboxSidecars(item, signal) {
+  const type = previewType(item);
+  const kind = type?.startsWith("video/") ? "video" : (type?.startsWith("audio/") ? "audio" : "");
+  if (!kind) return [];
+
+  const sameLoadedFolder =
+    (!item.parent_id || !currentFolderId || item.parent_id === currentFolderId) &&
+    page === 0 &&
+    !hasMore &&
+    !query &&
+    !fileType &&
+    !isRecursiveResults;
+
+  let candidates = visibleEntries;
+  if (!sameLoadedFolder) {
+    const { stem } = splitFileStem(item.name);
+    if (!stem) return [];
+    const targetCode = (item.parent_id && folderCodeById.get(item.parent_id)) || folderCode;
+    const resp = await request(folderQuery({ q: stem, sort: "name", offset: "0" }, targetCode), { signal });
+    const data = await resp.json().catch(() => null);
+    candidates = data?.entries || [];
+  }
+
+  const usable = candidates.filter((cand) => cand && cand.folder_file_code && !isClientOnlyFile(cand));
+  return matchSidecarTracks(item.name, kind, usable, {
+    mediaId: item.id,
+    preferredLang: language,
+    buildUrl: (cand) => fileAddress(cand)
+  }).map((t) => ({ ...t, credentials: "omit" }));
+}
+
 const preview = createMediaPreview($("inbox-preview"), {
   load: async (item, _type, signal) => (await request(fileAddress(item), { signal })).blob(),
   download: downloadFile,
@@ -236,6 +269,8 @@ const preview = createMediaPreview($("inbox-preview"), {
   },
   openTab: item => window.open(previewAddress(item), "_blank", "noopener,noreferrer"),
   openClient: openInLocalClient,
+  resolveSidecars: resolveInboxSidecars,
+  allowLocalTrackLoad: false,
   translate
 });
 
@@ -717,6 +752,11 @@ async function loadFolder(target = folderCode, offsetPage = 0, historyMode, filt
   mkdir.hidden = readOnly;
   $("inbox-entries").classList.toggle("is-image-host", isImageHost);
   if (data.folders) {
+    folderCodeById = new Map(
+      data.folders
+        .filter((f) => f?.id && f?.folder_code)
+        .map((f) => [f.id, f.folder_code])
+    );
     renderBreadcrumbs(data);
     renderFolderTree(data);
   }

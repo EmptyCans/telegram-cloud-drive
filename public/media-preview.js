@@ -24,7 +24,18 @@ function writeStorage(key, value) {
   try { localStorage.setItem(key, value); } catch {}
 }
 
-export function createMediaPreview(dialog, { load, download, address, openTab, openClient = null, translate, isLocalMode = () => false, isDesktopApp = () => false }) {
+export function createMediaPreview(dialog, {
+  load,
+  download,
+  address,
+  openTab,
+  openClient = null,
+  resolveSidecars = null,
+  allowLocalTrackLoad = false,
+  translate,
+  isLocalMode = () => false,
+  isDesktopApp = () => false
+}) {
   const stage = dialog.querySelector(".media-stage");
   const title = dialog.querySelector("h2");
   const headingWrap = dialog.querySelector(".media-heading");
@@ -52,6 +63,7 @@ export function createMediaPreview(dialog, { load, download, address, openTab, o
   let request;
   let url;
   let activeCleanup = null;
+  let activeSidecarsPromise = null;
   let loadTimer = 0;
   let hintHideTimer = 0;
   let keyPulseTimer = 0;
@@ -118,6 +130,7 @@ export function createMediaPreview(dialog, { load, download, address, openTab, o
     clearTimeout(loadTimer);
     loadTimer = 0;
     request?.abort();
+    activeSidecarsPromise = null;
     if (activeCleanup) {
       activeCleanup();
       activeCleanup = null;
@@ -234,10 +247,30 @@ export function createMediaPreview(dialog, { load, download, address, openTab, o
     }
     try {
       if (isDocumentPreview(type) || /^(audio|video)\//.test(type)) {
+        const isRichMedia = /^(audio|video)\//.test(type);
+        const sidecarsPromise = (isRichMedia && typeof resolveSidecars === "function")
+          ? Promise.resolve().then(() => resolveSidecars(item, controller.signal)).catch(() => [])
+          : (isRichMedia && allowLocalTrackLoad ? Promise.resolve([]) : null);
+        activeSidecarsPromise = sidecarsPromise;
+
         const frame = document.createElement("iframe");
         frame.title = item.name;
         frame.allow = "fullscreen; picture-in-picture";
         frame.allowFullscreen = true;
+        const postSidecarsToFrame = () => {
+          if (!sidecarsPromise || controller.signal.aborted) return;
+          void sidecarsPromise.then((tracks) => {
+            if (controller.signal.aborted || !frame.isConnected) return;
+            try {
+              frame.contentWindow?.postMessage({
+                type: "tcd-preview-sidecars",
+                id: item.id || "",
+                tracks: Array.isArray(tracks) ? tracks : [],
+                allowLocalLoad: Boolean(allowLocalTrackLoad)
+              }, location.origin);
+            } catch {}
+          });
+        };
         const onFrameFail = () => {
           if (controller.signal.aborted) return;
           clearTimeout(loadTimer);
@@ -251,6 +284,7 @@ export function createMediaPreview(dialog, { load, download, address, openTab, o
           if (controller.signal.aborted) return;
           clearLocalizedValue(status);
           status.textContent = "";
+          postSidecarsToFrame();
         });
         frame.addEventListener("error", onFrameFail);
         frame.src = address(item);
@@ -396,6 +430,24 @@ export function createMediaPreview(dialog, { load, download, address, openTab, o
     if (!dialog.open || event.origin !== location.origin) return;
     const activeFrame = content.querySelector("iframe");
     if (!activeFrame || event.source !== activeFrame.contentWindow) return;
+    if (event.data?.type === "tcd-preview-ready") {
+      const current = items[index]?.item;
+      if (current && activeSidecarsPromise) {
+        const expectedReq = request;
+        void activeSidecarsPromise.then((tracks) => {
+          if (request !== expectedReq || !activeFrame.isConnected) return;
+          try {
+            activeFrame.contentWindow?.postMessage({
+              type: "tcd-preview-sidecars",
+              id: current.id || "",
+              tracks: Array.isArray(tracks) ? tracks : [],
+              allowLocalLoad: Boolean(allowLocalTrackLoad)
+            }, location.origin);
+          } catch {}
+        });
+      }
+      return;
+    }
     if (event.data?.type === "tcd-preview-meta") {
       const current = items[index]?.item;
       if (current && (!event.data.id || event.data.id === current.id)) {

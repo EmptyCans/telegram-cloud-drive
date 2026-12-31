@@ -12,9 +12,12 @@ import {
 import { thumbHashToDataURL } from "./media-meta.js";
 import {
   MAX_LYRICS_BYTES,
+  MAX_SUBTITLE_BYTES,
   extractEmbeddedAudioLyrics,
   findActiveLyricIndex,
-  parseLyrics
+  findActiveSubtitleCues,
+  parseLyrics,
+  parseSubtitles
 } from "./media-tracks.js";
 
 const VOLUME_STORAGE_KEY = "tcd-media-volume";
@@ -22,6 +25,8 @@ const MUTED_STORAGE_KEY = "tcd-media-muted";
 const PROGRESS_STORAGE_KEY = "tcd-media-progress-v1";
 const LYRICS_OPEN_STORAGE_KEY = "tcd-lyrics-open";
 const TRACK_OFFSET_STORAGE_KEY = "tcd-track-offset-v1";
+const SUB_SCALE_STORAGE_KEY = "tcd-sub-scale";
+const SUB_BG_STORAGE_KEY = "tcd-sub-bg";
 const PROGRESS_MAX_ITEMS = 200;
 const PROGRESS_MIN_DURATION_SEC = 15;
 const PROGRESS_MIN_POSITION_SEC = 3;
@@ -139,6 +144,34 @@ function readLyricsOpenPref() {
 function saveLyricsOpenPref(open) {
   try {
     localStorage.setItem(LYRICS_OPEN_STORAGE_KEY, open ? "1" : "0");
+  } catch {}
+}
+
+function readSubScalePref() {
+  try {
+    const raw = localStorage.getItem(SUB_SCALE_STORAGE_KEY);
+    if (raw === "sm" || raw === "md" || raw === "lg") return raw;
+  } catch {}
+  return "md";
+}
+
+function saveSubScalePref(val) {
+  try {
+    localStorage.setItem(SUB_SCALE_STORAGE_KEY, val);
+  } catch {}
+}
+
+function readSubBgPref() {
+  try {
+    const raw = localStorage.getItem(SUB_BG_STORAGE_KEY);
+    if (raw === "outline" || raw === "box") return raw;
+  } catch {}
+  return "outline";
+}
+
+function saveSubBgPref(val) {
+  try {
+    localStorage.setItem(SUB_BG_STORAGE_KEY, val);
   } catch {}
 }
 
@@ -1342,6 +1375,8 @@ export function createVideoPlayer(src, {
   spriteUrl = "",
   authHeaders = null,
   publicAccess = false,
+  allowLocalTrackLoad = false,
+  initialSidecarTracks = [],
   translate = (s) => s,
   embedded = false,
   onMetadata = null,
@@ -1628,8 +1663,174 @@ export function createVideoPlayer(src, {
     speedBtn.setAttribute("aria-expanded", "false");
   }
 
+  // Custom DOM Subtitle Overlay (9-grid alignment + control-bar avoidance + PiP TextTrack mirror)
+  const subOverlay = document.createElement("div");
+  subOverlay.className = "tcd-video-subtitles";
+  subOverlay.hidden = true;
+  const subZones = new Map();
+  for (const [zName, aligns] of [["top", [7, 8, 9]], ["mid", [4, 5, 6]], ["bottom", [1, 2, 3]]]) {
+    const row = document.createElement("div");
+    row.className = `tcd-sub-row is-${zName}`;
+    for (const an of aligns) {
+      const cell = document.createElement("div");
+      const hPos = an % 3 === 1 ? "left" : (an % 3 === 2 ? "center" : "right");
+      cell.className = `tcd-sub-cell is-${hPos}`;
+      cell.dataset.align = String(an);
+      subZones.set(an, cell);
+      row.append(cell);
+    }
+    subOverlay.append(row);
+  }
+
+  // CC Subtitle Menu & Controls
+  const ccWrap = document.createElement("div");
+  ccWrap.className = "tcd-cc-wrap";
+  ccWrap.hidden = true;
+  const ccBtn = document.createElement("button");
+  ccBtn.type = "button";
+  ccBtn.className = "tcd-vbtn tcd-cc-btn";
+  ccBtn.setAttribute("aria-haspopup", "menu");
+  ccBtn.setAttribute("aria-expanded", "false");
+  ccBtn.setAttribute("aria-pressed", "false");
+  ccBtn.append(makeSvg([
+    { tag: "rect", x: 2, y: 5, width: 20, height: 14, rx: 2.5 },
+    "M10.2 10.2a2.2 2.2 0 1 0 0 3.6",
+    "M16.8 10.2a2.2 2.2 0 1 0 0 3.6"
+  ], 16));
+  bindLocalizedTip(ccBtn, translate, "字幕（C）");
+
+  const ccMenu = document.createElement("div");
+  ccMenu.className = "tcd-cc-menu";
+  ccMenu.setAttribute("role", "menu");
+  ccMenu.hidden = true;
+
+  const ccTrackList = document.createElement("div");
+  ccTrackList.className = "tcd-cc-tracks";
+
+  const ccLocalInput = document.createElement("input");
+  ccLocalInput.type = "file";
+  ccLocalInput.accept = ".srt,.vtt,.ass,.ssa";
+  ccLocalInput.hidden = true;
+
+  const ccLocalBtn = document.createElement("button");
+  ccLocalBtn.type = "button";
+  ccLocalBtn.className = "tcd-cc-local-btn";
+  ccLocalBtn.hidden = true;
+  ccLocalBtn.append(makeSvg([
+    "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z",
+    "M14 2v6h6",
+    "M9 15h6",
+    "M12 12v6"
+  ], 13.5));
+  const ccLocalLabel = document.createElement("span");
+  localizeValue(ccLocalLabel, () => translate("加载本地字幕…"));
+  ccLocalBtn.append(ccLocalLabel);
+  ccLocalBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    ccLocalInput.click();
+  });
+
+  const ccHint = document.createElement("p");
+  ccHint.className = "tcd-cc-hint";
+  ccHint.hidden = true;
+
+  const ccPrefsBox = document.createElement("div");
+  ccPrefsBox.className = "tcd-cc-prefs";
+  ccPrefsBox.hidden = true;
+
+  // Row 1: Font size (小 / 标准 / 大)
+  const mkPrefRow = (titleKey) => {
+    const row = document.createElement("div");
+    row.className = "tcd-cc-pref-row";
+    const lbl = document.createElement("span");
+    lbl.className = "tcd-cc-pref-label";
+    localizeValue(lbl, () => translate(titleKey));
+    const seg = document.createElement("div");
+    seg.className = "tcd-cc-seg";
+    row.append(lbl, seg);
+    return { row, seg };
+  };
+
+  const sizeRow = mkPrefRow("字幕字号");
+  const sizeButtons = new Map();
+  for (const [val, labelKey] of [["sm", "小"], ["md", "标准"], ["lg", "大"]]) {
+    const b = document.createElement("button");
+    b.type = "button";
+    localizeValue(b, () => translate(labelKey));
+    b.addEventListener("click", (e) => {
+      e.stopPropagation();
+      applySubScale(val, true);
+    });
+    sizeButtons.set(val, b);
+    sizeRow.seg.append(b);
+  }
+
+  // Row 2: Backdrop style (描边 / 暗底)
+  const bgRow = mkPrefRow("字幕底衬");
+  const bgButtons = new Map();
+  for (const [val, labelKey] of [["outline", "描边"], ["box", "暗底"]]) {
+    const b = document.createElement("button");
+    b.type = "button";
+    localizeValue(b, () => translate(labelKey));
+    b.addEventListener("click", (e) => {
+      e.stopPropagation();
+      applySubBg(val, true);
+    });
+    bgButtons.set(val, b);
+    bgRow.seg.append(b);
+  }
+
+  // Row 3: Timing Offset (-0.5s / -0.1s / 0.0s / +0.1s / +0.5s)
+  const offsetRow = mkPrefRow("时间偏移");
+  const subOffsetReadout = document.createElement("button");
+  subOffsetReadout.type = "button";
+  subOffsetReadout.className = "is-readout";
+  subOffsetReadout.textContent = "0.0s";
+  bindLocalizedTip(subOffsetReadout, translate, "重置字幕时间偏移");
+
+  const mkSubStepBtn = (delta, text) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = text;
+    b.addEventListener("click", (e) => {
+      e.stopPropagation();
+      adjustSubtitleOffset(delta, false);
+    });
+    return b;
+  };
+  subOffsetReadout.addEventListener("click", (e) => {
+    e.stopPropagation();
+    adjustSubtitleOffset(0, true);
+  });
+  offsetRow.seg.append(
+    mkSubStepBtn(-0.5, "-0.5"),
+    mkSubStepBtn(-0.1, "-0.1"),
+    subOffsetReadout,
+    mkSubStepBtn(0.1, "+0.1"),
+    mkSubStepBtn(0.5, "+0.5")
+  );
+
+  ccPrefsBox.append(sizeRow.row, bgRow.row, offsetRow.row);
+  ccMenu.append(ccTrackList, ccHint, ccLocalBtn, ccLocalInput, ccPrefsBox);
+  ccWrap.append(ccBtn, ccMenu);
+
+  function closeCcMenu() {
+    ccMenu.hidden = true;
+    ccBtn.setAttribute("aria-expanded", "false");
+  }
+
+  ccBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    closeSpeedMenu();
+    const nextOpen = ccMenu.hidden;
+    ccMenu.hidden = !nextOpen;
+    ccBtn.setAttribute("aria-expanded", String(nextOpen));
+    showChromeTemporarily();
+  });
+
   speedBtn.addEventListener("click", (e) => {
     e.stopPropagation();
+    closeCcMenu();
     const nextOpen = speedMenu.hidden;
     speedMenu.hidden = !nextOpen;
     speedBtn.setAttribute("aria-expanded", String(nextOpen));
@@ -1681,7 +1882,7 @@ export function createVideoPlayer(src, {
     }
   });
 
-  rightControls.append(statsBtn, rotateBtn, speedWrap, pipBtn, fsBtn);
+  rightControls.append(statsBtn, ccWrap, rotateBtn, speedWrap, pipBtn, fsBtn);
   bar.append(leftControls, rightControls);
   chrome.append(timeline, bar);
 
@@ -1696,7 +1897,7 @@ export function createVideoPlayer(src, {
   localizeValue(resumeResetBtn, () => translate("从头播放"));
   resumePill.append(resumeLabel, resumeResetBtn);
 
-  root.append(stage, statsHud.element, badges, centerPlay, bufferSpinner, resumePill, chrome);
+  root.append(stage, subOverlay, statsHud.element, badges, centerPlay, bufferSpinner, resumePill, chrome);
 
   let hideTimer = 0;
   let resumeTimer = 0;
@@ -1751,9 +1952,9 @@ export function createVideoPlayer(src, {
   function showChromeTemporarily() {
     root.classList.remove("is-idle");
     clearTimeout(hideTimer);
-    if (!video.paused && !scrubbing && speedMenu.hidden) {
+    if (!video.paused && !scrubbing && speedMenu.hidden && ccMenu.hidden) {
       hideTimer = setTimeout(() => {
-        if (!video.paused && !scrubbing && speedMenu.hidden && !chrome.matches(":hover, :focus-within")) {
+        if (!video.paused && !scrubbing && speedMenu.hidden && ccMenu.hidden && !chrome.matches(":hover, :focus-within")) {
           root.classList.add("is-idle");
         }
       }, 2400);
@@ -1891,6 +2092,7 @@ export function createVideoPlayer(src, {
   });
   video.addEventListener("durationchange", syncTimeAndProgress);
   video.addEventListener("timeupdate", () => {
+    renderActiveSubtitles();
     if (!scrubbing) {
       syncTimeAndProgress();
       if (performance.now() - lastProgressSavedAt >= PROGRESS_SAVE_THROTTLE_MS) {
@@ -1914,6 +2116,7 @@ export function createVideoPlayer(src, {
   video.addEventListener("seeking", () => { bufferSpinner.hidden = false; });
   video.addEventListener("seeked", () => {
     bufferSpinner.hidden = true;
+    renderActiveSubtitles(true);
     persistProgressNow();
   });
   video.addEventListener("error", () => {
@@ -1927,16 +2130,18 @@ export function createVideoPlayer(src, {
     togglePlay();
   });
   stage.addEventListener("click", () => {
-    if (!speedMenu.hidden) {
+    if (!speedMenu.hidden || !ccMenu.hidden) {
       closeSpeedMenu();
+      closeCcMenu();
       return;
     }
     togglePlay();
   });
   root.addEventListener("click", (e) => {
     if (e.target === root) {
-      if (!speedMenu.hidden) {
+      if (!speedMenu.hidden || !ccMenu.hidden) {
         closeSpeedMenu();
+        closeCcMenu();
         return;
       }
       togglePlay();
@@ -1949,7 +2154,7 @@ export function createVideoPlayer(src, {
 
   root.addEventListener("pointermove", showChromeTemporarily);
   root.addEventListener("pointerleave", () => {
-    if (!video.paused && !scrubbing && speedMenu.hidden) {
+    if (!video.paused && !scrubbing && speedMenu.hidden && ccMenu.hidden) {
       clearTimeout(hideTimer);
       root.classList.add("is-idle");
     }
@@ -2040,6 +2245,7 @@ export function createVideoPlayer(src, {
 
   const onDocClick = (e) => {
     if (!speedMenu.hidden && !speedWrap.contains(e.target)) closeSpeedMenu();
+    if (!ccMenu.hidden && !ccWrap.contains(e.target)) closeCcMenu();
   };
   document.addEventListener("pointerdown", onDocClick);
 
@@ -2056,10 +2262,11 @@ export function createVideoPlayer(src, {
     if (!root.isConnected || e.defaultPrevented || e.isComposing || e.altKey || e.ctrlKey || e.metaKey) return;
     if (isTextInputTarget(e.target)) return;
     if (e.key === "Escape") {
-      if (!speedMenu.hidden) {
+      if (!speedMenu.hidden || !ccMenu.hidden) {
         e.preventDefault();
         e.stopPropagation();
         closeSpeedMenu();
+        closeCcMenu();
         return;
       }
       if (embedded && onHotkey) {
@@ -2072,6 +2279,15 @@ export function createVideoPlayer(src, {
       if (e.target?.closest?.("button") && e.key === " ") return;
       e.preventDefault();
       togglePlay();
+    } else if (e.key.toLowerCase() === "c") {
+      if (subtitleTracks.length > 0) {
+        e.preventDefault();
+        toggleSubtitlesQuick();
+        showChromeTemporarily();
+      } else if (!ccWrap.hidden) {
+        e.preventDefault();
+        ccBtn.click();
+      }
     } else if (e.key.toLowerCase() === "m") {
       e.preventDefault();
       muteBtn.click();
@@ -2132,17 +2348,369 @@ export function createVideoPlayer(src, {
   window.addEventListener("pagehide", persistProgressNow);
   document.addEventListener("visibilitychange", onVisibilityHide);
 
+  // ==========================================================================
+  // Subtitle State Machine, DOM Overlay Renderer & PiP Native TextTrack Mirror
+  // ==========================================================================
+  const subAbort = new AbortController();
+  const subOffsetKey = mediaKey ? `sub:${mediaKey}` : "";
+  let subtitleOffsetSec = readTrackOffset(subOffsetKey);
+  let canLoadLocalSubtitle = Boolean(allowLocalTrackLoad && !publicAccess);
+  let subtitleTracks = []; // [{ id, kind: "sidecar"|"local", label, format, url, credentials, timeline }]
+  let activeSubTrackId = "";
+  let lastEnabledSubTrackId = "";
+  let activeSubTimeline = null;
+  let lastRenderedSignature = "";
+  let subLoadSeq = 0;
+  let pipTextTrack = null;
+
+  function applySubScale(scaleKey, persist = false) {
+    const valid = (scaleKey === "sm" || scaleKey === "lg") ? scaleKey : "md";
+    const factor = valid === "sm" ? "0.85" : (valid === "lg" ? "1.22" : "1");
+    subOverlay.style.setProperty("--tcd-sub-scale", factor);
+    for (const [k, btn] of sizeButtons) {
+      btn.classList.toggle("is-active", k === valid);
+      btn.setAttribute("aria-pressed", String(k === valid));
+    }
+    if (persist) saveSubScalePref(valid);
+  }
+
+  function applySubBg(bgKey, persist = false) {
+    const valid = bgKey === "box" ? "box" : "outline";
+    subOverlay.classList.toggle("is-box-bg", valid === "box");
+    for (const [k, btn] of bgButtons) {
+      btn.classList.toggle("is-active", k === valid);
+      btn.setAttribute("aria-pressed", String(k === valid));
+    }
+    if (persist) saveSubBgPref(valid);
+  }
+
+  function syncSubOffsetUI() {
+    subOffsetReadout.textContent = formatOffsetLabel(subtitleOffsetSec);
+    subOffsetReadout.classList.toggle("is-shifted", Math.abs(subtitleOffsetSec) >= 0.05);
+  }
+
+  function adjustSubtitleOffset(delta, reset = false) {
+    subtitleOffsetSec = reset ? 0 : Math.round(Math.max(-60, Math.min(60, subtitleOffsetSec + delta)) * 10) / 10;
+    saveTrackOffset(subOffsetKey, subtitleOffsetSec);
+    syncSubOffsetUI();
+    renderActiveSubtitles(true);
+    if (document.pictureInPictureElement === video) {
+      syncPipTextTrack();
+    }
+  }
+
+  applySubScale(readSubScalePref(), false);
+  applySubBg(readSubBgPref(), false);
+  syncSubOffsetUI();
+
+  function clearSubtitleCells() {
+    for (const cell of subZones.values()) {
+      if (cell.childElementCount > 0) cell.replaceChildren();
+    }
+  }
+
+  function renderActiveSubtitles(force = false) {
+    if (!activeSubTimeline || !activeSubTrackId || document.pictureInPictureElement === video) {
+      if (lastRenderedSignature !== "") {
+        lastRenderedSignature = "";
+        clearSubtitleCells();
+      }
+      subOverlay.hidden = true;
+      return;
+    }
+
+    const effectiveTime = (video.currentTime || 0) + subtitleOffsetSec;
+    const cues = findActiveSubtitleCues(activeSubTimeline, effectiveTime);
+    if (!cues.length) {
+      if (lastRenderedSignature !== "") {
+        lastRenderedSignature = "";
+        clearSubtitleCells();
+      }
+      subOverlay.hidden = true;
+      return;
+    }
+
+    const sig = cues.map((c) => `${c.start}:${c.end}:${c.align}:${c.plainText}`).join("|");
+    if (!force && sig === lastRenderedSignature) {
+      subOverlay.hidden = false;
+      return;
+    }
+    lastRenderedSignature = sig;
+    clearSubtitleCells();
+
+    for (const cue of cues) {
+      const cell = subZones.get(cue.align) || subZones.get(2);
+      const box = document.createElement("div");
+      box.className = "tcd-sub-cue";
+      if (cue.color) box.style.color = cue.color;
+
+      const isBilingual = cue.lines.length >= 2;
+      for (let li = 0; li < cue.lines.length; li += 1) {
+        const lineEl = document.createElement("div");
+        lineEl.className = "tcd-sub-line" + (isBilingual && li > 0 ? " is-secondary" : "");
+        for (const seg of cue.lines[li]) {
+          if (!seg.bold && !seg.italic && !seg.underline) {
+            lineEl.append(document.createTextNode(seg.text));
+          } else {
+            const span = document.createElement("span");
+            if (seg.bold) span.classList.add("is-b");
+            if (seg.italic) span.classList.add("is-i");
+            if (seg.underline) span.classList.add("is-u");
+            span.textContent = seg.text;
+            lineEl.append(span);
+          }
+        }
+        box.append(lineEl);
+      }
+      cell.append(box);
+    }
+    subOverlay.hidden = false;
+  }
+
+  function syncPipTextTrack() {
+    if (typeof VTTCue !== "function" || typeof video.addTextTrack !== "function") return;
+    const inPip = document.pictureInPictureElement === video;
+    if (!inPip || !activeSubTimeline || !activeSubTrackId) {
+      if (pipTextTrack) pipTextTrack.mode = "disabled";
+      return;
+    }
+    if (!pipTextTrack) {
+      try {
+        pipTextTrack = video.addTextTrack("subtitles", "TCD");
+      } catch {
+        return;
+      }
+    }
+    while (pipTextTrack.cues && pipTextTrack.cues.length > 0) {
+      pipTextTrack.removeCue(pipTextTrack.cues[0]);
+    }
+    for (const c of activeSubTimeline.cues) {
+      const s = Math.max(0, c.start - subtitleOffsetSec);
+      const e = Math.max(s + 0.05, c.end - subtitleOffsetSec);
+      if (e <= 0) continue;
+      try {
+        pipTextTrack.addCue(new VTTCue(s, e, c.plainText));
+      } catch {}
+    }
+    pipTextTrack.mode = "showing";
+  }
+
+  const onEnterPip = () => {
+    syncPipTextTrack();
+    renderActiveSubtitles(true);
+  };
+  const onLeavePip = () => {
+    if (pipTextTrack) pipTextTrack.mode = "disabled";
+    renderActiveSubtitles(true);
+  };
+  video.addEventListener("enterpictureinpicture", onEnterPip);
+  video.addEventListener("leavepictureinpicture", onLeavePip);
+
+  function formatSubTrackLabel(t) {
+    if (t.kind === "local") return `${translate("本地字幕")} · ${t.label}`;
+    const main = t.label || translate("默认字幕");
+    return t.format ? `${main} · ${t.format}` : main;
+  }
+
+  function rebuildCcMenuUI() {
+    // Strictly hide CC button on single-file public share pages where both companion binding
+    // and manual local subtitle loading are intentionally disabled.
+    const shouldShowCc = subtitleTracks.length > 0 || canLoadLocalSubtitle;
+    ccWrap.hidden = !shouldShowCc;
+    ccLocalBtn.hidden = !canLoadLocalSubtitle;
+
+    const hasActive = Boolean(activeSubTrackId && activeSubTimeline);
+    ccBtn.setAttribute("aria-pressed", String(hasActive));
+    ccBtn.classList.toggle("is-active", hasActive);
+    ccPrefsBox.hidden = !hasActive;
+
+    ccTrackList.replaceChildren();
+    if (subtitleTracks.length > 0) {
+      const offBtn = document.createElement("button");
+      offBtn.type = "button";
+      offBtn.className = "tcd-cc-item" + (!activeSubTrackId ? " is-active" : "");
+      offBtn.setAttribute("role", "menuitemradio");
+      offBtn.setAttribute("aria-checked", String(!activeSubTrackId));
+      localizeValue(offBtn, () => translate("关闭字幕"));
+      offBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        disableSubtitles();
+        closeCcMenu();
+      });
+      ccTrackList.append(offBtn);
+
+      for (const t of subtitleTracks) {
+        const itemBtn = document.createElement("button");
+        itemBtn.type = "button";
+        const selected = t.id === activeSubTrackId;
+        itemBtn.className = "tcd-cc-item" + (selected ? " is-active" : "");
+        itemBtn.setAttribute("role", "menuitemradio");
+        itemBtn.setAttribute("aria-checked", String(selected));
+        const nameSpan = document.createElement("span");
+        nameSpan.className = "tcd-cc-item-name";
+        nameSpan.textContent = formatSubTrackLabel(t);
+        itemBtn.append(nameSpan);
+        itemBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          void activateSubtitleTrack(t.id);
+          closeCcMenu();
+        });
+        ccTrackList.append(itemBtn);
+      }
+      ccHint.hidden = true;
+    } else if (canLoadLocalSubtitle) {
+      ccHint.hidden = false;
+      localizeValue(ccHint, () => translate(
+        isLocalMode
+          ? "同目录未检测到外挂字幕；若视频含内封或特效字幕，建议点击右侧「用系统应用打开」。"
+          : "同目录未检测到外挂字幕，可加载本地 .srt / .vtt / .ass 字幕试看。"
+      ));
+    }
+  }
+
+  function disableSubtitles() {
+    if (activeSubTrackId) lastEnabledSubTrackId = activeSubTrackId;
+    activeSubTrackId = "";
+    activeSubTimeline = null;
+    if (pipTextTrack) pipTextTrack.mode = "disabled";
+    renderActiveSubtitles(true);
+    rebuildCcMenuUI();
+  }
+
+  function toggleSubtitlesQuick() {
+    if (activeSubTrackId) {
+      disableSubtitles();
+    } else if (subtitleTracks.length > 0) {
+      const target = subtitleTracks.find((t) => t.id === lastEnabledSubTrackId) || subtitleTracks[0];
+      void activateSubtitleTrack(target.id);
+    }
+  }
+
+  async function activateSubtitleTrack(trackId) {
+    const track = subtitleTracks.find((t) => t.id === trackId);
+    if (!track) return;
+    activeSubTrackId = track.id;
+    lastEnabledSubTrackId = track.id;
+    const seq = (subLoadSeq += 1);
+    rebuildCcMenuUI();
+
+    if (!track.timeline && track.url) {
+      const t0 = performance.now();
+      try {
+        const creds = track.credentials || (publicAccess ? "omit" : "same-origin");
+        const hdrs = creds === "same-origin" && authHeaders ? { headers: authHeaders } : {};
+        const resp = await fetch(track.url, {
+          credentials: creds,
+          ...hdrs,
+          signal: subAbort.signal
+        });
+        if (!resp.ok || subAbort.signal.aborted || seq !== subLoadSeq) return;
+        const bytes = await readBoundedResponseBytes(resp, MAX_SUBTITLE_BYTES);
+        if (subAbort.signal.aborted || seq !== subLoadSeq) return;
+        track.timeline = parseSubtitles(bytes, track.name || "");
+        if (isDiagnosticsEnabled()) {
+          recordMediaExperienceEvent({
+            isLocalMode,
+            action: "subtitle_load",
+            entryId,
+            name,
+            size: bytes.byteLength,
+            durMs: Math.max(0.5, Math.round((performance.now() - t0) * 10) / 10),
+            detail: `sidecar ${track.timeline.format.toUpperCase()} (${track.timeline.encoding}, ${track.timeline.cues.length} cues)`
+          });
+        }
+      } catch {
+        return;
+      }
+    }
+    if (seq !== subLoadSeq || !track.timeline) return;
+    activeSubTimeline = track.timeline;
+    rebuildCcMenuUI();
+    renderActiveSubtitles(true);
+    if (document.pictureInPictureElement === video) {
+      syncPipTextTrack();
+    }
+  }
+
+  ccLocalInput.addEventListener("change", async () => {
+    const file = ccLocalInput.files?.[0];
+    ccLocalInput.value = "";
+    if (!file || file.size === 0 || file.size > MAX_SUBTITLE_BYTES) return;
+    try {
+      const buf = await file.arrayBuffer();
+      const tl = parseSubtitles(buf, file.name);
+      if (!tl.cues.length) return;
+      const localTrack = {
+        id: "__local__",
+        kind: "local",
+        name: file.name,
+        label: file.name,
+        format: tl.format.toUpperCase(),
+        timeline: tl
+      };
+      const idx = subtitleTracks.findIndex((t) => t.id === "__local__");
+      if (idx >= 0) subtitleTracks[idx] = localTrack;
+      else subtitleTracks.unshift(localTrack);
+      await activateSubtitleTrack("__local__");
+      closeCcMenu();
+    } catch {}
+  });
+
+  function setSidecarTracks(tracks) {
+    if (!Array.isArray(tracks)) return;
+    const keptLocal = subtitleTracks.filter((t) => t.kind === "local");
+    const mapped = tracks
+      .filter((t) => t && t.url)
+      .map((t) => ({
+        id: `sidecar:${t.id || t.url}`,
+        kind: "sidecar",
+        name: t.name || "",
+        label: t.label || "",
+        format: t.format || "",
+        url: t.url,
+        credentials: t.credentials || (publicAccess ? "omit" : "same-origin"),
+        timeline: null
+      }));
+    subtitleTracks = [...keptLocal, ...mapped];
+    rebuildCcMenuUI();
+    if (!activeSubTrackId && mapped.length > 0 && keptLocal.length === 0) {
+      void activateSubtitleTrack(mapped[0].id);
+    }
+  }
+
+  function setSidecarContext(ctx = {}) {
+    if (typeof ctx.allowLocalLoad === "boolean") {
+      canLoadLocalSubtitle = ctx.allowLocalLoad;
+    }
+    if (Array.isArray(ctx.tracks)) {
+      setSidecarTracks(ctx.tracks);
+    } else {
+      rebuildCcMenuUI();
+    }
+  }
+
+  if (Array.isArray(initialSidecarTracks) && initialSidecarTracks.length > 0) {
+    setSidecarTracks(initialSidecarTracks);
+  } else {
+    rebuildCcMenuUI();
+  }
+
   statsHud.resetLoadTimer();
   video.src = src;
 
   return {
     element: root,
     video,
+    setSidecarTracks,
+    setSidecarContext,
     destroy() {
       persistProgressNow();
       statsHud.destroy();
       posterAbort.abort();
       spriteAbort.abort();
+      subAbort.abort();
+      video.removeEventListener("enterpictureinpicture", onEnterPip);
+      video.removeEventListener("leavepictureinpicture", onLeavePip);
       clearTimeout(spritePollTimer);
       clearTimeout(spriteStartTimer);
       if (posterObjectUrl) {
@@ -2209,6 +2777,7 @@ export function createAudioPlayer(src, {
   publicAccess = false,
   allowLocalTrackLoad = false,
   initialSidecarTracks = [],
+  inMemoryBlob = null,
   downloadUrl = "",
   translate = (s) => s,
   embedded = false,
@@ -2464,12 +3033,16 @@ export function createAudioPlayer(src, {
   footRight.className = "tcd-audio-foot-actions";
 
   let localLyricsInput = null;
-  if (allowLocalTrackLoad && !publicAccess) {
+  let loadLyricsBtn = null;
+  let canLoadLocalLyrics = Boolean(allowLocalTrackLoad && !publicAccess);
+
+  function ensureLocalLyricsControls() {
+    if (!canLoadLocalLyrics || localLyricsInput) return;
     localLyricsInput = document.createElement("input");
     localLyricsInput.type = "file";
     localLyricsInput.accept = ".lrc,.txt";
     localLyricsInput.hidden = true;
-    const loadLyricsBtn = mkDeckBtn(
+    loadLyricsBtn = mkDeckBtn(
       makeSvg([
         "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z",
         "M14 2v6h6",
@@ -2480,8 +3053,27 @@ export function createAudioPlayer(src, {
       () => localLyricsInput.click(),
       "tcd-abtn-ghost tcd-load-lyrics-btn"
     );
-    footRight.append(loadLyricsBtn, localLyricsInput);
+    localLyricsInput.addEventListener("change", async () => {
+      const file = localLyricsInput.files?.[0];
+      localLyricsInput.value = "";
+      if (!file || file.size === 0 || file.size > MAX_LYRICS_BYTES) return;
+      try {
+        const buf = await file.arrayBuffer();
+        const parsed = parseLyrics(buf);
+        if (!parsed.cues.length) return;
+        root.dataset.lyricsAutoOpened = "1";
+        registerOrUpdateSource({
+          id: "__local__",
+          kind: "local",
+          label: file.name,
+          parsed
+        }, { autoSelect: true });
+        setLyricsOpen(true, true);
+      } catch {}
+    });
+    footRight.prepend(loadLyricsBtn, localLyricsInput);
   }
+  ensureLocalLyricsControls();
 
   const lyricsToggleBtn = document.createElement("button");
   lyricsToggleBtn.type = "button";
@@ -3190,9 +3782,11 @@ export function createAudioPlayer(src, {
     if (!source.parsed && source.url) {
       const t0 = performance.now();
       try {
+        const creds = source.credentials || (publicAccess ? "omit" : "same-origin");
+        const hdrs = creds === "same-origin" && authHeaders ? { headers: authHeaders } : {};
         const resp = await fetch(source.url, {
-          credentials: publicAccess ? "omit" : "same-origin",
-          ...(authHeaders ? { headers: authHeaders } : {}),
+          credentials: creds,
+          ...hdrs,
           signal: lyricsAbort.signal
         });
         if (!resp.ok || lyricsAbort.signal.aborted || seq !== lyricsLoadSeq) return;
@@ -3248,7 +3842,7 @@ export function createAudioPlayer(src, {
   }
 
   function setSidecarTracks(tracks) {
-    if (!Array.isArray(tracks) || publicAccess && !tracks.length) return;
+    if (!Array.isArray(tracks)) return;
     lyricSources = lyricSources.filter((s) => s.kind !== "sidecar");
     for (const t of tracks) {
       if (!t?.url) continue;
@@ -3257,10 +3851,10 @@ export function createAudioPlayer(src, {
         kind: "sidecar",
         label: t.label || t.format || "LRC",
         url: t.url,
+        credentials: t.credentials || (publicAccess ? "omit" : "same-origin"),
         parsed: null
       });
     }
-    // Keep embedded after sidecars
     lyricSources.sort((a, b) => {
       const rank = (k) => (k === "local" ? 0 : (k === "sidecar" ? 1 : 2));
       return rank(a.kind) - rank(b.kind);
@@ -3277,25 +3871,16 @@ export function createAudioPlayer(src, {
     }
   }
 
-  if (localLyricsInput) {
-    localLyricsInput.addEventListener("change", async () => {
-      const file = localLyricsInput.files?.[0];
-      localLyricsInput.value = "";
-      if (!file || file.size === 0 || file.size > MAX_LYRICS_BYTES) return;
-      try {
-        const buf = await file.arrayBuffer();
-        const parsed = parseLyrics(buf);
-        if (!parsed.cues.length) return;
-        root.dataset.lyricsAutoOpened = "1";
-        registerOrUpdateSource({
-          id: "__local__",
-          kind: "local",
-          label: file.name,
-          parsed
-        }, { autoSelect: true });
-        setLyricsOpen(true, true);
-      } catch {}
-    });
+  function setSidecarContext(ctx = {}) {
+    if (ctx.allowLocalLoad === true && !canLoadLocalLyrics) {
+      canLoadLocalLyrics = true;
+      ensureLocalLyricsControls();
+    } else if (ctx.allowLocalLoad === false && loadLyricsBtn) {
+      loadLyricsBtn.hidden = true;
+    }
+    if (Array.isArray(ctx.tracks)) {
+      setSidecarTracks(ctx.tracks);
+    }
   }
 
   async function probeEmbeddedLyrics() {
@@ -3325,6 +3910,24 @@ export function createAudioPlayer(src, {
             label: "TAG",
             parsed
           }, { autoSelect: !activeLyricSourceId });
+        }
+        return;
+      }
+
+      // In-memory blob fast path (<= 256 KiB audio files already fetched in html-preview)
+      if (inMemoryBlob instanceof Blob && inMemoryBlob.size >= 16) {
+        const buf = await inMemoryBlob.slice(0, Math.min(inMemoryBlob.size, MAX_LYRICS_BYTES * 2)).arrayBuffer();
+        const extracted = extractEmbeddedAudioLyrics(buf, { totalSize: inMemoryBlob.size });
+        if (extracted.lyrics && !lyricsAbort.signal.aborted) {
+          const parsed = parseLyrics(extracted.lyrics);
+          if (parsed.cues.length) {
+            registerOrUpdateSource({
+              id: "__embedded__",
+              kind: "embedded",
+              label: "TAG",
+              parsed
+            }, { autoSelect: !activeLyricSourceId });
+          }
         }
         return;
       }
@@ -3410,6 +4013,7 @@ export function createAudioPlayer(src, {
     element: root,
     audio,
     setSidecarTracks,
+    setSidecarContext,
     destroy() {
       persistProgressNow();
       audioStatsHud.destroy();

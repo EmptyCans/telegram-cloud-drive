@@ -1,8 +1,9 @@
-import { isRenderedDocument, isWorkbookPreview, previewType } from "./media-types.js";
+import { isClientOnlyFile, isRenderedDocument, isWorkbookPreview, previewType } from "./media-types.js";
 import { configureDiagnosticsRuntime, isDiagnosticsEnabled, parseServerTimingHeader } from "./diagnostics.js";
-import { localizeDrive, localizeValue, translate } from "./drive-i18n.js";
+import { language, localizeDrive, localizeValue, translate } from "./drive-i18n.js";
 import { createAudioPlayer, createImageViewer, createVideoPlayer } from "./media-controls.js";
 import { decodeMediaMetaHeader, mergeMediaMeta } from "./media-meta.js";
+import { matchSidecarTracks, splitFileStem } from "./media-tracks.js";
 
 const statusWrap = document.getElementById("preview-status-wrap");
 const status = document.getElementById("status");
@@ -10,6 +11,30 @@ const errorActions = document.getElementById("preview-error-actions");
 const frame = document.querySelector("iframe");
 localizeDrive();
 const embedded = window.parent !== window;
+let activeMediaInstance = null;
+let pendingSidecarContext = null;
+
+if (embedded) {
+  window.addEventListener("message", (event) => {
+    if (event.origin !== location.origin || event.source !== window.parent) return;
+    if (event.data?.type === "tcd-preview-sidecars") {
+      pendingSidecarContext = {
+        id: event.data.id || "",
+        tracks: Array.isArray(event.data.tracks) ? event.data.tracks : [],
+        allowLocalLoad: typeof event.data.allowLocalLoad === "boolean" ? event.data.allowLocalLoad : undefined
+      };
+      activeMediaInstance?.setSidecarContext?.(pendingSidecarContext);
+    }
+  });
+}
+
+function emitParentReady() {
+  if (embedded) {
+    try {
+      window.parent.postMessage({ type: "tcd-preview-ready" }, location.origin);
+    } catch {}
+  }
+}
 
 function emitParentHotkey(key) {
   if (embedded) {
@@ -114,6 +139,7 @@ function mountRichMedia(kind, src, {
   spriteUrl = "",
   authHeaders = null,
   publicAccess = false,
+  inMemoryBlob = null,
   downloadUrl,
   onFail
 }) {
@@ -125,6 +151,7 @@ function mountRichMedia(kind, src, {
   };
   let instance = null;
   const handleFail = () => {
+    if (activeMediaInstance === instance) activeMediaInstance = null;
     instance?.destroy();
     instance?.element?.remove();
     setBodyMediaClass("");
@@ -142,6 +169,7 @@ function mountRichMedia(kind, src, {
       spriteUrl,
       authHeaders,
       publicAccess,
+      allowLocalTrackLoad: !publicAccess,
       translate,
       embedded,
       onMetadata: handleLoadedMeta,
@@ -160,6 +188,7 @@ function mountRichMedia(kind, src, {
       authHeaders,
       publicAccess,
       allowLocalTrackLoad: !publicAccess,
+      inMemoryBlob,
       downloadUrl,
       translate,
       embedded,
@@ -168,9 +197,41 @@ function mountRichMedia(kind, src, {
       onError: handleFail
     });
   }
+  activeMediaInstance = instance;
+  if (pendingSidecarContext && (!pendingSidecarContext.id || !entryId || pendingSidecarContext.id === entryId)) {
+    instance.setSidecarContext?.(pendingSidecarContext);
+  }
+  emitParentReady();
+  if (!embedded && !publicAccess && entryId && name) {
+    void discoverStandaloneAdminSidecars(kind, entryId, name, isLocalMode, authHeaders, instance);
+  }
   showStatusContainer(false);
   document.body.append(instance.element);
   return instance;
+}
+
+async function discoverStandaloneAdminSidecars(kind, entryId, fileName, isLocalMode, authHeaders, targetInstance) {
+  try {
+    const { stem } = splitFileStem(fileName);
+    if (!stem) return;
+    const parentId = new URLSearchParams(location.search).get("p") || "";
+    const qs = new URLSearchParams({ parent: parentId, q: stem, sort: "name", offset: "0" });
+    const resp = await fetch("/api/entries?" + qs.toString(), {
+      credentials: "same-origin",
+      ...(authHeaders ? { headers: authHeaders } : {})
+    });
+    if (!resp.ok || activeMediaInstance !== targetInstance) return;
+    const payload = await resp.json().catch(() => null);
+    const candidates = (payload?.entries || []).filter((it) => isLocalMode || !isClientOnlyFile(it));
+    const tracks = matchSidecarTracks(fileName, kind, candidates, {
+      mediaId: entryId,
+      preferredLang: language,
+      buildUrl: (it) => `/api/entries/${encodeURIComponent(it.id)}/download`
+    }).map((t) => ({ ...t, credentials: "same-origin" }));
+    if (tracks.length > 0 && activeMediaInstance === targetInstance) {
+      targetInstance.setSidecarTracks?.(tracks);
+    }
+  } catch {}
 }
 
 function downloadFallback(messageKey, url, name) {
@@ -423,6 +484,7 @@ async function loadPreview() {
       coverUrl,
       authHeaders: options.headers || null,
       publicAccess,
+      inMemoryBlob: blob,
       downloadUrl: previewObjectUrl,
       onFail: () => downloadFallback("浏览器无法播放此文件。", previewObjectUrl, name)
     });
