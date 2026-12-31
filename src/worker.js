@@ -1374,9 +1374,13 @@ async function list(db, url) {
       ...(focus ? { offset } : {})
     });
   }
-  const { results } = await db.prepare(
-    `${ctePrefix}SELECT ${columns} FROM entries WHERE ${where} ORDER BY ${sortOrder} LIMIT ? OFFSET ?`
-  ).bind(...parameters, limit + 1, offset).all();
+  const [{ results }, headRes] = await db.batch([
+    db.prepare(
+      `${ctePrefix}SELECT ${columns} FROM entries WHERE ${where} ORDER BY ${sortOrder} LIMIT ? OFFSET ?`
+    ).bind(...parameters, limit + 1, offset),
+    db.prepare("SELECT value FROM sync_meta WHERE key = 'entries_seq'")
+  ]);
+  const headSeq = Number(headRes.results?.[0]?.value ?? 1);
   const withFolderCodes = await addFolderEntryCodes(db, results.slice(0, limit));
   const entries = await ensureImageCodes(db, withFolderCodes, !recursive && !parent ? false : null);
   return json({
@@ -1393,6 +1397,7 @@ async function list(db, url) {
       tags: JSON.parse(entry.tags)
     })),
     hasMore: results.length > limit,
+    headSeq,
     ...(focus ? { offset } : {})
   });
 }

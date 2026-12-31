@@ -991,6 +991,22 @@ const messages = new Map([
   ["仅使用已加载曲目",["Use loaded tracks","불러온 곡만 사용","読み込み済みのみ使用"]],
   ["「{name}」无法播放，已自动跳至下一首",["Cannot play '{name}', skipped to next track.","'{name}' 재생 불가, 다음 곡으로 건너뛰었습니다.","「{name}」を再生できないため、次の曲へスキップしました。"]],
   ["连续多首音频无法播放，已自动暂停",["Multiple tracks failed to play; playback paused.","여러 곡을 연속으로 재생할 수 없어 일시정지되었습니다.","複数の曲を連続して再生できなかったため一時停止しました。"]],
+  ["下一首播放",["Play next","다음에 재생","次に再生"]],
+  ["加入播放列表",["Add to playlist","재생목록에 추가","プレイリストに追加"]],
+  ["播放全部音频",["Play all audio","모든 오디오 재생","すべての音声を再生"]],
+  ["已设为下一首播放：「{name}」",["Playing next: '{name}'","다음에 재생: '{name}'","次に再生：「{name}」"]],
+  ["「{name}」正在播放中",["'{name}' is currently playing","'{name}' 재생 중입니다","「{name}」は現在再生中です"]],
+  ["已加入播放列表：「{name}」",["Added to playlist: '{name}'","재생목록에 추가됨: '{name}'","プレイリストに追加：「{name}」"]],
+  ["「{name}」已在播放列表中",["'{name}' is already in the playlist","'{name}' 항목이 이미 재생목록에 있습니다","「{name}」はすでにプレイリストにあります"]],
+  ["正在读取「{name}」中的音频…",["Scanning audio in '{name}'…","'{name}' 폴더의 오디오 불러오는 중…","「{name}」内の音声を読み込み中…"]],
+  ["正在扫描所选目录中的音频…",["Scanning audio in selected folders…","선택한 폴더의 오디오 불러오는 중…","選択したフォルダ内の音声を読み込み中…"]],
+  ["该目录下没有可播放的音频文件",["No playable audio files in this folder.","이 폴더에 재생 가능한 오디오 파일이 없습니다.","このフォルダには再生可能な音声ファイルがありません。"]],
+  ["该目录下没有可在网页端播放的音频（已跳过 {skipped} 首客户端大文件）",["No web-playable audio in this folder (skipped {skipped} large client-only files).","이 폴더에 웹에서 재생 가능한 오디오가 없습니다 (클라이언트 전용 대용량 파일 {skipped}곡 건너뜀).","Web で再生可能な音声がありません（クライアント専用の大容量ファイル {skipped} 曲をスキップ）。"]],
+  ["所选项目中没有可播放的音频文件",["No playable audio files in the selection.","선택한 항목에 재생 가능한 오디오 파일이 없습니다.","選択した項目に再生可能な音声ファイルがありません。"]],
+  ["所选音频均已在播放列表中",["Selected audio tracks are already in the playlist.","선택한 오디오가 모두 이미 재생목록에 있습니다.","選択した音声はすべてプレイリストに追加済みです。"]],
+  ["开始播放「{name}」中的 {count} 首音频",["Playing {count} audio tracks from '{name}'","'{name}' 폴더의 오디오 {count}곡 재생 시작","「{name}」の音声 {count} 曲を再生します"]],
+  ["已将 {count} 首音频加入播放列表",["Added {count} audio tracks to playlist","오디오 {count}곡을 재생목록에 추가했습니다","音声 {count} 曲をプレイリストに追加しました"]],
+  ["（已跳过 {skipped} 首客户端大文件）",[" (skipped {skipped} large client-only files)"," (클라이언트 전용 대용량 파일 {skipped}곡 건너뜀)","（クライアント専用の大容量ファイル {skipped} 曲をスキップ）"]],
 ]);
 
 function preferredLanguage() {

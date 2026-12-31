@@ -810,7 +810,7 @@ export function createAudioPlaylistController({
       ? sortTracksNaturallyByPath(playable, { rootFolderId, folderMap })
       : playable;
 
-    if (!orderedPlayable.length && !replace) {
+    if (!orderedPlayable.length) {
       return {
         addedCount: 0,
         duplicateCount: 0,
@@ -1364,6 +1364,195 @@ export function createAudioPlaylistController({
     return { addedCount };
   }
 
+  function reconcileScopeAndFolderLabels() {
+    if (!tracks.length) return { updatedCount: 0, removedCount: 0 };
+    let updatedCount = 0;
+    let removedCount = 0;
+
+    if (mode === "custom") {
+      for (let i = 0; i < tracks.length; i += 1) {
+        const nextLabel = String(resolveFolderLabel(tracks[i].parent_id) || "");
+        if (nextLabel !== tracks[i].folderLabel) {
+          const updated = { ...tracks[i], folderLabel: nextLabel };
+          tracks[i] = updated;
+          trackById.set(updated.id, updated);
+          updatedCount += 1;
+        }
+      }
+      if (updatedCount > 0) notify();
+      return { updatedCount, removedCount: 0 };
+    }
+
+    const survivors = [];
+    for (const t of tracks) {
+      const nextLabel = String(resolveFolderLabel(t.parent_id) || "");
+      const candidate = nextLabel !== t.folderLabel ? { ...t, folderLabel: nextLabel } : t;
+      if (matchesCurrentContextScope(candidate)) {
+        survivors.push(candidate);
+        if (candidate !== t) {
+          trackById.set(candidate.id, candidate);
+          updatedCount += 1;
+        }
+      } else if (t.id === currentId) {
+        survivors.push(candidate);
+        trackById.set(candidate.id, candidate);
+        evictOnLeaveId = t.id;
+        removedCount += 1;
+      } else {
+        removedCount += 1;
+      }
+    }
+
+    if (updatedCount > 0 || removedCount > 0) {
+      tracks = survivors;
+      rebuildTrackMap();
+      if (playOrder === "shuffle") {
+        shuffleOrder = shuffleOrder.filter((id) => trackById.has(id));
+      }
+      if (contextSource && removedCount > 0) {
+        contextSource.offsetDrifted = true;
+        contextSource.tailOffset = Math.max(contextSource.headOffset, contextSource.tailOffset - removedCount);
+      }
+      notify();
+    }
+    return { updatedCount, removedCount };
+  }
+
+  async function reconcileContextWatermark(nextHeadSeq) {
+    if (mode !== "context" || !contextSource || typeof fetchContextPage !== "function" || !tracks.length) {
+      return { changed: false, currentRemoved: false, nextTrack: trackById.get(currentId) || null };
+    }
+    const seq = Number(nextHeadSeq) || 0;
+    if (!seq) {
+      return { changed: false, currentRemoved: false, nextTrack: trackById.get(currentId) || null };
+    }
+    if (!contextSource.watermarkSeq) {
+      contextSource.watermarkSeq = seq;
+      return { changed: false, currentRemoved: false, nextTrack: trackById.get(currentId) || null };
+    }
+    if (seq <= contextSource.watermarkSeq) {
+      return { changed: false, currentRemoved: false, nextTrack: trackById.get(currentId) || null };
+    }
+    contextSource.watermarkSeq = seq;
+
+    const expectedEpoch = sourceEpoch;
+    const signal = ensureAbortSignal();
+    const scanStart = contextSource.headOffset;
+    const targetSpan = Math.max(
+      pageSize,
+      Math.min(
+        Math.max(pageSize, contextSource.tailOffset - scanStart + pageSize),
+        Math.max(bulkPageSize, tracks.length + pageSize)
+      )
+    );
+
+    const freshRaw = [];
+    let cursor = scanStart;
+    let lastHasMore = false;
+    try {
+      while (cursor - scanStart < targetSpan && expectedEpoch === sourceEpoch && mode === "context" && contextSource) {
+        const step = Math.min(bulkPageSize, targetSpan - (cursor - scanStart));
+        const res = await fetchContextPage({
+          source: { ...contextSource },
+          offset: cursor,
+          limit: step,
+          signal
+        });
+        if (expectedEpoch !== sourceEpoch || mode !== "context" || !contextSource) {
+          return { changed: false, currentRemoved: false, nextTrack: trackById.get(currentId) || null };
+        }
+        const raw = Array.isArray(res?.entries) ? res.entries : [];
+        if (Number(res?.headSeq) > contextSource.watermarkSeq) {
+          contextSource.watermarkSeq = Number(res.headSeq);
+        }
+        freshRaw.push(...raw);
+        cursor += raw.length;
+        lastHasMore = Boolean(res?.hasMore) && raw.length > 0;
+        if (!lastHasMore) break;
+      }
+    } catch {
+      return { changed: false, currentRemoved: false, nextTrack: trackById.get(currentId) || null };
+    }
+
+    if (expectedEpoch !== sourceEpoch || mode !== "context" || !contextSource) {
+      return { changed: false, currentRemoved: false, nextTrack: trackById.get(currentId) || null };
+    }
+
+    const freshCandidates = normalizeList(freshRaw);
+    const reachedFullSource = scanStart === 0 && !lastHasMore;
+
+    if (reachedFullSource) {
+      const orderBefore = getOrderedIds();
+      const curOrderIdx = orderBefore.indexOf(currentId);
+      const mergedTracks = [];
+      const seen = new Set();
+      for (const ft of freshCandidates) {
+        if (seen.has(ft.id)) continue;
+        seen.add(ft.id);
+        const prev = trackById.get(ft.id);
+        if (prev?.mediaMeta && !ft.mediaMeta) {
+          mergedTracks.push({ ...ft, mediaMeta: prev.mediaMeta, storage_meta: prev.storage_meta });
+        } else {
+          mergedTracks.push(ft);
+        }
+      }
+      if (evictOnLeaveId && evictOnLeaveId === currentId && !seen.has(currentId) && trackById.has(currentId)) {
+        mergedTracks.push(trackById.get(currentId));
+        seen.add(currentId);
+      }
+
+      const prevSig = tracks.map((t) => `${t.id}:${t.name}`).join("|");
+      const nextSig = mergedTracks.map((t) => `${t.id}:${t.name}`).join("|");
+      const currentRemoved = Boolean(currentId && !seen.has(currentId));
+
+      tracks = mergedTracks;
+      rebuildTrackMap();
+      contextSource.headOffset = 0;
+      contextSource.tailOffset = cursor;
+      contextSource.hasMoreTail = false;
+      contextSource.offsetDrifted = false;
+
+      if (!tracks.length) {
+        currentId = "";
+        shuffleOrder = [];
+        notify();
+        return { changed: true, currentRemoved, nextTrack: null };
+      }
+
+      if (playOrder === "shuffle") {
+        reconcileShuffleOrder();
+      }
+      if (currentRemoved) {
+        let picked = "";
+        for (let i = Math.max(0, curOrderIdx); i < orderBefore.length; i += 1) {
+          if (trackById.has(orderBefore[i])) {
+            picked = orderBefore[i];
+            break;
+          }
+        }
+        if (!picked) picked = getOrderedIds()[0] || "";
+        currentId = picked;
+      }
+      const changed = prevSig !== nextSig || currentRemoved;
+      if (changed) notify();
+      return {
+        changed,
+        currentRemoved,
+        nextTrack: currentId ? (trackById.get(currentId) || null) : null
+      };
+    }
+
+    // Partial window reconciliation on very large (>200 tracks) folders
+    const upd = syncEntriesUpdated(freshCandidates);
+    const add = syncEntriesAdded(freshCandidates);
+    contextSource.offsetDrifted = true;
+    return {
+      changed: upd.updatedCount > 0 || add.addedCount > 0,
+      currentRemoved: false,
+      nextTrack: trackById.get(currentId) || null
+    };
+  }
+
   function recordPlaybackSuccess() {
     if (consecutiveFailures !== 0) {
       consecutiveFailures = 0;
@@ -1526,6 +1715,8 @@ export function createAudioPlaylistController({
     syncEntriesRemoved,
     syncEntriesMoved,
     syncEntriesAdded,
+    reconcileScopeAndFolderLabels,
+    reconcileContextWatermark,
     recordPlaybackSuccess,
     recordPlaybackFailure,
     setSuspendedByVideo,

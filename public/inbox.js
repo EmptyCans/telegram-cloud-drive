@@ -1,5 +1,6 @@
 import { bindShareMenu } from "./share-menu.js";
 import { createMediaPreview } from "./media-preview.js";
+import { PLAYLIST_LARGE_FOLDER_THRESHOLD, isPlayableAudioEntry } from "./media-playlist.js";
 import { isClientOnlyFile, previewType } from "./media-types.js";
 import { observeCovers } from "./media-covers.js";
 import {
@@ -88,6 +89,7 @@ let folderCodeById = new Map();
 let inboxFoldersById = new Map();
 let sharedRootId = "";
 let inboxPlaylistRestored = false;
+let inboxFolderEnqueueBusy = false;
 let uploadAbort = null;
 
 const setSidebarOpen = bindSidebarTreeToggle({
@@ -367,6 +369,106 @@ function localizedButton(key, onClick) {
   return btn;
 }
 
+async function playInboxTrackNext(item) {
+  const res = await preview.playNextTrack(item);
+  if (!res) return;
+  if (res.alreadyCurrent) {
+    toasts.show(translate("「{name}」正在播放中", { name: item.name }), { level: "info" });
+  } else {
+    toasts.show(translate("已设为下一首播放：「{name}」", { name: item.name }), { level: "success" });
+  }
+}
+
+async function enqueueInboxSingleTrack(item) {
+  const res = await preview.enqueueTracks([item], { autoPlay: true });
+  if (res.addedCount === 0 && res.duplicateCount > 0) {
+    toasts.show(translate("「{name}」已在播放列表中", { name: item.name }), { level: "info" });
+  } else if (res.addedCount > 0) {
+    toasts.show(translate("已加入播放列表：「{name}」", { name: item.name }), { level: "success" });
+  }
+}
+
+async function enqueueInboxFolderAudio(folder, { replace = false } = {}) {
+  const targetCode = folder?.folder_code;
+  if (!targetCode || inboxFolderEnqueueBusy) return;
+  inboxFolderEnqueueBusy = true;
+  let loadingToast = null;
+  const toastTimer = setTimeout(() => {
+    loadingToast = toasts.show(
+      translate("正在读取「{name}」中的音频…", { name: folder.name }),
+      { level: "info", duration: 0 }
+    );
+  }, 350);
+  try {
+    const collected = [];
+    let offset = 0;
+    let promptChecked = false;
+    while (true) {
+      const resp = await request(folderQuery({
+        type: "audio",
+        recursive: "1",
+        sort: "name-asc",
+        offset: String(offset),
+        limit: "200",
+        tree: "0"
+      }, targetCode));
+      const data = await resp.json();
+      const batch = Array.isArray(data?.entries) ? data.entries : [];
+      collected.push(...batch);
+      offset += batch.length;
+      if (!data?.hasMore || !batch.length) break;
+      if (!promptChecked && collected.length >= PLAYLIST_LARGE_FOLDER_THRESHOLD) {
+        promptChecked = true;
+        const choice = await choiceDialog({
+          title: "播放列表",
+          message: translate("当前目录已加载 {count} 首音频，是否继续加载剩余全部音频？", { count: collected.length }),
+          choices: [
+            { label: translate("继续全部加载"), value: "all", primary: true },
+            { label: translate("仅使用已加载曲目"), value: "partial" }
+          ]
+        }, translate);
+        if (choice !== "all") break;
+      }
+    }
+    clearTimeout(toastTimer);
+    loadingToast?.close();
+    loadingToast = null;
+
+    const res = await preview.enqueueTracks(collected, {
+      replace,
+      autoPlay: true,
+      sortNatural: true,
+      rootFolderId: folder.id || null,
+      folderMap: inboxFoldersById
+    });
+    const skipSuffix = res.skippedClientOnly > 0
+      ? translate("（已跳过 {skipped} 首客户端大文件）", { skipped: res.skippedClientOnly })
+      : "";
+    if (res.addedCount === 0 && res.duplicateCount === 0) {
+      if (res.skippedClientOnly > 0) {
+        toasts.show(translate("该目录下没有可在网页端播放的音频（已跳过 {skipped} 首客户端大文件）", { skipped: res.skippedClientOnly }), { level: "info" });
+      } else {
+        toasts.show(translate("该目录下没有可播放的音频文件"), { level: "info" });
+      }
+      return;
+    }
+    if (!replace && res.addedCount === 0 && res.duplicateCount > 0) {
+      toasts.show(translate("所选音频均已在播放列表中"), { level: "info" });
+      return;
+    }
+    const mainText = replace
+      ? translate("开始播放「{name}」中的 {count} 首音频", { name: folder.name, count: res.totalCount })
+      : translate("已将 {count} 首音频加入播放列表", { count: res.addedCount });
+    toasts.show(mainText + skipSuffix, { level: res.skippedClientOnly > 0 ? "info" : "success" });
+  } catch (error) {
+    toasts.show(error.message || translate("请求失败，请稍后重试。"), { level: "error" });
+  } finally {
+    clearTimeout(toastTimer);
+    loadingToast?.close();
+    inboxFolderEnqueueBusy = false;
+  }
+}
+
 function renderEntry(item) {
   const row = document.createElement("li");
   row.className = "entry-openable";
@@ -542,13 +644,19 @@ function renderEntry(item) {
   menu.className = "action-panel";
   details.append(summary, menu);
 
+  const playableAudio = !isFolder && !clientOnly && isPlayableAudioEntry(item, { isLocalMode: false });
+
   if (isFolder) {
     menu.append(
       localizedButton("打开", () => { if (!addTrigger.disabled) void navigateFolder(item.folder_code, "push"); }),
       localizedButton("在新标签页打开", () => window.open(fullUrl, "_blank", "noopener,noreferrer"))
     );
     if (!isImageHost) {
-      menu.append(localizedButton("复制链接", () => void copyShareUrl()));
+      menu.append(
+        localizedButton("播放全部音频", () => void enqueueInboxFolderAudio(item, { replace: true })),
+        localizedButton("加入播放列表", () => void enqueueInboxFolderAudio(item, { replace: false })),
+        localizedButton("复制链接", () => void copyShareUrl())
+      );
     }
   } else if (clientOnly) {
     menu.append(
@@ -559,8 +667,14 @@ function renderEntry(item) {
       menu.append(localizedButton("复制链接", () => void copyShareUrl()));
     }
   } else {
+    menu.append(localizedButton("预览", () => preview(item, visibleEntries)));
+    if (playableAudio) {
+      menu.append(
+        localizedButton("下一首播放", () => void playInboxTrackNext(item)),
+        localizedButton("加入播放列表", () => void enqueueInboxSingleTrack(item))
+      );
+    }
     menu.append(
-      localizedButton("预览", () => preview(item, visibleEntries)),
       localizedButton("在新标签页打开", () => window.open(fullUrl, "_blank", "noopener,noreferrer")),
       localizedButton("下载", () => void triggerDownload())
     );
@@ -596,13 +710,25 @@ function renderEntry(item) {
           ]
         : [
             localizedButton("预览", () => preview(item, visibleEntries)),
+            ...(playableAudio
+              ? [
+                  localizedButton("下一首播放", () => void playInboxTrackNext(item)),
+                  localizedButton("加入播放列表", () => void enqueueInboxSingleTrack(item))
+                ]
+              : []),
             localizedButton("在新标签页打开", () => window.open(fullUrl, "_blank", "noopener,noreferrer")),
             localizedButton("下载", () => void triggerDownload())
           ];
+    const playlistGroup = isFolder && !isImageHost
+      ? [
+          localizedButton("播放全部音频", () => void enqueueInboxFolderAudio(item, { replace: true })),
+          localizedButton("加入播放列表", () => void enqueueInboxFolderAudio(item, { replace: false }))
+        ]
+      : [];
     const secondary = !isImageHost
       ? [localizedButton("复制链接", () => void copyShareUrl())]
       : [];
-    contextMenu?.open(event, joinMenuGroups([primary, secondary]), row);
+    contextMenu?.open(event, joinMenuGroups([primary, playlistGroup, secondary]), row);
   });
   return row;
 }
@@ -718,10 +844,16 @@ function renderFolderTree(data) {
           localizedButton("打开", () => { if (!addTrigger.disabled) void navigateFolder(item.folder_code, "push"); }),
           localizedButton("在新标签页打开", () => window.open(folderUrl, "_blank", "noopener,noreferrer"))
         ];
+        const playlistGroup = !isImageHost
+          ? [
+              localizedButton("播放全部音频", () => void enqueueInboxFolderAudio(item, { replace: true })),
+              localizedButton("加入播放列表", () => void enqueueInboxFolderAudio(item, { replace: false }))
+            ]
+          : [];
         const secondary = !isImageHost
           ? [localizedButton("复制链接", () => void copyTextSafely(folderUrl, (msg) => toasts.show(msg), "已复制公开链接", translate))]
           : [];
-        contextMenu?.open(event, joinMenuGroups([primary, secondary]), row);
+        contextMenu?.open(event, joinMenuGroups([primary, playlistGroup, secondary]), row);
       });
       list.append(node);
     }

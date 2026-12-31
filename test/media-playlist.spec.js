@@ -383,4 +383,69 @@ describe("Audio Playlist State Machine, Sliding-Window Pagination & Worker Compa
     expect(playlist.getState().totalLoaded).toBe(12);
     expect(playlist.getState().tracks.map((t) => t.id)).toEqual(audioOnlyDb.map((t) => t.id));
   });
+
+  it("preserves active queue on empty-folder replace, reconciles folder rename/move labels, and syncs headSeq watermark deltas", async () => {
+    // 1. Standard non-compact Worker /api/entries also returns headSeq watermark
+    const nonCompactRes = await SELF.fetch(testUrl("/api/entries"), { headers: adminHeaders() });
+    expect(nonCompactRes.status).toBe(200);
+    const nonCompactJson = await nonCompactRes.json();
+    expect(nonCompactJson.headSeq).toBeGreaterThanOrEqual(1);
+
+    let folderLabelMap = { "cd-1": "/音乐/旧光盘", "archive": "/归档" };
+    let remotePool = [
+      mockAudio(1, { parent_id: "cd-1", name: "01-intro.mp3" }),
+      mockAudio(2, { parent_id: "cd-1", name: "02-main.mp3" })
+    ];
+
+    const playlist = createAudioPlaylistController({
+      resolveFolderLabel: (pid) => folderLabelMap[pid] || "/",
+      isFolderInScope: (pid, root) => pid === root || (root === "music" && pid === "cd-1"),
+      fetchContextPage: async ({ offset, limit }) => ({
+        entries: remotePool.slice(offset, offset + limit),
+        hasMore: offset + limit < remotePool.length,
+        headSeq: 20
+      })
+    });
+
+    playlist.openFromView(remotePool[0], remotePool, {
+      scope: "admin",
+      parentId: "music",
+      recursive: true,
+      sort: "name-asc",
+      pageOffset: 0,
+      rawPageCount: 2,
+      hasMore: false,
+      headSeq: 10
+    });
+    expect(playlist.getState().tracks[0].folderLabel).toBe("/音乐/旧光盘");
+
+    // 2. Folder rename refreshes folderLabel across loaded tracks without disrupting currentId
+    folderLabelMap = { "cd-1": "/音乐/范特西 CD1", "archive": "/归档" };
+    const labelRes = playlist.reconcileScopeAndFolderLabels();
+    expect(labelRes.updatedCount).toBe(2);
+    expect(playlist.getState().tracks[0].folderLabel).toBe("/音乐/范特西 CD1");
+
+    // 3. Remote sync watermark advances (headSeq: 10 -> 20): track 1 deleted remotely, track 2 renamed, track 3 added!
+    remotePool = [
+      mockAudio(2, { parent_id: "cd-1", name: "02-main-remaster.mp3" }),
+      mockAudio(3, { parent_id: "cd-1", name: "03-outro.mp3" })
+    ];
+    const wmRes = await playlist.reconcileContextWatermark(20);
+    expect(wmRes.changed).toBe(true);
+    expect(wmRes.currentRemoved).toBe(true);
+    expect(wmRes.nextTrack.id).toBe(remotePool[0].id);
+    expect(playlist.getState().tracks.map((t) => t.name)).toEqual([
+      "02-main-remaster.mp3",
+      "03-outro.mp3"
+    ]);
+
+    // 4. Attempting `replace: true` enqueue with 0 playable audio entries MUST NOT wipe the active playlist!
+    const emptyReplace = playlist.enqueue(
+      [{ id: "img-only", kind: "file", name: "cover.jpg", mime: "image/jpeg" }],
+      { replace: true }
+    );
+    expect(emptyReplace.addedCount).toBe(0);
+    expect(playlist.getState().totalLoaded).toBe(2);
+    expect(playlist.getState().currentId).toBe(remotePool[0].id);
+  });
 });

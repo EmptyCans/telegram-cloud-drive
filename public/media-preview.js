@@ -2232,8 +2232,7 @@ export function createMediaPreview(dialog, {
       rootFolderId,
       folderMap
     });
-    if (!res.totalCount) {
-      if (replace) clearEntireAudioPlaylist();
+    if (!res.totalCount || (replace && res.addedCount === 0)) {
       return res;
     }
     const curTrack = playlist.getState().currentTrack;
@@ -2332,6 +2331,48 @@ export function createMediaPreview(dialog, {
     return res;
   }
 
+  function reconcileScopeAndFolderLabels() {
+    const res = playlist.reconcileScopeAndFolderLabels();
+    if (res.updatedCount > 0 || res.removedCount > 0) {
+      persistPlaylistNow();
+    }
+    return res;
+  }
+
+  async function reconcileContextWatermark(nextHeadSeq) {
+    const res = await playlist.reconcileContextWatermark(nextHeadSeq);
+    if (!res.changed) return res;
+    if (!res.nextTrack && playlist.getState().totalLoaded === 0) {
+      clearEntireAudioPlaylist();
+      return res;
+    }
+    if (res.currentRemoved && res.nextTrack) {
+      if (fgSession?.kind === "audio" && dialog.open) {
+        await loadTrackIntoForegroundAudio(res.nextTrack, { autoPlay: !fgSession.mediaEl.paused });
+      } else if (bgSession?.kind === "audio") {
+        await loadTrackIntoBackgroundAudio(res.nextTrack, { autoPlay: !bgSession.mediaEl.paused });
+      } else if (suspendedAudioSession) {
+        destroySuspendedAudioSession();
+        hydratedPausedActive = true;
+      } else {
+        syncMiniPlayerUI();
+      }
+    } else {
+      const curTrack = playlist.getState().currentTrack;
+      if (curTrack && fgSession?.kind === "audio" && fgSession.item.id === curTrack.id && dialog.open) {
+        fgSession.item = { ...fgSession.item, name: curTrack.name };
+        title.textContent = curTrack.name;
+        title.title = curTrack.name;
+      }
+      if (curTrack && bgSession?.kind === "audio" && bgSession.item.id === curTrack.id) {
+        bgSession.item = { ...bgSession.item, name: curTrack.name };
+        syncMiniPlayerUI();
+      }
+    }
+    persistPlaylistNow();
+    return res;
+  }
+
   const openPreview = (selected, entries) => {
     items = entries.filter(item => item.kind !== "folder").map(item => ({ item, type: previewType(item) }));
     return show(items.findIndex(({ item }) => item.id === selected.id));
@@ -2345,6 +2386,8 @@ export function createMediaPreview(dialog, {
   openPreview.syncEntriesRemoved = syncEntriesRemoved;
   openPreview.syncEntriesMoved = syncEntriesMoved;
   openPreview.syncEntriesAdded = syncEntriesAdded;
+  openPreview.reconcileScopeAndFolderLabels = reconcileScopeAndFolderLabels;
+  openPreview.reconcileContextWatermark = reconcileContextWatermark;
   openPreview.stopBackground = destroyBackgroundSession;
   openPreview.stopAll = ({ clearStorage = false } = {}) => {
     setPlaylistOpen(false);

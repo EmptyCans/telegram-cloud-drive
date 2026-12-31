@@ -101,6 +101,7 @@ export function initTransferQueue(ctx) {
     state.uploadAbort = new AbortController();
     const failures = [];
     const uploadedLinks = [];
+    const uploadedEntries = [];
     let completed = 0;
     let created = 0;
     let index = 0;
@@ -162,6 +163,21 @@ export function initTransferQueue(ctx) {
           const uploadHeaders = state.token ? { Authorization: "Bearer " + state.token } : {};
           const payload = await uploadFile("/api/upload?" + params, file, uploadHeaders, updateProgress, translate, state.uploadAbort.signal, uploadOpts);
           if (payload?.created_folders) created += payload.created_folders;
+          if (payload?.id) {
+            uploadedEntries.push({
+              id: payload.id,
+              parent_id: payload.parent_id ?? (target || null),
+              kind: "file",
+              name: payload.name || file.name,
+              mime: payload.mime || file.type || "",
+              size: Number.isFinite(payload.size) ? payload.size : file.size,
+              storage_mode: payload.storage_mode || (state.isLocalClient && file.size > 20 * MiB ? "mtproto" : "direct"),
+              storage_meta: payload.storage_meta || null,
+              sync_seq: Number(payload.sync_seq || 1),
+              tags: Array.isArray(payload.tags) ? payload.tags : [],
+              created_at: payload.created_at || new Date().toISOString()
+            });
+          }
           if (payload?.url) {
             uploadedLinks.push({
               name: file.name,
@@ -204,6 +220,7 @@ export function initTransferQueue(ctx) {
       feedback.finish();
       try {
         if (created) await commands.loadFolderTree();
+        if (uploadedEntries.length) commands.syncPlaylistEntriesAdded?.(uploadedEntries);
         if (completed || created) await commands.refreshFiles();
       } catch (error) {
         notice(error.message, true);

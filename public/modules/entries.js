@@ -1,4 +1,9 @@
 import { createMediaPreview } from "../media-preview.js";
+import {
+  PLAYLIST_LARGE_FOLDER_THRESHOLD,
+  isPlayableAudioEntry,
+  sortTracksNaturallyByPath
+} from "../media-playlist.js";
 import { isClientOnlyFile, previewType } from "../media-types.js";
 import { observeCovers } from "../media-covers.js";
 import {
@@ -76,6 +81,7 @@ export function initEntriesModule(ctx) {
   let currentFolderHasMore = false;
   let lastKnownHeadSeq = 0;
   let playlistRestoredEpoch = -1;
+  let folderEnqueueBusy = false;
   const searchForm = $("search");
   let searchTimer;
 
@@ -407,10 +413,15 @@ export function initEntriesModule(ctx) {
         localizedButton("在新标签页打开", () => openFolderInNewTab(item)),
         localizedButton("新建文件夹", () => createChildFolder(item))
       ];
-      return joinMenuGroups([primaryGroup, ...buildFolderManageGroups(item, { onRename })]);
+      const playlistGroup = [
+        localizedButton("播放全部音频", () => void enqueueAdminFolderAudio(item, { replace: true })),
+        localizedButton("加入播放列表", () => void enqueueAdminFolderAudio(item, { replace: false }))
+      ];
+      return joinMenuGroups([primaryGroup, playlistGroup, ...buildFolderManageGroups(item, { onRename })]);
     }
 
     const webRestricted = isWebRestricted(item);
+    const playableAudio = !webRestricted && isPlayableAudioEntry(item, { isLocalMode: state.isLocalClient });
     const inImageHost = isImageHostFolder(item.parent_id);
     const directUrl = inImageHost ? entryDirectImageUrl(item) : null;
     const type = previewType(item);
@@ -424,6 +435,12 @@ export function initEntriesModule(ctx) {
       if (openPreview) primaryGroup.push(localizedButton("查看说明", openPreview));
     } else {
       if (openPreview) primaryGroup.push(localizedButton("预览", openPreview));
+      if (playableAudio) {
+        primaryGroup.push(
+          localizedButton("下一首播放", () => void playAdminTrackNext(item)),
+          localizedButton("加入播放列表", () => void enqueueAdminSingleTrack(item))
+        );
+      }
       if (type) primaryGroup.push(localizedButton("在新标签页查看", () => commands.openPreviewTab(item)));
       primaryGroup.push(localizedButton("下载", () => download(item)));
       if (/^(video|audio)\//.test(type ?? "")) {
@@ -630,6 +647,7 @@ export function initEntriesModule(ctx) {
     $("folder-tree").replaceChildren(...renderBranch(null));
     selectTreeFolder();
     updateImageHostToolbar();
+    preview?.reconcileScopeAndFolderLabels?.();
   }
 
   function selectTreeFolder() {
@@ -670,7 +688,12 @@ export function initEntriesModule(ctx) {
       const item = state.draggedItem;
       if (event.dataTransfer.getData(entryDragType) !== item.id) return;
       await api(itemPath(item), { method: "PATCH", json: { parent } });
-      if (item.kind === "folder" || state.folderIndex.has(item.id)) await loadFolderTree();
+      const isMovedFolder = item.kind === "folder" || state.folderIndex.has(item.id);
+      if (isMovedFolder) {
+        await loadFolderTree();
+      } else {
+        preview.syncEntriesMoved({ entries: [item], targetParentId: parent ?? null });
+      }
       notice(translate("已将「{name}」移到「{folder}」", { name: item.name, folder: label }));
       await refresh();
     }));
@@ -681,6 +704,15 @@ export function initEntriesModule(ctx) {
     const isFolder = item.kind === "folder" || state.folderIndex.has(item.id);
     if (isFolder && (data.name !== undefined || data.tags !== undefined || data.share !== undefined || data.duration !== undefined || data.allow_upload !== undefined || data.image_host !== undefined || data.referer_allowlist !== undefined || data.parent !== undefined)) {
       await loadFolderTree();
+    }
+    if (!isFolder && data.parent !== undefined) {
+      preview.syncEntriesMoved({ entries: [item], targetParentId: data.parent ?? null });
+    } else if (!isFolder && (data.name !== undefined || data.tags !== undefined)) {
+      preview.syncEntriesUpdated([{
+        ...item,
+        ...(data.name !== undefined ? { name: data.name } : {}),
+        ...(data.tags !== undefined ? { tags: data.tags } : {})
+      }]);
     }
     await refresh();
     return result;
@@ -1013,9 +1045,130 @@ export function initEntriesModule(ctx) {
     preview.stopAll({ clearStorage: true });
   });
 
+  function collectDescendantFolderIds(rootFolderId) {
+    const out = [rootFolderId];
+    for (const folder of state.folderIndex.values()) {
+      if (folder.id !== rootFolderId && folderPath(folder.id).some((f) => f.id === rootFolderId)) {
+        out.push(folder.id);
+      }
+    }
+    return out;
+  }
+
+  async function playAdminTrackNext(item) {
+    const res = await preview.playNextTrack(item);
+    if (!res) return;
+    if (res.alreadyCurrent) {
+      notice(translate("「{name}」正在播放中", { name: item.name }), "info");
+    } else {
+      notice(translate("已设为下一首播放：「{name}」", { name: item.name }));
+    }
+  }
+
+  async function enqueueAdminSingleTrack(item) {
+    const res = await preview.enqueueTracks([item], { autoPlay: true });
+    if (res.addedCount === 0 && res.duplicateCount > 0) {
+      notice(translate("「{name}」已在播放列表中", { name: item.name }), "info");
+    } else if (res.addedCount > 0) {
+      notice(translate("已加入播放列表：「{name}」", { name: item.name }));
+    }
+  }
+
+  async function fetchAdminFolderAudioEntries(folderId, promptState) {
+    const collected = [];
+    let offset = 0;
+    while (true) {
+      const params = new URLSearchParams({
+        parent: folderId,
+        type: "audio",
+        recursive: "1",
+        sort: "name-asc",
+        offset: String(offset),
+        limit: "200",
+        compact: "1"
+      });
+      const res = await api("/api/entries?" + params.toString());
+      const batch = Array.isArray(res?.entries) ? res.entries : [];
+      collected.push(...batch);
+      offset += batch.length;
+      promptState.totalFetched += batch.length;
+      if (!res?.hasMore || !batch.length) break;
+
+      if (!promptState.prompted && promptState.totalFetched >= PLAYLIST_LARGE_FOLDER_THRESHOLD) {
+        promptState.prompted = true;
+        const choice = await choiceDialog({
+          title: "播放列表",
+          message: translate("当前目录已加载 {count} 首音频，是否继续加载剩余全部音频？", { count: promptState.totalFetched }),
+          choices: [
+            { label: translate("继续全部加载"), value: "all", primary: true },
+            { label: translate("仅使用已加载曲目"), value: "partial" }
+          ]
+        }, translate);
+        promptState.keepAll = choice === "all";
+        if (!promptState.keepAll) break;
+      }
+      if (promptState.prompted && !promptState.keepAll) break;
+    }
+    return sortTracksNaturallyByPath(collected, {
+      rootFolderId: folderId,
+      folderMap: state.folderIndex
+    });
+  }
+
+  async function enqueueAdminFolderAudio(folder, { replace = false } = {}) {
+    if (folderEnqueueBusy) return;
+    folderEnqueueBusy = true;
+    let loadingToast = null;
+    const toastTimer = setTimeout(() => {
+      loadingToast = toasts.show(
+        translate("正在读取「{name}」中的音频…", { name: folder.name }),
+        { level: "info", duration: 0 }
+      );
+    }, 350);
+    try {
+      const promptState = { totalFetched: 0, prompted: false, keepAll: true };
+      const sortedEntries = await fetchAdminFolderAudioEntries(folder.id, promptState);
+      clearTimeout(toastTimer);
+      loadingToast?.close();
+      loadingToast = null;
+
+      const res = await preview.enqueueTracks(sortedEntries, {
+        replace,
+        autoPlay: true
+      });
+      const skipSuffix = res.skippedClientOnly > 0
+        ? translate("（已跳过 {skipped} 首客户端大文件）", { skipped: res.skippedClientOnly })
+        : "";
+      if (res.addedCount === 0 && res.duplicateCount === 0) {
+        if (res.skippedClientOnly > 0) {
+          notice(translate("该目录下没有可在网页端播放的音频（已跳过 {skipped} 首客户端大文件）", { skipped: res.skippedClientOnly }), "info");
+        } else {
+          notice(translate("该目录下没有可播放的音频文件"), "info");
+        }
+        return;
+      }
+      if (!replace && res.addedCount === 0 && res.duplicateCount > 0) {
+        notice(translate("所选音频均已在播放列表中"), "info");
+        return;
+      }
+      const mainText = replace
+        ? translate("开始播放「{name}」中的 {count} 首音频", { name: folder.name, count: res.totalCount })
+        : translate("已将 {count} 首音频加入播放列表", { count: res.addedCount });
+      notice(mainText + skipSuffix, res.skippedClientOnly > 0 ? "info" : "success");
+    } catch (error) {
+      notice(error.message, true);
+    } finally {
+      clearTimeout(toastTimer);
+      loadingToast?.close();
+      folderEnqueueBusy = false;
+    }
+  }
+
   async function remove(item, refreshAfter = true) {
     const path = itemPath(item);
     const options = { method: "DELETE" };
+    const isFolder = item.kind === "folder" || state.folderIndex.has(item.id);
+    const removedFolderIds = isFolder ? collectDescendantFolderIds(item.id) : [];
     let result;
     try {
       result = await api(path, options);
@@ -1032,6 +1185,9 @@ export function initEntriesModule(ctx) {
       if (!choice) return false;
       result = await api(path + "?legacy=" + choice, options);
     }
+    await preview.syncEntriesRemoved(
+      isFolder ? { folderIds: removedFolderIds } : { entryIds: [item.id] }
+    );
     const { removed, originalConfirmed, originalUnconfirmed } = result;
     let message = translate("已从云盘移除 {count} 项", { count: removed });
     if (originalConfirmed) message += translate("，已确认清除 {count} 条原始消息", { count: originalConfirmed });
@@ -1063,7 +1219,17 @@ export function initEntriesModule(ctx) {
     $("batch-clear").hidden = totalSelected === 0;
     $("batch-clear").disabled = state.batchBusy;
 
-    const selectedImages = [...state.selectedBatchMap.values()].filter((item) => Boolean(entryDirectImageUrl(item)));
+    const selectedValues = [...state.selectedBatchMap.values()];
+    const hasAudioOrFolder = selectedValues.some((item) =>
+      item.kind === "folder" || isPlayableAudioEntry(item, { isLocalMode: state.isLocalClient })
+    );
+    const batchAddPlaylistBtn = $("batch-add-playlist");
+    if (batchAddPlaylistBtn) {
+      batchAddPlaylistBtn.hidden = !hasAudioOrFolder;
+      batchAddPlaylistBtn.disabled = state.batchBusy;
+    }
+
+    const selectedImages = selectedValues.filter((item) => Boolean(entryDirectImageUrl(item)));
     $("batch-copy-urls").hidden = $("batch-copy-md").hidden = selectedImages.length === 0;
     $("batch-copy-urls").disabled = $("batch-copy-md").disabled = state.batchBusy;
     for (const check of checks) check.disabled = state.batchBusy;
@@ -1382,8 +1548,17 @@ export function initEntriesModule(ctx) {
         dlBtn.className = "grid-primary-action";
         actions.append(dlBtn);
       }
-      if (!webRestricted) menu.append(localizedButton("预览", openPreview));
-      else menu.append(localizedButton("查看说明", openPreview));
+      if (!webRestricted) {
+        menu.append(localizedButton("预览", openPreview));
+        if (isPlayableAudioEntry(item, { isLocalMode: state.isLocalClient })) {
+          menu.append(
+            localizedButton("下一首播放", () => void playAdminTrackNext(item)),
+            localizedButton("加入播放列表", () => void enqueueAdminSingleTrack(item))
+          );
+        }
+      } else {
+        menu.append(localizedButton("查看说明", openPreview));
+      }
       if (!webRestricted && /^(video|audio)\//.test(type ?? "")) {
         if (state.isLocalClient) {
           menu.append(localizedButton("复制流地址", () => copyLocalStreamAddress(item)));
@@ -1434,6 +1609,10 @@ export function initEntriesModule(ctx) {
       if (state.isRecursiveResults) {
         menu.append(localizedButton("在当前页打开", () => openFolder(item)));
       }
+      menu.append(
+        localizedButton("播放全部音频", () => void enqueueAdminFolderAudio(item, { replace: true })),
+        localizedButton("加入播放列表", () => void enqueueAdminFolderAudio(item, { replace: false }))
+      );
       if (item.image_host || isImageHostFolder(item.parent_id)) {
         const info = folderImageApiInfo(state.folderIndex.get(item.id) ?? item);
         if (info) {
@@ -1617,6 +1796,7 @@ export function initEntriesModule(ctx) {
     currentFolderHasMore = Boolean(result.hasMore);
     if (Number(result.headSeq) > 0) {
       lastKnownHeadSeq = Number(result.headSeq);
+      void preview.reconcileContextWatermark(lastKnownHeadSeq);
     }
     $("pagination").hidden = !state.page && !result.hasMore;
     $("previous").disabled = state.page === 0;
@@ -1653,6 +1833,61 @@ export function initEntriesModule(ctx) {
     for (const check of batchChecks()) check.checked = false;
     updateBatchControls();
   });
+  $("batch-add-playlist")?.addEventListener("click", action(async () => {
+    if (state.batchBusy || folderEnqueueBusy) return;
+    const selected = batchItems();
+    if (!selected.length) return;
+    state.batchBusy = true;
+    updateBatchControls();
+    let loadingToast = null;
+    const hasFolders = selected.some((item) => item.kind === "folder");
+    const toastTimer = hasFolders
+      ? setTimeout(() => {
+          loadingToast = toasts.show(translate("正在扫描所选目录中的音频…"), { level: "info", duration: 0 });
+        }, 350)
+      : 0;
+    try {
+      const promptState = { totalFetched: 0, prompted: false, keepAll: true };
+      const candidates = [];
+      for (const item of selected) {
+        if (item.kind === "folder") {
+          if (promptState.prompted && !promptState.keepAll) continue;
+          const subAudio = await fetchAdminFolderAudioEntries(item.id, promptState);
+          candidates.push(...subAudio);
+        } else {
+          candidates.push(item);
+        }
+      }
+      if (toastTimer) clearTimeout(toastTimer);
+      loadingToast?.close();
+      loadingToast = null;
+
+      const res = await preview.enqueueTracks(candidates, {
+        replace: false,
+        autoPlay: true
+      });
+      if (res.addedCount === 0 && res.duplicateCount > 0) {
+        notice(translate("所选音频均已在播放列表中"), "info");
+      } else if (res.addedCount === 0 && res.skippedClientOnly > 0) {
+        notice(translate("该目录下没有可在网页端播放的音频（已跳过 {skipped} 首客户端大文件）", { skipped: res.skippedClientOnly }), "info");
+      } else if (res.addedCount === 0) {
+        notice(translate("所选项目中没有可播放的音频文件"), "info");
+      } else {
+        const skipSuffix = res.skippedClientOnly > 0
+          ? translate("（已跳过 {skipped} 首客户端大文件）", { skipped: res.skippedClientOnly })
+          : "";
+        notice(
+          translate("已将 {count} 首音频加入播放列表", { count: res.addedCount }) + skipSuffix,
+          res.skippedClientOnly > 0 ? "info" : "success"
+        );
+      }
+    } finally {
+      if (toastTimer) clearTimeout(toastTimer);
+      loadingToast?.close();
+      state.batchBusy = false;
+      updateBatchControls();
+    }
+  }));
   $("batch-copy-urls")?.addEventListener("click", () => {
     const urls = [...state.selectedBatchMap.values()].map(entryDirectImageUrl).filter(Boolean);
     if (!urls.length) return;
@@ -1696,7 +1931,13 @@ export function initEntriesModule(ctx) {
     state.moveTargets = null;
     const items = source.filter((item) => (item.parent_id ?? null) !== parent);
     if (!items.length) return notice(translate("所选项目已在目标目录。"), "warning");
-    await runBatch(items, "已移动 {done}/{total} 项", "正在移动 {done}/{total} 项…", (item) => api(itemPath(item), { method: "PATCH", json: { parent } }));
+    await runBatch(items, "已移动 {done}/{total} 项", "正在移动 {done}/{total} 项…", async (item) => {
+      await api(itemPath(item), { method: "PATCH", json: { parent } });
+      if (item.kind !== "folder" && !state.folderIndex.has(item.id)) {
+        preview.syncEntriesMoved({ entries: [item], targetParentId: parent });
+      }
+      return true;
+    });
   }));
 
   $("admin-referer-btn").addEventListener("click", () => {
@@ -1890,6 +2131,7 @@ export function initEntriesModule(ctx) {
     previewAddress,
     openEntryPreview: (item, list) => preview(item, list),
     getMediaPreview: () => preview,
+    syncPlaylistEntriesAdded: (entries) => preview.syncEntriesAdded(entries),
     setAdminSidebarOpen
   });
 }
