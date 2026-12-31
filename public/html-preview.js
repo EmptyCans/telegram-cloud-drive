@@ -159,6 +159,7 @@ function mountRichMedia(kind, src, {
       coverUrl,
       authHeaders,
       publicAccess,
+      allowLocalTrackLoad: !publicAccess,
       downloadUrl,
       translate,
       embedded,

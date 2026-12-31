@@ -27,6 +27,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/net/webdav"
 
@@ -388,6 +389,7 @@ func (s *Server) HandlerWithMode(mode HandlerMode) http.Handler {
 	mux.HandleFunc("/api/local/detect-ffmpeg", s.handleDetectFFmpeg(mode))
 	mux.HandleFunc("/api/local/events", s.handleDesktopEvents(mode))
 	mux.HandleFunc("/api/local/sprites/", s.handleLocalSprites)
+	mux.HandleFunc("/api/local/lyrics/", s.handleLocalLyrics)
 	mux.HandleFunc("/api/local/diag/snapshot", s.handleDiagSnapshot(mode))
 	mux.HandleFunc("/api/local/diag/stream", s.handleDiagStream(mode))
 	mux.HandleFunc("/api/local/diag/toggle", s.handleDiagToggle(mode))
@@ -4071,6 +4073,150 @@ func (s *Server) withEphemeralLoopbackStream(ctx context.Context, entry *store.E
 
 	streamURL := "http://" + ln.Addr().String() + secretPrefix + url.PathEscape(entry.Name)
 	fn(streamURL)
+}
+
+func (s *Server) handleLocalLyrics(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	id := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/local/lyrics/"), "/")
+	if id == "" {
+		writeErr(w, http.StatusNotFound, "missing entry id")
+		return
+	}
+
+	snap := s.snapshot()
+	if s.store == nil {
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, map[string]any{"has_lyrics": false})
+		return
+	}
+	entry, err := s.store.GetByID(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "文件不存在")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if entry.Kind != "file" || entry.FileSize() <= 0 || !mediameta.IsLyricsCandidateFileName(entry.Name, entry.MimeType()) {
+		w.Header().Set("Cache-Control", "private, max-age=3600")
+		writeJSON(w, http.StatusOK, map[string]any{"has_lyrics": false})
+		return
+	}
+
+	etag := fmt.Sprintf(`"lyrics-%s-%d"`, entry.ID, entry.SyncSeq)
+	if etagMatches(r.Header.Get("If-None-Match"), etag) {
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Cache-Control", "private, max-age=86400")
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+
+	lyricsKey := fmt.Sprintf("lyrics_%s_%d", entry.ID, entry.SyncSeq)
+	if snap.mediaCache != nil {
+		if cachedJSON, ok := snap.mediaCache.Get(lyricsKey); ok && len(cachedJSON) > 0 {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("Cache-Control", "private, max-age=86400")
+			w.Header().Set("ETag", etag)
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(cachedJSON)
+			}
+			return
+		}
+	}
+
+	tStart := time.Now()
+	var reader io.ReadSeekCloser
+	sourceTag := "local_disk"
+
+	// 1. Check full-file local disk cache first (zero network)
+	if snap.mediaCache != nil {
+		fullCacheKey := fmt.Sprintf("%s-%d", entry.ID, entry.SyncSeq)
+		if f, _, ok := snap.mediaCache.Open(fullCacheKey); ok {
+			reader = f
+		}
+	}
+
+	// 2. Open MTProto stream with speculative prefetch disabled (touches at most 1 chunk, shared with <audio> L1/L2)
+	if reader == nil {
+		if snap.media == nil {
+			snap = s.waitForMTProtoReady(r.Context(), snap)
+		}
+		chatID, msgID := resolveEntryChatMsg(snap.cfg, entry)
+		if snap.media != nil && msgID > 0 {
+			lctx := diag.WithOrigin(r.Context(), "lyrics")
+			stream, _, serr := snap.media.OpenStream(lctx, chatID, msgID, entry.FileSize())
+			if serr == nil && stream != nil {
+				stream.SetPrefetchAhead(0)
+				reader = stream
+				sourceTag = "mtproto"
+			}
+		}
+	}
+
+	// 3. Fallback to Cloud direct fetch for <= 20 MiB direct files if MTProto is unavailable
+	if reader == nil && entry.StorageMode == "direct" && snap.cloud != nil && entry.FileSize() <= 20*miBBytes {
+		if data, _, cerr := snap.cloud.FetchEntryMedia(r.Context(), entry.ID, true, 20*miBBytes); cerr == nil && len(data) > 0 {
+			reader = nopReadSeekCloser{bytes.NewReader(data)}
+			sourceTag = "cloud"
+		}
+	}
+
+	if reader == nil {
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, map[string]any{"has_lyrics": false})
+		return
+	}
+	defer reader.Close()
+
+	rawLyrics, found := mediameta.ExtractLyrics(reader, entry.FileSize(), entry.Name)
+	respObj := map[string]any{"has_lyrics": false}
+	if found && len(rawLyrics) > 0 {
+		respObj["has_lyrics"] = true
+		if utf8.Valid(rawLyrics) {
+			respObj["content"] = string(rawLyrics)
+		} else {
+			respObj["raw_b64"] = base64.StdEncoding.EncodeToString(rawLyrics)
+		}
+	}
+
+	encoded, _ := json.Marshal(respObj)
+	if snap.mediaCache != nil && len(encoded) > 0 {
+		snap.mediaCache.Put(lyricsKey, encoded)
+	}
+
+	if diag.Enabled() {
+		durMs := roundDiagMs(time.Since(tStart))
+		detail := "none"
+		if found {
+			detail = fmt.Sprintf("embedded (%d B)", len(rawLyrics))
+		}
+		diag.RecordEvent(diag.Event{
+			Kind:    "player",
+			Level:   "info",
+			Origin:  "lyrics",
+			EntryID: entry.ID,
+			Name:    entry.Name,
+			Method:  "lyrics_probe",
+			Status:  http.StatusOK,
+			Size:    int64(len(rawLyrics)),
+			DurMs:   durMs,
+			Source:  sourceTag,
+			Detail:  detail,
+		})
+	}
+
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "private, max-age=86400")
+	w.Header().Set("ETag", etag)
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(encoded)
+	}
 }
 
 func (s *Server) handleLocalSprites(w http.ResponseWriter, r *http.Request) {

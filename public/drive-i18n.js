@@ -937,6 +937,18 @@ const messages = new Map([
   ["解码 / 丢帧",["Frames (dec / drop)","프레임 (디코딩 / 드롭)","フレーム（復号 / 落）"]],
   ["分片命中",["Chunk hits","청크 적중","チャンクヒット"]],
   ["分片延迟",["Chunk RTT","청크 RTT","チャンク RTT"]],
+  ["词",["Lyrics","가사","歌詞"]],
+  ["显示/收起歌词（C）",["Show/hide lyrics (C)","가사 표시/숨기기 (C)","歌詞を表示/隠す（C）"]],
+  ["加载本地歌词",["Load local lyrics","로컬 가사 불러오기","ローカル歌詞を読み込む"]],
+  ["歌词面板",["Lyrics panel","가사 패널","歌詞パネル"]],
+  ["切换歌词来源",["Switch lyrics source","가사 소스 전환","歌詞ソースを切替"]],
+  ["内嵌歌词",["Embedded lyrics","내장 가사","埋め込み歌詞"]],
+  ["外挂歌词",["Sidecar lyrics","외부 가사","外部歌詞"]],
+  ["本地歌词",["Local lyrics","로컬 가사","ローカル歌詞"]],
+  ["歌词延后 0.5 秒",["Delay lyrics by 0.5s","가사 0.5초 늦추기","歌詞を 0.5 秒遅らせる"]],
+  ["歌词提前 0.5 秒",["Advance lyrics by 0.5s","가사 0.5초 앞당기기","歌詞を 0.5 秒早める"]],
+  ["重置歌词时间偏移",["Reset lyrics timing offset","가사 싱크 오프셋 초기화","歌詞タイミング補正をリセット"]],
+  ["暂无可展示的歌词内容",["No lyrics available to display.","표시할 가사가 없습니다.","表示できる歌詞がありません。"]],
 ]);
 
 function preferredLanguage() {
