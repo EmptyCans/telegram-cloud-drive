@@ -74,6 +74,8 @@ export function initEntriesModule(ctx) {
   bindFilterDrawer($("admin-filter-toggle"), $("admin-toolbar-filters"));
   let batchScopeFolderId = null;
   let currentFolderHasMore = false;
+  let lastKnownHeadSeq = 0;
+  let playlistRestoredEpoch = -1;
   const searchForm = $("search");
   let searchTimer;
 
@@ -941,6 +943,17 @@ export function initEntriesModule(ctx) {
     };
   }
 
+  function resolveAdminFolderLabel(parentId) {
+    if (!parentId) return "/";
+    const chain = folderPath(parentId);
+    return chain.length ? "/" + chain.map((f) => f.name).join("/") : "";
+  }
+
+  function isAdminFolderInScope(parentId, scopeRootId) {
+    if (!parentId || !scopeRootId) return false;
+    return parentId === scopeRootId || folderPath(parentId).some((f) => f.id === scopeRootId);
+  }
+
   const preview = createMediaPreview($("preview-dialog"), {
     load: (item, type, signal) => api(itemPath(item) + (type.startsWith("image/") ? "/preview" : "/download"), { signal }, "blob"),
     download,
@@ -949,12 +962,56 @@ export function initEntriesModule(ctx) {
     openClient: (item) => commands.openInLocalClient(item),
     resolveMediaSource: resolveAdminMediaSource,
     resolveSidecars: resolveAdminSidecars,
+    fetchContextPage: ({ source, offset, limit, signal }) => {
+      const typeParam = source.queryAudioOnly ? "audio" : (source.fileType || "");
+      const params = new URLSearchParams({
+        parent: source.parentId || "",
+        q: source.query || "",
+        tag: source.tag || "",
+        type: typeParam,
+        sort: source.sort || "created-desc",
+        offset: String(offset),
+        limit: String(limit),
+        compact: "1"
+      });
+      if (source.recursive) params.set("recursive", "1");
+      return api("/api/entries?" + params.toString(), { signal });
+    },
+    getViewContext: () => ({
+      scope: "admin",
+      parentId: currentFolder() || null,
+      query: state.query,
+      tag: state.tag,
+      fileType: state.fileType,
+      sort: searchForm.elements.sort.value || "created-desc",
+      recursive: state.isRecursiveResults,
+      pageOffset: state.page * pageSize,
+      rawPageCount: state.visibleEntries.length,
+      hasMore: currentFolderHasMore,
+      headSeq: lastKnownHeadSeq
+    }),
+    resolveFolderLabel: resolveAdminFolderLabel,
+    isFolderInScope: isAdminFolderInScope,
+    onLargeFolderConfirm: ({ loadedCount }) => choiceDialog({
+      title: "播放列表",
+      message: translate("当前目录已加载 {count} 首音频，是否继续加载剩余全部音频？", { count: loadedCount }),
+      choices: [
+        { label: translate("继续全部加载"), value: "all", primary: true },
+        { label: translate("仅使用已加载曲目"), value: "partial" }
+      ]
+    }, translate).then((choice) => choice === "all"),
+    onPlaylistNotice: (msg, level) => notice(msg, level || "info"),
+    playlistStorageKey: "tcd-playlist-admin-v1",
+    playlistStorageKind: "local",
     allowLocalTrackLoad: true,
     isLocalMode: () => state.isLocalClient,
     isDesktopApp: () => state.isDesktopApp,
     translate
   });
-  ctx.onLogout?.(() => preview.stopAll());
+  ctx.onLogout?.(() => {
+    playlistRestoredEpoch = -1;
+    preview.stopAll({ clearStorage: true });
+  });
 
   async function remove(item, refreshAfter = true) {
     const path = itemPath(item);
@@ -1558,10 +1615,17 @@ export function initEntriesModule(ctx) {
       }
     }
     currentFolderHasMore = Boolean(result.hasMore);
+    if (Number(result.headSeq) > 0) {
+      lastKnownHeadSeq = Number(result.headSeq);
+    }
     $("pagination").hidden = !state.page && !result.hasMore;
     $("previous").disabled = state.page === 0;
     $("next").disabled = !result.hasMore;
     localizeValue($("page"), () => translate("第 {page} 页", { page: state.page + 1 }));
+    if (state.authenticated && playlistRestoredEpoch !== state.sessionEpoch) {
+      playlistRestoredEpoch = state.sessionEpoch;
+      preview.restorePersistedPlaylist();
+    }
   }
 
   $("batch-toggle").addEventListener("click", () => {
@@ -1825,6 +1889,7 @@ export function initEntriesModule(ctx) {
     resetFilters,
     previewAddress,
     openEntryPreview: (item, list) => preview(item, list),
+    getMediaPreview: () => preview,
     setAdminSidebarOpen
   });
 }

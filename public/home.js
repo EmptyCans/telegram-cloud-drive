@@ -137,6 +137,8 @@ const preview = createMediaPreview($("home-preview"), {
       publicAccess: true
     };
   },
+  getViewContext: () => ({ scope: "home", hasMore: false }),
+  onPlaylistNotice: (msg, level) => toasts.show(msg, { level: level || "info" }),
   translate
 });
 

@@ -5,9 +5,17 @@ import { clearLocalizedValue, localizeValue } from "./drive-i18n.js";
 import {
   createAudioPlayer,
   createImageViewer,
+  createPlayOrderIcon,
+  createQueueListIcon,
   createVideoPlayer,
-  formatMediaDuration
+  formatMediaDuration,
+  playOrderLabelKey,
+  readMediaProgress
 } from "./media-controls.js";
+import {
+  createAudioPlaylistController,
+  isPlayableAudioEntry
+} from "./media-playlist.js";
 import {
   formatArtistAlbum,
   formatCompactDuration,
@@ -20,13 +28,44 @@ import {
 const HINT_DISMISSED_KEY = "cloud-drive-preview-hints-dismissed";
 const HINT_USES_KEY = "cloud-drive-preview-shortcut-uses";
 const HINT_DISMISS_USES = 2;
+const PLAYLIST_ROW_HEIGHT = 48;
+const supportsPopover = typeof HTMLElement !== "undefined" && typeof HTMLElement.prototype.showPopover === "function";
 
-function readStorage(key) {
-  try { return localStorage.getItem(key); } catch { return null; }
+function readStorage(key, kind = "local") {
+  try {
+    const store = kind === "session" ? sessionStorage : localStorage;
+    return store.getItem(key);
+  } catch {
+    return null;
+  }
 }
 
-function writeStorage(key, value) {
-  try { localStorage.setItem(key, value); } catch {}
+function writeStorage(key, value, kind = "local") {
+  try {
+    const store = kind === "session" ? sessionStorage : localStorage;
+    store.setItem(key, value);
+  } catch {}
+}
+
+function removeStorage(key, kind = "local") {
+  try {
+    const store = kind === "session" ? sessionStorage : localStorage;
+    store.removeItem(key);
+  } catch {}
+}
+
+function resolveTopModalDialog() {
+  if (typeof document === "undefined") return null;
+  const dialogs = document.querySelectorAll("dialog[open]");
+  for (let i = dialogs.length - 1; i >= 0; i -= 1) {
+    const dlg = dialogs[i];
+    try {
+      if (dlg.matches(":modal")) return dlg;
+    } catch {
+      return dlg;
+    }
+  }
+  return null;
 }
 
 function makeMiniSvg(paths, size = 15, strokeWidth = 1.9) {
@@ -91,6 +130,17 @@ function makeMiniSolidPause(size = 15) {
   return svg;
 }
 
+function makeGripDotsIcon() {
+  return makeMiniSvg([
+    { tag: "circle", cx: 9, cy: 6, r: 1.15 },
+    { tag: "circle", cx: 15, cy: 6, r: 1.15 },
+    { tag: "circle", cx: 9, cy: 12, r: 1.15 },
+    { tag: "circle", cx: 15, cy: 12, r: 1.15 },
+    { tag: "circle", cx: 9, cy: 18, r: 1.15 },
+    { tag: "circle", cx: 15, cy: 18, r: 1.15 }
+  ], 13, 1.8);
+}
+
 export function createMediaPreview(dialog, {
   load,
   download,
@@ -99,6 +149,14 @@ export function createMediaPreview(dialog, {
   openClient = null,
   resolveMediaSource = null,
   resolveSidecars = null,
+  fetchContextPage = null,
+  getViewContext = null,
+  resolveFolderLabel = () => "",
+  isFolderInScope = null,
+  onLargeFolderConfirm = null,
+  onPlaylistNotice = null,
+  playlistStorageKey = null,
+  playlistStorageKind = "local",
   allowLocalTrackLoad = false,
   translate,
   isLocalMode = () => false,
@@ -126,6 +184,7 @@ export function createMediaPreview(dialog, {
   const openFullLabel = openFull?.querySelector("span") ?? openFull;
   const openClientBtn = dialog.querySelector("[data-preview-client]");
   const downloadButton = dialog.querySelector("[data-preview-download]");
+
   let items = [];
   let index = 0;
   let request;
@@ -134,16 +193,69 @@ export function createMediaPreview(dialog, {
   let activeSidecarsPromise = null;
   let fgSession = null;
   let bgSession = null;
+  let suspendedAudioSession = null;
+  let hydratedPausedActive = false;
   let bgPark = null;
   let miniUi = null;
+  let playlistUi = null;
+  let playlistOpen = false;
+  let playlistAnchorEl = null;
   let isRestoringBg = false;
   let bgSwitchController = null;
+  let persistTimer = 0;
   let loadTimer = 0;
   let hintHideTimer = 0;
   let keyPulseTimer = 0;
   let memoryDismissed = readStorage(HINT_DISMISSED_KEY) === "1";
   let memoryShortcutUses = Number.parseInt(readStorage(HINT_USES_KEY) ?? "0", 10) || 0;
   dialog.tabIndex = -1;
+
+  const playlist = createAudioPlaylistController({
+    isLocalMode: () => Boolean(isLocalMode()),
+    resolveFolderLabel,
+    isFolderInScope,
+    fetchContextPage,
+    onLargeFolderConfirm
+  });
+
+  function resolvedStorageKey() {
+    if (!playlistStorageKey) return "";
+    return typeof playlistStorageKey === "function" ? String(playlistStorageKey() || "") : String(playlistStorageKey);
+  }
+
+  function persistPlaylistNow() {
+    clearTimeout(persistTimer);
+    persistTimer = 0;
+    const key = resolvedStorageKey();
+    if (!key) return;
+    const hasLiveOrHydratedAudio =
+      fgSession?.kind === "audio" ||
+      bgSession?.kind === "audio" ||
+      Boolean(suspendedAudioSession) ||
+      hydratedPausedActive;
+    if (!hasLiveOrHydratedAudio) {
+      removeStorage(key, playlistStorageKind);
+      return;
+    }
+    const serialized = playlist.serializeForStorage(500);
+    if (!serialized) {
+      removeStorage(key, playlistStorageKind);
+      return;
+    }
+    writeStorage(key, JSON.stringify(serialized), playlistStorageKind);
+  }
+
+  function schedulePersistPlaylist() {
+    if (!resolvedStorageKey() || persistTimer) return;
+    persistTimer = setTimeout(persistPlaylistNow, 260);
+  }
+
+  function clearPersistedPlaylist() {
+    clearTimeout(persistTimer);
+    persistTimer = 0;
+    const key = resolvedStorageKey();
+    if (key) removeStorage(key, playlistStorageKind);
+  }
 
   function ensureBgPark() {
     if (bgPark && bgPark.isConnected) return bgPark;
@@ -152,18 +264,6 @@ export function createMediaPreview(dialog, {
     bgPark.setAttribute("aria-hidden", "true");
     document.body.append(bgPark);
     return bgPark;
-  }
-
-  function findAdjacentAudioIndex(playlist, fromIndex, step) {
-    if (!Array.isArray(playlist) || !playlist.length) return -1;
-    const localMode = Boolean(isLocalMode());
-    for (let i = fromIndex + step; i >= 0 && i < playlist.length; i += step) {
-      const entry = playlist[i];
-      if (!entry?.type?.startsWith("audio/")) continue;
-      if (!localMode && isClientOnlyFile(entry.item)) continue;
-      return i;
-    }
-    return -1;
   }
 
   function destroySession(sess) {
@@ -179,6 +279,88 @@ export function createMediaPreview(dialog, {
     }
   }
 
+  function destroySuspendedAudioSession() {
+    if (!suspendedAudioSession) return;
+    const prev = suspendedAudioSession;
+    suspendedAudioSession = null;
+    destroySession(prev);
+  }
+
+  function suspendAudioForVideo() {
+    let stashed = false;
+    if (bgSession && bgSession.kind === "audio" && !bgSession.destroyed) {
+      bgSession.mediaEl?.pause?.();
+      destroySuspendedAudioSession();
+      suspendedAudioSession = bgSession;
+      bgSession = null;
+      clearMediaSessionMetadata();
+      stashed = true;
+    } else if (fgSession && fgSession.kind === "audio" && !fgSession.destroyed) {
+      const plState = playlist.getState();
+      const shouldKeep = (!fgSession.mediaEl.paused && !fgSession.mediaEl.ended) || plState.mode === "custom";
+      if (shouldKeep) {
+        fgSession.mediaEl?.pause?.();
+        ensureBgPark().append(fgSession.player.element);
+        destroySuspendedAudioSession();
+        suspendedAudioSession = fgSession;
+        fgSession = null;
+        stashed = true;
+      }
+    } else if (hydratedPausedActive && playlist.getState().totalLoaded > 0) {
+      stashed = true;
+    }
+
+    if (stashed) {
+      setPlaylistOpen(false);
+      playlist.setSuspendedByVideo(true);
+      hideMiniPlayer();
+      persistPlaylistNow();
+    }
+  }
+
+  function resumeSuspendedAudioIfIdle() {
+    if (fgSession || bgSession) return;
+    if (!suspendedAudioSession && !(hydratedPausedActive && playlist.getState().suspendedByVideo)) {
+      return;
+    }
+    playlist.setSuspendedByVideo(false);
+    if (suspendedAudioSession && !suspendedAudioSession.destroyed) {
+      bgSession = suspendedAudioSession;
+      suspendedAudioSession = null;
+    }
+    syncMiniPlayerUI();
+    syncMediaSessionMetadata();
+    persistPlaylistNow();
+  }
+
+  function isAudioCurrentlyPlaying() {
+    if (fgSession?.kind === "audio" && fgSession.mediaEl && !fgSession.mediaEl.paused && !fgSession.mediaEl.ended) {
+      return true;
+    }
+    if (bgSession?.kind === "audio" && bgSession.mediaEl && !bgSession.mediaEl.paused && !bgSession.mediaEl.ended) {
+      return true;
+    }
+    return false;
+  }
+
+  function syncActiveAudioDeckPlaylistUI() {
+    const plState = playlist.getState();
+    const targetSess = fgSession?.kind === "audio"
+      ? fgSession
+      : (bgSession?.kind === "audio" ? bgSession : suspendedAudioSession);
+    if (!targetSess?.player?.setPlaylistUI) return;
+    const isModalQueueOpen = Boolean(playlistOpen && playlistAnchorEl && dialog.contains(playlistAnchorEl));
+    targetSess.player.setPlaylistUI({
+      playOrder: plState.playOrder,
+      count: plState.totalLoaded,
+      hasMore: plState.hasMoreTail,
+      queueOpen: isModalQueueOpen,
+      displayTitle: plState.currentTrack?.id === targetSess.item.id
+        ? (plState.currentTrack.mediaMeta?.title || plState.currentTrack.name)
+        : ""
+    });
+  }
+
   function clearMediaSessionMetadata() {
     if (typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
     try {
@@ -190,13 +372,18 @@ export function createMediaPreview(dialog, {
   }
 
   function syncMediaSessionMetadata() {
-    if (!bgSession || typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
+    if ((!bgSession && !hydratedPausedActive) || typeof navigator === "undefined" || !("mediaSession" in navigator)) {
+      return;
+    }
     try {
-      const meta = bgSession.runtimeMeta;
-      const trackTitle = meta?.title || bgSession.item?.name || "";
+      const plState = playlist.getState();
+      const activeItem = bgSession?.item || plState.currentTrack;
+      if (!activeItem) return;
+      const meta = bgSession?.runtimeMeta || plState.currentTrack?.mediaMeta || getEntryMediaMeta(activeItem);
+      const trackTitle = meta?.title || activeItem.name || "";
       const artist = meta?.artist || "";
       const album = meta?.album || "";
-      const coverSrc = bgSession.coverSrc || bgSession.player?.getCoverSrc?.() || "";
+      const coverSrc = bgSession?.coverSrc || bgSession?.player?.getCoverSrc?.() || "";
       if (typeof MediaMetadata === "function") {
         navigator.mediaSession.metadata = new MediaMetadata({
           title: trackTitle,
@@ -206,23 +393,502 @@ export function createMediaPreview(dialog, {
         });
       }
       navigator.mediaSession.setActionHandler("play", () => {
-        if (bgSession?.mediaEl?.paused) bgSession.player?.togglePlay?.();
+        if (bgSession) {
+          if (bgSession.mediaEl?.paused) bgSession.player?.togglePlay?.();
+        } else if (hydratedPausedActive) {
+          void materializeHydratedAndPlay();
+        }
       });
       navigator.mediaSession.setActionHandler("pause", () => {
         if (bgSession && !bgSession.mediaEl?.paused) bgSession.player?.togglePlay?.();
       });
-      const prevIdx = bgSession.kind === "audio"
-        ? findAdjacentAudioIndex(bgSession.playlist, bgSession.playlistIndex, -1)
-        : -1;
-      const nextIdx = bgSession.kind === "audio"
-        ? findAdjacentAudioIndex(bgSession.playlist, bgSession.playlistIndex, 1)
-        : -1;
+      const isAudio = (bgSession?.kind || "audio") === "audio";
       try {
-        navigator.mediaSession.setActionHandler("previoustrack", prevIdx >= 0 ? () => void switchBackgroundAudioTrack(-1) : null);
-        navigator.mediaSession.setActionHandler("nexttrack", nextIdx >= 0 ? () => void switchBackgroundAudioTrack(1) : null);
+        navigator.mediaSession.setActionHandler(
+          "previoustrack",
+          isAudio && plState.hasPrev ? () => void stepAudioPlaylist(-1, "user") : null
+        );
+        navigator.mediaSession.setActionHandler(
+          "nexttrack",
+          isAudio && plState.hasNext ? () => void stepAudioPlaylist(1, "user") : null
+        );
       } catch {}
     } catch {}
   }
+
+  // ==========================================================================
+  // Top-Layer Virtual-Scrolling Playlist Drawer (.tcd-playlist-popover)
+  // ==========================================================================
+
+  function ensurePlaylistPopover() {
+    if (playlistUi && playlistUi.root.isConnected) return playlistUi;
+
+    const root = document.createElement("aside");
+    root.className = "tcd-playlist-popover";
+    root.hidden = true;
+    root.setAttribute("role", "dialog");
+    if (supportsPopover) {
+      root.setAttribute("popover", "manual");
+    }
+    localizeValue(root, () => translate("播放列表"), "@aria-label");
+    for (const evt of ["pointerdown", "mousedown", "click", "dblclick"]) {
+      root.addEventListener(evt, (e) => e.stopPropagation());
+    }
+
+    const head = document.createElement("div");
+    head.className = "tcd-playlist-head";
+
+    const headLeft = document.createElement("div");
+    headLeft.className = "tcd-playlist-head-left";
+
+    const modeBtn = document.createElement("button");
+    modeBtn.type = "button";
+    modeBtn.className = "tcd-playlist-mode-btn";
+    const modeIconWrap = document.createElement("span");
+    modeIconWrap.className = "tcd-playlist-mode-icon";
+    const modeLabel = document.createElement("span");
+    modeLabel.className = "tcd-playlist-mode-label";
+    modeBtn.append(modeIconWrap, modeLabel);
+    modeBtn.addEventListener("click", () => {
+      playlist.cyclePlayOrder();
+    });
+
+    const countEl = document.createElement("span");
+    countEl.className = "tcd-playlist-count";
+    headLeft.append(modeBtn, countEl);
+
+    const headRight = document.createElement("div");
+    headRight.className = "tcd-playlist-head-right";
+
+    const locateBtn = document.createElement("button");
+    locateBtn.type = "button";
+    locateBtn.className = "tcd-playlist-icon-btn";
+    locateBtn.append(makeMiniSvg([
+      { tag: "circle", cx: 12, cy: 12, r: 7 },
+      { tag: "circle", cx: 12, cy: 12, r: 2.2 },
+      "M12 2v3",
+      "M12 19v3",
+      "M2 12h3",
+      "M19 12h3"
+    ], 14.5));
+    localizeValue(locateBtn, () => translate("定位当前播放"), "@aria-label");
+    localizeValue(locateBtn, () => translate("定位当前播放"), "title");
+    locateBtn.addEventListener("click", () => {
+      scrollPlaylistToCurrent(true);
+    });
+
+    const clearBtn = document.createElement("button");
+    clearBtn.type = "button";
+    clearBtn.className = "tcd-playlist-clear-btn";
+    localizeValue(clearBtn, () => translate("清空"));
+    localizeValue(clearBtn, () => translate("清空播放列表"), "@aria-label");
+    localizeValue(clearBtn, () => translate("清空播放列表"), "title");
+    clearBtn.addEventListener("click", () => {
+      clearEntireAudioPlaylist();
+    });
+
+    headRight.append(locateBtn, clearBtn);
+    head.append(headLeft, headRight);
+
+    const viewport = document.createElement("div");
+    viewport.className = "tcd-playlist-viewport";
+
+    const spacer = document.createElement("div");
+    spacer.className = "tcd-playlist-spacer";
+    const rowsLayer = document.createElement("div");
+    rowsLayer.className = "tcd-playlist-rows";
+    const dropLine = document.createElement("div");
+    dropLine.className = "tcd-playlist-drop-line";
+    dropLine.hidden = true;
+    spacer.append(rowsLayer, dropLine);
+
+    const emptyEl = document.createElement("p");
+    emptyEl.className = "tcd-playlist-empty";
+    emptyEl.hidden = true;
+    localizeValue(emptyEl, () => translate("播放列表为空"));
+
+    viewport.append(spacer, emptyEl);
+
+    const footNote = document.createElement("div");
+    footNote.className = "tcd-playlist-foot";
+    footNote.hidden = true;
+
+    root.append(head, viewport, footNote);
+    document.body.append(root);
+
+    viewport.addEventListener("scroll", () => {
+      if (!playlistOpen) return;
+      renderVirtualPlaylistRows(false);
+      const plState = playlist.getState();
+      if (plState.hasMoreTail && viewport.scrollTop + viewport.clientHeight >= viewport.scrollHeight - 96) {
+        void playlist.fetchMoreTail();
+      }
+    }, { passive: true });
+
+    playlistUi = {
+      root,
+      modeBtn,
+      modeIconWrap,
+      modeLabel,
+      countEl,
+      locateBtn,
+      clearBtn,
+      viewport,
+      spacer,
+      rowsLayer,
+      dropLine,
+      emptyEl,
+      footNote,
+      lastRenderSig: "",
+      lastModeOrder: "",
+      dragging: false
+    };
+    return playlistUi;
+  }
+
+  function positionPlaylistPopover() {
+    if (!playlistOpen || !playlistUi) return;
+    const { root } = playlistUi;
+    const inModalAnchor = Boolean(playlistAnchorEl && playlistAnchorEl.isConnected && playlistAnchorEl.closest("dialog[open]"));
+    if (inModalAnchor) {
+      const rect = playlistAnchorEl.getBoundingClientRect();
+      const popW = Math.min(420, window.innerWidth - 24);
+      const left = Math.max(12, Math.min(window.innerWidth - popW - 12, rect.right - popW));
+      const spaceAbove = rect.top - 20;
+      const bottom = Math.max(14, window.innerHeight - rect.top + 10);
+      const maxH = Math.max(200, Math.min(400, spaceAbove));
+      root.classList.add("is-anchored");
+      root.style.width = `${Math.round(popW)}px`;
+      root.style.left = `${Math.round(left)}px`;
+      root.style.bottom = `${Math.round(bottom)}px`;
+      root.style.maxHeight = `${Math.round(maxH)}px`;
+    } else {
+      root.classList.remove("is-anchored");
+      root.style.width = "";
+      root.style.left = "";
+      root.style.bottom = "";
+      root.style.maxHeight = "";
+    }
+  }
+
+  function syncPlaylistPopoverHost({ forceTop = false } = {}) {
+    if (!playlistUi) return;
+    const { root } = playlistUi;
+    if (!playlistOpen) {
+      if (supportsPopover) {
+        try {
+          if (root.matches(":popover-open")) root.hidePopover();
+        } catch {}
+      }
+      root.hidden = true;
+      if (root.parentElement !== document.body && document.body) {
+        document.body.append(root);
+      }
+      return;
+    }
+    const desiredHost = resolveTopModalDialog() || document.body;
+    const hostChanged = !root.isConnected || root.parentElement !== desiredHost;
+    if (hostChanged) {
+      desiredHost.append(root);
+    }
+    root.hidden = false;
+    if (supportsPopover && (hostChanged || forceTop || !root.matches(":popover-open"))) {
+      try {
+        if (root.matches(":popover-open")) root.hidePopover();
+        root.showPopover();
+      } catch {}
+    }
+    positionPlaylistPopover();
+  }
+
+  function scrollPlaylistToCurrent(smooth = false) {
+    if (!playlistUi || !playlistOpen) return;
+    const { currentIndex } = playlist.getState();
+    if (currentIndex < 0) return;
+    const viewH = playlistUi.viewport.clientHeight || 312;
+    const targetTop = Math.max(0, currentIndex * PLAYLIST_ROW_HEIGHT - viewH / 2 + PLAYLIST_ROW_HEIGHT / 2);
+    try {
+      playlistUi.viewport.scrollTo({ top: targetTop, behavior: smooth ? "smooth" : "auto" });
+    } catch {
+      playlistUi.viewport.scrollTop = targetTop;
+    }
+    renderVirtualPlaylistRows(true);
+  }
+
+  function startPlaylistRowDrag(startEvent, fromIdx, totalRows) {
+    if (!playlistUi || totalRows <= 1) return;
+    if (startEvent.pointerType === "mouse" && startEvent.button !== 0) return;
+    startEvent.preventDefault();
+    startEvent.stopPropagation();
+
+    const { viewport, dropLine, root } = playlistUi;
+    const pointerId = startEvent.pointerId;
+    playlistUi.dragging = true;
+    root.classList.add("is-reordering");
+    let currentDropSlot = fromIdx;
+    let autoScrollRaf = 0;
+    let lastClientY = startEvent.clientY;
+
+    const updateDropSlot = (clientY) => {
+      const vRect = viewport.getBoundingClientRect();
+      const relY = clientY - vRect.top + viewport.scrollTop;
+      currentDropSlot = Math.max(0, Math.min(totalRows, Math.round(relY / PLAYLIST_ROW_HEIGHT)));
+      const toIdx = currentDropSlot > fromIdx ? currentDropSlot - 1 : currentDropSlot;
+      if (toIdx === fromIdx) {
+        dropLine.hidden = true;
+      } else {
+        const lineY = Math.max(1, Math.min(totalRows * PLAYLIST_ROW_HEIGHT - 2, currentDropSlot * PLAYLIST_ROW_HEIGHT - 1));
+        dropLine.style.top = `${lineY}px`;
+        dropLine.hidden = false;
+      }
+    };
+
+    const tickAutoScroll = () => {
+      if (!playlistUi?.dragging) {
+        autoScrollRaf = 0;
+        return;
+      }
+      const vRect = viewport.getBoundingClientRect();
+      const edgeZone = 28;
+      let delta = 0;
+      if (lastClientY < vRect.top + edgeZone) {
+        delta = -Math.ceil(((vRect.top + edgeZone - lastClientY) / edgeZone) * 7);
+      } else if (lastClientY > vRect.bottom - edgeZone) {
+        delta = Math.ceil(((lastClientY - (vRect.bottom - edgeZone)) / edgeZone) * 7);
+      }
+      if (delta !== 0) {
+        viewport.scrollTop = Math.max(0, viewport.scrollTop + delta);
+        updateDropSlot(lastClientY);
+      }
+      autoScrollRaf = requestAnimationFrame(tickAutoScroll);
+    };
+
+    updateDropSlot(lastClientY);
+    autoScrollRaf = requestAnimationFrame(tickAutoScroll);
+
+    const onMove = (ev) => {
+      if (ev.pointerId !== pointerId) return;
+      lastClientY = ev.clientY;
+      updateDropSlot(lastClientY);
+    };
+
+    const finishDrag = (ev, cancelled = false) => {
+      if (ev.pointerId !== pointerId) return;
+      window.removeEventListener("pointermove", onMove, true);
+      window.removeEventListener("pointerup", onUp, true);
+      window.removeEventListener("pointercancel", onCancel, true);
+      cancelAnimationFrame(autoScrollRaf);
+      playlistUi.dragging = false;
+      root.classList.remove("is-reordering");
+      dropLine.hidden = true;
+
+      if (!cancelled) {
+        const toIdx = currentDropSlot > fromIdx ? currentDropSlot - 1 : currentDropSlot;
+        if (toIdx !== fromIdx) {
+          playlist.reorderTrack(fromIdx, toIdx);
+          persistPlaylistNow();
+        }
+      }
+      renderVirtualPlaylistRows(true);
+    };
+    const onUp = (ev) => finishDrag(ev, false);
+    const onCancel = (ev) => finishDrag(ev, true);
+
+    window.addEventListener("pointermove", onMove, true);
+    window.addEventListener("pointerup", onUp, true);
+    window.addEventListener("pointercancel", onCancel, true);
+  }
+
+  function renderPlaylistHeader() {
+    if (!playlistUi) return;
+    const plState = playlist.getState();
+    const labelKey = playOrderLabelKey(plState.playOrder);
+    if (playlistUi.lastModeOrder !== plState.playOrder) {
+      playlistUi.lastModeOrder = plState.playOrder;
+      playlistUi.modeIconWrap.replaceChildren(createPlayOrderIcon(plState.playOrder, 14.5));
+    }
+    localizeValue(playlistUi.modeLabel, () => translate(labelKey));
+    localizeValue(playlistUi.modeBtn, () => translate(labelKey), "@aria-label");
+    localizeValue(playlistUi.modeBtn, () => translate(labelKey), "title");
+
+    const countDisplay = plState.hasMoreTail ? `${plState.totalLoaded}+` : String(plState.totalLoaded);
+    const scopeLabel = plState.mode === "custom" ? translate("自定义队列") : translate("当前目录");
+    playlistUi.countEl.textContent = `${scopeLabel} · ${translate("{count} 首", { count: countDisplay })}`;
+
+    playlistUi.locateBtn.disabled = plState.currentIndex < 0;
+    playlistUi.clearBtn.disabled = plState.totalLoaded === 0;
+
+    if (plState.indexingAll) {
+      playlistUi.footNote.hidden = false;
+      playlistUi.footNote.textContent = translate("正在索引随机曲库…");
+    } else if (plState.hasMoreTail) {
+      playlistUi.footNote.hidden = true;
+    } else {
+      playlistUi.footNote.hidden = true;
+    }
+  }
+
+  function renderVirtualPlaylistRows(force = false) {
+    if (!playlistUi || !playlistOpen) return;
+    renderPlaylistHeader();
+    const plState = playlist.getState();
+    const list = plState.displayTracks;
+
+    if (!list.length) {
+      playlistUi.spacer.hidden = true;
+      playlistUi.emptyEl.hidden = false;
+      playlistUi.rowsLayer.replaceChildren();
+      playlistUi.lastRenderSig = "empty";
+      return;
+    }
+
+    playlistUi.spacer.hidden = false;
+    playlistUi.emptyEl.hidden = true;
+    const totalH = list.length * PLAYLIST_ROW_HEIGHT;
+    playlistUi.spacer.style.height = `${totalH}px`;
+
+    const viewH = playlistUi.viewport.clientHeight || 312;
+    const scrollTop = playlistUi.viewport.scrollTop;
+    const start = Math.max(0, Math.floor(scrollTop / PLAYLIST_ROW_HEIGHT) - 4);
+    const end = Math.min(list.length, Math.ceil((scrollTop + viewH) / PLAYLIST_ROW_HEIGHT) + 4);
+    const playingNow = isAudioCurrentlyPlaying();
+    const sig = `${start}:${end}:${plState.currentId}:${plState.playOrder}:${list.length}:${playingNow ? 1 : 0}`;
+    if (!force && sig === playlistUi.lastRenderSig) {
+      return;
+    }
+    playlistUi.lastRenderSig = sig;
+
+    const frag = document.createDocumentFragment();
+    for (let i = start; i < end; i += 1) {
+      const track = list[i];
+      const isActive = track.id === plState.currentId;
+      const row = document.createElement("div");
+      row.className = "tcd-playlist-row"
+        + (isActive ? " is-active" : "")
+        + (isActive && playingNow ? " is-playing" : "");
+      row.style.top = `${i * PLAYLIST_ROW_HEIGHT}px`;
+      row.dataset.trackId = track.id;
+
+      const grip = document.createElement("button");
+      grip.type = "button";
+      grip.className = "tcd-playlist-grip";
+      grip.tabIndex = -1;
+      localizeValue(grip, () => translate("拖动排序"), "@aria-label");
+      localizeValue(grip, () => translate("拖动排序"), "title");
+      if (isActive) {
+        const eq = document.createElement("span");
+        eq.className = "tcd-playlist-eq";
+        for (let b = 0; b < 3; b += 1) {
+          eq.append(document.createElement("i"));
+        }
+        grip.append(eq);
+      } else {
+        const num = document.createElement("span");
+        num.className = "tcd-playlist-idx";
+        num.textContent = String(i + 1);
+        grip.append(num);
+      }
+      const dotsWrap = document.createElement("span");
+      dotsWrap.className = "tcd-playlist-dots";
+      dotsWrap.append(makeGripDotsIcon());
+      grip.append(dotsWrap);
+      grip.addEventListener("pointerdown", (ev) => startPlaylistRowDrag(ev, i, list.length));
+
+      const itemBtn = document.createElement("button");
+      itemBtn.type = "button";
+      itemBtn.className = "tcd-playlist-item-btn";
+      if (isActive) itemBtn.setAttribute("aria-current", "true");
+
+      const primary = document.createElement("span");
+      primary.className = "tcd-playlist-item-title";
+      const displayName = track.mediaMeta?.title || track.name;
+      primary.textContent = displayName;
+      primary.title = track.mediaMeta?.title && track.name && track.mediaMeta.title !== track.name
+        ? `${track.mediaMeta.title} (${track.name})`
+        : displayName;
+
+      const secondary = document.createElement("span");
+      secondary.className = "tcd-playlist-item-sub";
+      const artist = track.mediaMeta?.artist || "";
+      const folderText = track.folderLabel && track.folderLabel !== "/" ? track.folderLabel : "";
+      const extMatch = /\.([a-z0-9]{2,5})$/i.exec(track.name || "");
+      const fallbackExt = track.mediaMeta?.codec || (extMatch ? extMatch[1].toUpperCase() : "AUDIO");
+      const subParts = [artist, folderText].filter(Boolean);
+      const subStr = subParts.length > 0 ? subParts.join(" · ") : fallbackExt;
+      secondary.textContent = subStr;
+      secondary.title = subStr;
+
+      itemBtn.append(primary, secondary);
+      itemBtn.addEventListener("click", () => {
+        void activatePlaylistTrack(track.id);
+      });
+
+      const tail = document.createElement("div");
+      tail.className = "tcd-playlist-item-tail";
+      if (track.mediaMeta?.duration > 0) {
+        const dur = document.createElement("span");
+        dur.className = "tcd-playlist-item-dur";
+        dur.textContent = formatMediaDuration(track.mediaMeta.duration);
+        tail.append(dur);
+      }
+
+      const removeBtn = document.createElement("button");
+      removeBtn.type = "button";
+      removeBtn.className = "tcd-playlist-item-remove";
+      removeBtn.append(makeMiniSvg(["M18 6 6 18", "M6 6l12 12"], 13.5, 2));
+      localizeValue(removeBtn, () => translate("从播放列表移除"), "@aria-label");
+      localizeValue(removeBtn, () => translate("从播放列表移除"), "title");
+      removeBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        void removePlaylistTrackWithSync(track.id);
+      });
+      tail.append(removeBtn);
+
+      row.append(grip, itemBtn, tail);
+      frag.append(row);
+    }
+    playlistUi.rowsLayer.replaceChildren(frag);
+  }
+
+  function setPlaylistOpen(nextOpen, anchorEl = null) {
+    const target = Boolean(nextOpen && playlist.getState().totalLoaded > 0);
+    if (target) {
+      ensurePlaylistPopover();
+      playlistAnchorEl = anchorEl || playlistAnchorEl;
+    }
+    if (playlistOpen === target && (!target || playlistAnchorEl === anchorEl)) {
+      if (playlistOpen) {
+        syncPlaylistPopoverHost({ forceTop: true });
+        renderVirtualPlaylistRows(true);
+      }
+      return;
+    }
+    playlistOpen = target;
+    if (!playlistOpen) {
+      playlistAnchorEl = null;
+    }
+    syncPlaylistPopoverHost({ forceTop: playlistOpen });
+    syncMiniPlayerUI();
+    syncActiveAudioDeckPlaylistUI();
+    if (playlistOpen) {
+      queueMicrotask(() => {
+        positionPlaylistPopover();
+        scrollPlaylistToCurrent(false);
+      });
+    }
+  }
+
+  function togglePlaylistPopover(anchorEl = null) {
+    if (playlistOpen && (!anchorEl || playlistAnchorEl === anchorEl)) {
+      setPlaylistOpen(false);
+    } else {
+      setPlaylistOpen(true, anchorEl);
+    }
+  }
+
+  // ==========================================================================
+  // Bottom-Center Floating Mini-Player Capsule (.tcd-mini-player)
+  // ==========================================================================
 
   function ensureMiniPlayer() {
     if (miniUi && miniUi.root.isConnected) return miniUi;
@@ -265,7 +931,7 @@ export function createMediaPreview(dialog, {
       localizeValue(btn, () => translate(tipKey), "title");
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
-        onClick();
+        onClick(btn);
       });
       return btn;
     };
@@ -274,20 +940,41 @@ export function createMediaPreview(dialog, {
       "tcd-mini-btn",
       "上一首",
       makeMiniSvg(["M19 20 9 12l10-8v16Z", "M5 19V5"], 14.5),
-      () => void switchBackgroundAudioTrack(-1)
+      () => void stepAudioPlaylist(-1, "user")
     );
     const playBtn = mkBtn(
       "tcd-mini-play",
       "暂停",
       makeMiniSolidPause(15),
-      () => bgSession?.player?.togglePlay?.()
+      () => {
+        if (bgSession) {
+          bgSession.player?.togglePlay?.();
+        } else if (hydratedPausedActive) {
+          void materializeHydratedAndPlay();
+        }
+      }
     );
     const nextBtn = mkBtn(
       "tcd-mini-btn",
       "下一首",
       makeMiniSvg(["m5 4 10 8-10 8V4Z", "M19 5v14"], 14.5),
-      () => void switchBackgroundAudioTrack(1)
+      () => void stepAudioPlaylist(1, "user")
     );
+
+    const queueBtn = document.createElement("button");
+    queueBtn.type = "button";
+    queueBtn.className = "tcd-mini-queue-btn";
+    queueBtn.dataset.playlistToggle = "1";
+    const queueCountEl = document.createElement("span");
+    queueCountEl.className = "tcd-mini-queue-count";
+    queueBtn.append(createQueueListIcon(14), queueCountEl);
+    localizeValue(queueBtn, () => translate("播放列表"), "@aria-label");
+    localizeValue(queueBtn, () => translate("播放列表"), "title");
+    queueBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      togglePlaylistPopover(queueBtn);
+    });
+
     const expandBtn = mkBtn(
       "tcd-mini-btn",
       "返回预览窗口",
@@ -298,10 +985,16 @@ export function createMediaPreview(dialog, {
       "tcd-mini-btn is-close",
       "停止播放",
       makeMiniSvg(["M18 6 6 18", "M6 6l12 12"], 15, 2),
-      () => destroyBackgroundSession()
+      () => {
+        if (bgSession?.kind === "video") {
+          destroyBackgroundSession();
+          return;
+        }
+        clearEntireAudioPlaylist();
+      }
     );
 
-    controls.append(prevBtn, playBtn, nextBtn, expandBtn, closeBtn);
+    controls.append(prevBtn, playBtn, nextBtn, queueBtn, expandBtn, closeBtn);
 
     const progress = document.createElement("div");
     progress.className = "tcd-mini-progress";
@@ -322,6 +1015,8 @@ export function createMediaPreview(dialog, {
       prevBtn,
       playBtn,
       nextBtn,
+      queueBtn,
+      queueCountEl,
       expandBtn,
       closeBtn,
       progressFill,
@@ -337,10 +1032,9 @@ export function createMediaPreview(dialog, {
     miniUi.lastCoverKey = "";
   }
 
-  function syncMiniPlayerCover() {
-    if (!bgSession || !miniUi) return;
-    const coverSrc = bgSession.coverSrc || bgSession.player?.getCoverSrc?.() || "";
-    const coverKey = `${bgSession.kind}:${coverSrc}`;
+  function syncMiniPlayerCover(kind, coverSrc) {
+    if (!miniUi) return;
+    const coverKey = `${kind}:${coverSrc}`;
     if (miniUi.lastCoverKey === coverKey) return;
     miniUi.lastCoverKey = coverKey;
     miniUi.cover.classList.toggle("has-img", Boolean(coverSrc));
@@ -350,7 +1044,7 @@ export function createMediaPreview(dialog, {
       img.decoding = "async";
       img.src = coverSrc;
       miniUi.cover.replaceChildren(img);
-    } else if (bgSession.kind === "video") {
+    } else if (kind === "video") {
       miniUi.cover.replaceChildren(makeMiniSvg([
         { tag: "rect", x: 2, y: 4, width: 20, height: 15, rx: 2 },
         { tag: "rect", x: 12, y: 11, width: 8, height: 6, rx: 1 }
@@ -364,29 +1058,54 @@ export function createMediaPreview(dialog, {
     }
   }
 
+  function resolveHydratedMediaKey(track) {
+    if (!track) return "";
+    if (track.folder_file_code) return `share:${track.folder_file_code}`;
+    if (track.share_code) return `share:${track.share_code}`;
+    return track.id ? `entry:${track.id}` : "";
+  }
+
   function syncMiniPlayerUI() {
-    if (!bgSession) {
+    const plState = playlist.getState();
+    const showHydrated = !bgSession && hydratedPausedActive && !plState.suspendedByVideo && Boolean(plState.currentTrack);
+    if (!bgSession && !showHydrated) {
       hideMiniPlayer();
       return;
     }
+
     const ui = ensureMiniPlayer();
-    const { item, kind, mediaEl, runtimeMeta, playlist, playlistIndex } = bgSession;
+    const kind = bgSession ? bgSession.kind : "audio";
+    const item = bgSession ? bgSession.item : plState.currentTrack;
+    const mediaEl = bgSession?.mediaEl || null;
+    const runtimeMeta = bgSession
+      ? mergeMediaMeta(plState.currentTrack?.id === item.id ? plState.currentTrack.mediaMeta : null, bgSession.runtimeMeta)
+      : (plState.currentTrack?.mediaMeta || getEntryMediaMeta(item));
     const paused = !mediaEl || mediaEl.paused || mediaEl.ended;
+
     ui.root.hidden = false;
     ui.root.classList.toggle("is-playing", !paused);
     ui.root.classList.toggle("is-video", kind === "video");
 
-    const displayTitle = runtimeMeta?.title || item.name || "";
+    const liveTrack = kind === "audio" && plState.currentTrack?.id === item.id ? plState.currentTrack : item;
+    const displayTitle = runtimeMeta?.title || liveTrack?.name || item.name || "";
     if (ui.titleEl.textContent !== displayTitle) {
       ui.titleEl.textContent = displayTitle;
       ui.titleEl.title = displayTitle;
     }
-    syncMiniPlayerCover();
+
+    const coverSrc = bgSession
+      ? (bgSession.coverSrc || bgSession.player?.getCoverSrc?.() || "")
+      : (runtimeMeta?.thumb_hash ? thumbHashToDataURL(runtimeMeta.thumb_hash) : "");
+    syncMiniPlayerCover(kind, coverSrc);
 
     const dur = Number.isFinite(mediaEl?.duration) && mediaEl.duration > 0
       ? mediaEl.duration
       : (runtimeMeta?.duration > 0 ? runtimeMeta.duration : NaN);
-    const cur = mediaEl?.currentTime || 0;
+    let cur = mediaEl?.currentTime || 0;
+    if (!mediaEl && showHydrated) {
+      const savedSec = readMediaProgress(resolveHydratedMediaKey(item), Number.isFinite(dur) ? dur : 0);
+      if (savedSec !== null) cur = savedSec;
+    }
     const timeText = Number.isFinite(dur) && dur > 0
       ? `${formatMediaDuration(cur)} / ${formatMediaDuration(dur)}`
       : formatMediaDuration(cur);
@@ -409,16 +1128,21 @@ export function createMediaPreview(dialog, {
     }
 
     if (kind === "audio") {
-      const prevIdx = findAdjacentAudioIndex(playlist, playlistIndex, -1);
-      const nextIdx = findAdjacentAudioIndex(playlist, playlistIndex, 1);
-      const hasMultipleAudio = prevIdx >= 0 || nextIdx >= 0;
-      ui.prevBtn.hidden = !hasMultipleAudio;
-      ui.nextBtn.hidden = !hasMultipleAudio;
-      ui.prevBtn.disabled = prevIdx < 0;
-      ui.nextBtn.disabled = nextIdx < 0;
+      const showStepBtns = plState.totalLoaded > 1 || plState.hasMoreTail || plState.headOffset > 0;
+      ui.prevBtn.hidden = !showStepBtns;
+      ui.nextBtn.hidden = !showStepBtns;
+      ui.prevBtn.disabled = !plState.hasPrev;
+      ui.nextBtn.disabled = !plState.hasNext;
+
+      ui.queueBtn.hidden = plState.totalLoaded === 0;
+      ui.queueCountEl.textContent = plState.hasMoreTail ? `${plState.totalLoaded}+` : String(plState.totalLoaded);
+      const isMiniQueueOpen = Boolean(playlistOpen && (!playlistAnchorEl || !dialog.contains(playlistAnchorEl)));
+      ui.queueBtn.setAttribute("aria-pressed", String(isMiniQueueOpen));
+      ui.queueBtn.setAttribute("aria-expanded", String(isMiniQueueOpen));
     } else {
       ui.prevBtn.hidden = true;
       ui.nextBtn.hidden = true;
+      ui.queueBtn.hidden = true;
     }
   }
 
@@ -426,7 +1150,7 @@ export function createMediaPreview(dialog, {
     bgSwitchController?.abort();
     bgSwitchController = null;
     if (!bgSession) {
-      hideMiniPlayer();
+      if (!hydratedPausedActive) hideMiniPlayer();
       return;
     }
     const prev = bgSession;
@@ -434,12 +1158,44 @@ export function createMediaPreview(dialog, {
     clearMediaSessionMetadata();
     hideMiniPlayer();
     destroySession(prev);
+    if (prev.kind === "video") {
+      resumeSuspendedAudioIfIdle();
+    }
+  }
+
+  function clearEntireAudioPlaylist() {
+    setPlaylistOpen(false);
+    hydratedPausedActive = false;
+    destroySuspendedAudioSession();
+    if (bgSession?.kind === "audio") {
+      const prev = bgSession;
+      bgSession = null;
+      clearMediaSessionMetadata();
+      hideMiniPlayer();
+      destroySession(prev);
+    } else if (!bgSession) {
+      hideMiniPlayer();
+    }
+    playlist.clear();
+    clearPersistedPlaylist();
+    if (fgSession?.kind === "audio" && dialog.open) {
+      clearForeground();
+      dialog.close();
+    } else {
+      syncActiveAudioDeckPlaylistUI();
+    }
   }
 
   function parkForegroundSession() {
     if (!fgSession || fgSession.destroyed) return;
     if (bgSession && bgSession !== fgSession) {
-      destroyBackgroundSession();
+      const old = bgSession;
+      bgSession = null;
+      destroySession(old);
+    }
+    if (fgSession.kind === "audio") {
+      hydratedPausedActive = false;
+      destroySuspendedAudioSession();
     }
     const sess = fgSession;
     fgSession = null;
@@ -449,6 +1205,9 @@ export function createMediaPreview(dialog, {
     bgSession = sess;
     syncMiniPlayerUI();
     syncMediaSessionMetadata();
+    if (sess.kind === "audio") {
+      persistPlaylistNow();
+    }
   }
 
   function syncDialogHeaderAndActions(position) {
@@ -503,18 +1262,39 @@ export function createMediaPreview(dialog, {
   }
 
   async function restoreBackgroundToDialog() {
+    if (!bgSession && hydratedPausedActive) {
+      const curTrack = playlist.getState().currentTrack;
+      if (!curTrack) return;
+      hydratedPausedActive = false;
+      hideMiniPlayer();
+      const plTracks = playlist.getState().displayTracks;
+      items = plTracks.map((t) => ({ item: t, type: previewType(t) || t.mime || "audio/mpeg" }));
+      const idx = Math.max(0, items.findIndex((it) => it.item.id === curTrack.id));
+      await show(idx);
+      return;
+    }
     if (!bgSession || bgSession.destroyed) return;
     bgSwitchController?.abort();
     bgSwitchController = null;
     isRestoringBg = true;
     try {
+      setPlaylistOpen(false);
       const sess = bgSession;
       bgSession = null;
       clearMediaSessionMetadata();
       hideMiniPlayer();
 
       clearForeground();
-      if (Array.isArray(sess.playlist) && sess.playlist.length > 0) {
+      if (sess.kind === "audio" && playlist.getState().totalLoaded > 0) {
+        const plTracks = playlist.getState().tracks;
+        if (Array.isArray(sess.playlist) && sess.playlist.some((it) => it.item.id === sess.item.id)) {
+          items = sess.playlist;
+        } else {
+          items = plTracks.map((t) => ({ item: t, type: previewType(t) || t.mime || "audio/mpeg" }));
+        }
+        const foundIdx = items.findIndex((entry) => entry.item.id === sess.item.id);
+        index = foundIdx >= 0 ? foundIdx : 0;
+      } else if (Array.isArray(sess.playlist) && sess.playlist.length > 0) {
         items = sess.playlist;
         const foundIdx = items.findIndex((entry) => entry.item.id === sess.item.id);
         index = foundIdx >= 0 ? foundIdx : Math.max(0, Math.min(items.length - 1, sess.playlistIndex || 0));
@@ -529,6 +1309,7 @@ export function createMediaPreview(dialog, {
       clearLocalizedValue(status);
       status.textContent = "";
       content.replaceChildren(sess.player.element);
+      syncActiveAudioDeckPlaylistUI();
 
       if (!dialog.open) {
         dialog.showModal();
@@ -545,6 +1326,54 @@ export function createMediaPreview(dialog, {
     } finally {
       isRestoringBg = false;
     }
+  }
+
+  async function handleAudioSessionError(sess) {
+    if (sess.destroyed) return;
+    const isManagedAudio = sess.kind === "audio" && playlist.getState().totalLoaded > 0;
+    if (!isManagedAudio) {
+      if (fgSession === sess) {
+        fgSession = null;
+        destroySession(sess);
+        content.replaceChildren();
+        localizeValue(status, () => translate("浏览器无法预览此文件，请下载后打开。"));
+      } else if (bgSession === sess) {
+        destroyBackgroundSession();
+      }
+      return;
+    }
+
+    const failedName = sess.item?.name || "";
+    const wasForeground = fgSession === sess && dialog.open;
+    const wasBackground = bgSession === sess;
+    if (!wasForeground && !wasBackground) return;
+
+    const failRes = await playlist.recordPlaybackFailure(sess.item.id);
+    if (failRes.circuitBroken || !failRes.nextTrack) {
+      if (failRes.circuitBroken) {
+        onPlaylistNotice?.(translate("连续多首音频无法播放，已自动暂停"), "warning");
+      }
+      if (wasForeground) {
+        fgSession = null;
+        destroySession(sess);
+        content.replaceChildren();
+        localizeValue(status, () => translate("浏览器无法预览此文件，请下载后打开。"));
+      } else if (wasBackground) {
+        destroyBackgroundSession();
+      }
+      persistPlaylistNow();
+      return;
+    }
+
+    onPlaylistNotice?.(translate("「{name}」无法播放，已自动跳至下一首", { name: failedName }), "warning");
+    setTimeout(() => {
+      if (playlist.getState().currentId !== failRes.nextTrack.id) return;
+      if (wasForeground && dialog.open) {
+        void loadTrackIntoForegroundAudio(failRes.nextTrack, { autoPlay: true });
+      } else {
+        void loadTrackIntoBackgroundAudio(failRes.nextTrack, { autoPlay: true });
+      }
+    }, 280);
   }
 
   async function createRichMediaSession(item, type, playlistSnapshot, playlistPosition, controller, { autoPlay = false } = {}) {
@@ -591,6 +1420,10 @@ export function createMediaPreview(dialog, {
       onMetadata: (runtime) => {
         if (sess.destroyed) return;
         sess.runtimeMeta = mergeMediaMeta(runtime, sess.runtimeMeta);
+        if (kind === "audio") {
+          playlist.recordPlaybackSuccess();
+          playlist.syncEntriesUpdated([{ id: item.id, mediaMeta: sess.runtimeMeta }]);
+        }
         if (fgSession === sess && dialog.open) {
           renderDetails(item, "", sess.runtimeMeta);
         }
@@ -603,7 +1436,7 @@ export function createMediaPreview(dialog, {
         if (sess.destroyed) return;
         sess.coverSrc = coverSrc || "";
         if (bgSession === sess) {
-          syncMiniPlayerCover();
+          syncMiniPlayerUI();
           syncMediaSessionMetadata();
         }
       },
@@ -617,15 +1450,7 @@ export function createMediaPreview(dialog, {
         }
       },
       onError: () => {
-        if (sess.destroyed) return;
-        if (fgSession === sess) {
-          fgSession = null;
-          destroySession(sess);
-          content.replaceChildren();
-          localizeValue(status, () => translate("浏览器无法预览此文件，请下载后打开。"));
-        } else if (bgSession === sess) {
-          destroyBackgroundSession();
-        }
+        void handleAudioSessionError(sess);
       }
     };
 
@@ -660,7 +1485,13 @@ export function createMediaPreview(dialog, {
           ...commonOpts,
           coverUrl: resolved?.coverUrl || "",
           inMemoryBlob: resolved?.inMemoryBlob || null,
-          downloadUrl: resolved?.downloadUrl || ""
+          downloadUrl: resolved?.downloadUrl || "",
+          onCyclePlayOrder: () => {
+            playlist.cyclePlayOrder();
+          },
+          onToggleQueue: (anchorBtn) => {
+            togglePlaylistPopover(anchorBtn);
+          }
         });
 
     sess.player = player;
@@ -669,26 +1500,35 @@ export function createMediaPreview(dialog, {
 
     const onMediaTick = () => {
       if (bgSession === sess) syncMiniPlayerUI();
+      if (playlistOpen && sess.kind === "audio") {
+        renderVirtualPlaylistRows(false);
+      }
+    };
+    const onMediaPlaying = () => {
+      if (sess.kind === "audio") playlist.recordPlaybackSuccess();
+      onMediaTick();
     };
     const onMediaEnded = () => {
-      if (bgSession !== sess) return;
-      if (sess.kind === "audio" && !sess.mediaEl.loop) {
-        const nextAudioIdx = findAdjacentAudioIndex(sess.playlist, sess.playlistIndex, 1);
-        if (nextAudioIdx >= 0) {
-          void switchBackgroundAudioTrack(1);
-          return;
-        }
+      if (sess.kind !== "audio") {
+        if (bgSession === sess) syncMiniPlayerUI();
+        return;
       }
-      syncMiniPlayerUI();
+      if (fgSession === sess && dialog.open) {
+        void stepAudioPlaylist(1, "ended");
+      } else if (bgSession === sess) {
+        void stepAudioPlaylist(1, "ended");
+      }
     };
     for (const evt of ["play", "pause", "timeupdate", "durationchange", "loadedmetadata"]) {
       sess.mediaEl.addEventListener(evt, onMediaTick);
     }
+    sess.mediaEl.addEventListener("playing", onMediaPlaying);
     sess.mediaEl.addEventListener("ended", onMediaEnded);
     sess.unbindMediaEvents = () => {
       for (const evt of ["play", "pause", "timeupdate", "durationchange", "loadedmetadata"]) {
         sess.mediaEl.removeEventListener(evt, onMediaTick);
       }
+      sess.mediaEl.removeEventListener("playing", onMediaPlaying);
       sess.mediaEl.removeEventListener("ended", onMediaEnded);
     };
 
@@ -708,42 +1548,166 @@ export function createMediaPreview(dialog, {
     return sess;
   }
 
-  async function switchBackgroundAudioTrack(step) {
-    if (!bgSession || bgSession.kind !== "audio") return;
-    const targetIdx = findAdjacentAudioIndex(bgSession.playlist, bgSession.playlistIndex, step);
-    if (targetIdx < 0) return;
-    const playlistSnapshot = bgSession.playlist;
-    const nextEntry = playlistSnapshot[targetIdx];
-    if (!nextEntry) return;
-
+  async function loadTrackIntoBackgroundAudio(track, { autoPlay = true } = {}) {
+    if (!track || typeof resolveMediaSource !== "function") return false;
+    const type = previewType(track) || track.mime || "audio/mpeg";
     bgSwitchController?.abort();
     const controller = new AbortController();
     bgSwitchController = controller;
     try {
       const nextSess = await createRichMediaSession(
-        nextEntry.item,
-        nextEntry.type,
-        playlistSnapshot,
-        targetIdx,
+        track,
+        type,
+        items.slice(),
+        index,
         controller,
-        { autoPlay: true }
+        { autoPlay }
       );
       if (!nextSess || controller.signal.aborted) {
         destroySession(nextSess);
-        return;
+        return false;
       }
+      hydratedPausedActive = false;
+      destroySuspendedAudioSession();
       const oldSess = bgSession;
       ensureBgPark().append(nextSess.player.element);
       bgSession = nextSess;
       destroySession(oldSess);
+      syncActiveAudioDeckPlaylistUI();
       syncMiniPlayerUI();
       syncMediaSessionMetadata();
+      persistPlaylistNow();
+      return true;
     } catch {
-      // Keep existing state clean if aborted or failed
+      return false;
     } finally {
       if (bgSwitchController === controller) bgSwitchController = null;
     }
   }
+
+  async function loadTrackIntoForegroundAudio(track, { autoPlay = true } = {}) {
+    if (!track || typeof resolveMediaSource !== "function") return false;
+    const type = previewType(track) || track.mime || "audio/mpeg";
+    const foundInItems = items.findIndex((entry) => entry.item.id === track.id);
+    if (foundInItems >= 0) {
+      index = foundInItems;
+    } else {
+      const plTracks = playlist.getState().tracks;
+      items = plTracks.map((t) => ({ item: t, type: previewType(t) || t.mime || "audio/mpeg" }));
+      index = Math.max(0, items.findIndex((entry) => entry.item.id === track.id));
+    }
+
+    clearForeground();
+    const controller = new AbortController();
+    request = controller;
+    syncDialogHeaderAndActions(index);
+    renderDetails(track);
+    localizeValue(status, () => translate("正在加载预览…"));
+
+    const sess = await createRichMediaSession(track, type, items.slice(), index, controller, { autoPlay });
+    if (!sess || controller.signal.aborted || !dialog.open) {
+      destroySession(sess);
+      return false;
+    }
+    hydratedPausedActive = false;
+    destroySuspendedAudioSession();
+    fgSession = sess;
+    renderDetails(track, "", sess.runtimeMeta);
+    clearLocalizedValue(status);
+    status.textContent = "";
+    content.append(sess.player.element);
+    syncActiveAudioDeckPlaylistUI();
+    persistPlaylistNow();
+    return true;
+  }
+
+  async function materializeHydratedAndPlay() {
+    const curTrack = playlist.getState().currentTrack;
+    if (!curTrack) return;
+    await loadTrackIntoBackgroundAudio(curTrack, { autoPlay: true });
+  }
+
+  async function activatePlaylistTrack(trackId) {
+    const selected = playlist.selectTrack(trackId);
+    if (!selected) return;
+    if (fgSession?.kind === "audio" && dialog.open) {
+      if (fgSession.item.id === selected.id) {
+        if (fgSession.mediaEl.paused) fgSession.player.togglePlay?.();
+        return;
+      }
+      await loadTrackIntoForegroundAudio(selected, { autoPlay: true });
+      return;
+    }
+    if (bgSession?.kind === "audio" && bgSession.item.id === selected.id) {
+      if (bgSession.mediaEl.paused) bgSession.player.togglePlay?.();
+      return;
+    }
+    await loadTrackIntoBackgroundAudio(selected, { autoPlay: true });
+  }
+
+  async function stepAudioPlaylist(direction, trigger = "user") {
+    const activeSess = (fgSession?.kind === "audio" && dialog.open) ? fgSession : bgSession;
+    const res = direction > 0
+      ? await playlist.resolveNextTrack({ trigger })
+      : await playlist.resolvePrevTrack();
+
+    if (res.replayOne) {
+      activeSess?.player?.replayFromStart?.();
+      return;
+    }
+    if (res.restartCurrent) {
+      if (activeSess?.mediaEl) {
+        try { activeSess.mediaEl.currentTime = 0; } catch {}
+      }
+      return;
+    }
+    if (res.endedAll || !res.track) {
+      syncMiniPlayerUI();
+      renderVirtualPlaylistRows(true);
+      return;
+    }
+
+    if (fgSession?.kind === "audio" && dialog.open) {
+      if (fgSession.item.id === res.track.id) {
+        fgSession.player.replayFromStart?.();
+      } else {
+        await loadTrackIntoForegroundAudio(res.track, { autoPlay: true });
+      }
+    } else if (bgSession?.kind === "audio" && bgSession.item.id === res.track.id) {
+      bgSession.player.replayFromStart?.();
+    } else {
+      await loadTrackIntoBackgroundAudio(res.track, { autoPlay: true });
+    }
+  }
+
+  async function removePlaylistTrackWithSync(trackId) {
+    const res = playlist.removeTrack(trackId);
+    if (!res.removed) return;
+    if (!res.nextTrack) {
+      clearEntireAudioPlaylist();
+      return;
+    }
+    if (res.currentRemoved) {
+      if (fgSession?.kind === "audio" && dialog.open) {
+        await loadTrackIntoForegroundAudio(res.nextTrack, { autoPlay: !fgSession.mediaEl.paused });
+      } else if (bgSession?.kind === "audio") {
+        await loadTrackIntoBackgroundAudio(res.nextTrack, { autoPlay: !bgSession.mediaEl.paused });
+      } else {
+        syncMiniPlayerUI();
+      }
+    }
+    persistPlaylistNow();
+  }
+
+  playlist.subscribe(() => {
+    syncActiveAudioDeckPlaylistUI();
+    syncMiniPlayerUI();
+    syncMediaSessionMetadata();
+    if (playlistOpen) {
+      renderVirtualPlaylistRows(true);
+    }
+    schedulePersistPlaylist();
+  });
 
   function pulseNavButton(btn) {
     if (!btn) return;
@@ -848,14 +1812,38 @@ export function createMediaPreview(dialog, {
     });
   }
 
-  async function show(position) {
+  async function show(position, { syncPlaylistFromView = true } = {}) {
     if (position < 0 || position >= items.length) return;
     const target = items[position];
+    const targetIsAudio = Boolean(target.type && target.type.startsWith("audio/"));
+    const targetIsVideo = Boolean(target.type && target.type.startsWith("video/"));
+
+    if (targetIsAudio && syncPlaylistFromView) {
+      playlist.openFromView(
+        target.item,
+        items.map((it) => it.item),
+        typeof getViewContext === "function" ? getViewContext() : null
+      );
+    }
+
     if (bgSession && !bgSession.destroyed && bgSession.item.id === target.item.id) {
       bgSession.playlist = items.slice();
       bgSession.playlistIndex = position;
       await restoreBackgroundToDialog();
       return;
+    }
+    if (suspendedAudioSession && !suspendedAudioSession.destroyed && suspendedAudioSession.item.id === target.item.id) {
+      playlist.setSuspendedByVideo(false);
+      bgSession = suspendedAudioSession;
+      suspendedAudioSession = null;
+      bgSession.playlist = items.slice();
+      bgSession.playlistIndex = position;
+      await restoreBackgroundToDialog();
+      return;
+    }
+
+    if (targetIsVideo) {
+      suspendAudioForVideo();
     }
 
     index = position;
@@ -889,9 +1877,14 @@ export function createMediaPreview(dialog, {
     }
     try {
       const isRichMedia = /^(audio|video)\//.test(type);
-      if (isRichMedia && bgSession) {
+      if (targetIsAudio) {
+        hydratedPausedActive = false;
+        destroySuspendedAudioSession();
+        if (bgSession) destroyBackgroundSession();
+      } else if (targetIsVideo && bgSession?.kind === "video") {
         destroyBackgroundSession();
       }
+
       if (isRichMedia && typeof resolveMediaSource === "function") {
         const sess = await createRichMediaSession(item, type, items.slice(), index, controller);
         if (!sess || controller.signal.aborted || !dialog.open) {
@@ -903,6 +1896,7 @@ export function createMediaPreview(dialog, {
         clearLocalizedValue(status);
         status.textContent = "";
         content.append(sess.player.element);
+        syncActiveAudioDeckPlaylistUI();
         return;
       }
       if (isDocumentPreview(type) || isRichMedia) {
@@ -1064,14 +2058,85 @@ export function createMediaPreview(dialog, {
   });
   dialog.addEventListener("close", () => {
     if (dialog.open) return;
+    if (playlistOpen && playlistAnchorEl && dialog.contains(playlistAnchorEl)) {
+      setPlaylistOpen(false);
+    }
+    const closingVideo = fgSession?.kind === "video";
     if (fgSession && !fgSession.destroyed) {
-      const keepAudio = fgSession.kind === "audio" && !fgSession.mediaEl.paused && !fgSession.mediaEl.ended;
+      const plState = playlist.getState();
+      const keepAudioPlaying = fgSession.kind === "audio" && !fgSession.mediaEl.paused && !fgSession.mediaEl.ended;
+      const keepProtectedCustomAudio = fgSession.kind === "audio" && plState.mode === "custom" && plState.totalLoaded > 0;
       const keepVideoPip = fgSession.kind === "video" && document.pictureInPictureElement === fgSession.mediaEl;
-      if (keepAudio || keepVideoPip) {
+      if (keepAudioPlaying || keepProtectedCustomAudio || keepVideoPip) {
         parkForegroundSession();
+      } else if (fgSession.kind === "audio") {
+        // Paused context-mode close: clean up cleanly without leaving mini-player
+        playlist.clear();
+        clearPersistedPlaylist();
       }
     }
     clearForeground();
+    if (closingVideo && !bgSession) {
+      resumeSuspendedAudioIfIdle();
+    }
+    if (playlistOpen) {
+      syncPlaylistPopoverHost({ forceTop: true });
+    }
+  });
+
+  // Global observers & listeners for Top-Layer Playlist Popover
+  if (typeof MutationObserver === "function" && document.documentElement) {
+    const dlgObserver = new MutationObserver((mutations) => {
+      if (!playlistOpen) return;
+      let dialogChanged = false;
+      for (const m of mutations) {
+        if (m.type === "attributes" && m.target?.nodeName === "DIALOG") {
+          dialogChanged = true;
+          break;
+        }
+        if (m.type === "childList") {
+          for (const n of m.addedNodes) {
+            if (n?.nodeName === "DIALOG") { dialogChanged = true; break; }
+          }
+          if (dialogChanged) break;
+          for (const n of m.removedNodes) {
+            if (n?.nodeName === "DIALOG") { dialogChanged = true; break; }
+          }
+          if (dialogChanged) break;
+        }
+      }
+      if (dialogChanged) {
+        queueMicrotask(() => syncPlaylistPopoverHost({ forceTop: true }));
+      }
+    });
+    dlgObserver.observe(document.documentElement, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ["open"]
+    });
+  }
+
+  document.addEventListener("pointerdown", (event) => {
+    if (!playlistOpen || !playlistUi || playlistUi.dragging) return;
+    if (playlistUi.root.contains(event.target)) return;
+    if (event.target?.closest?.(".tcd-queue-toggle-btn, .tcd-mini-queue-btn")) return;
+    setPlaylistOpen(false);
+  });
+
+  document.addEventListener("keydown", (event) => {
+    if (playlistOpen && event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      setPlaylistOpen(false);
+    }
+  }, true);
+
+  window.addEventListener("resize", () => {
+    if (playlistOpen) {
+      positionPlaylistPopover();
+      renderVirtualPlaylistRows(false);
+    }
   });
 
   function navigateByArrow(key) {
@@ -1136,14 +2201,161 @@ export function createMediaPreview(dialog, {
     }
   });
 
+  // ==========================================================================
+  // Public High-Level Playlist & Persistence Controller Methods
+  // ==========================================================================
+
+  async function playNextTrack(entry) {
+    if (!isPlayableAudioEntry(entry, { isLocalMode: Boolean(isLocalMode()) })) {
+      return null;
+    }
+    const res = playlist.playNext(entry);
+    if (!res) return null;
+    if (res.startedNew && !fgSession && !bgSession) {
+      await loadTrackIntoBackgroundAudio(res.track, { autoPlay: true });
+    } else {
+      persistPlaylistNow();
+    }
+    return res;
+  }
+
+  async function enqueueTracks(entries, {
+    replace = false,
+    autoPlay = false,
+    sortNatural = false,
+    rootFolderId = null,
+    folderMap = null
+  } = {}) {
+    const res = playlist.enqueue(entries, {
+      replace,
+      sortNatural,
+      rootFolderId,
+      folderMap
+    });
+    if (!res.totalCount) {
+      if (replace) clearEntireAudioPlaylist();
+      return res;
+    }
+    const curTrack = playlist.getState().currentTrack;
+    if (replace && curTrack) {
+      if (fgSession?.kind === "audio" && dialog.open) {
+        await loadTrackIntoForegroundAudio(curTrack, { autoPlay: true });
+      } else {
+        await loadTrackIntoBackgroundAudio(curTrack, { autoPlay: true });
+      }
+    } else if ((autoPlay || res.startedNew) && curTrack && !fgSession && !bgSession) {
+      await loadTrackIntoBackgroundAudio(curTrack, { autoPlay: true });
+    } else {
+      persistPlaylistNow();
+    }
+    return res;
+  }
+
+  function restorePersistedPlaylist() {
+    if (fgSession || bgSession || suspendedAudioSession) return false;
+    const key = resolvedStorageKey();
+    if (!key) return false;
+    const raw = readStorage(key, playlistStorageKind);
+    if (!raw) return false;
+    let parsed = null;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      removeStorage(key, playlistStorageKind);
+      return false;
+    }
+    if (!playlist.hydrateFromStorage(parsed)) {
+      removeStorage(key, playlistStorageKind);
+      return false;
+    }
+    hydratedPausedActive = true;
+    syncMiniPlayerUI();
+    syncMediaSessionMetadata();
+    return true;
+  }
+
+  function syncEntriesUpdated(updatedEntries) {
+    const res = playlist.syncEntriesUpdated(updatedEntries);
+    if (res.updatedCount > 0) {
+      const curTrack = playlist.getState().currentTrack;
+      if (curTrack && fgSession?.kind === "audio" && fgSession.item.id === curTrack.id && dialog.open) {
+        fgSession.item = { ...fgSession.item, name: curTrack.name };
+        title.textContent = curTrack.name;
+        title.title = curTrack.name;
+        renderDetails(fgSession.item, "", fgSession.runtimeMeta);
+      }
+      if (curTrack && bgSession?.kind === "audio" && bgSession.item.id === curTrack.id) {
+        bgSession.item = { ...bgSession.item, name: curTrack.name };
+        syncMiniPlayerUI();
+      }
+      persistPlaylistNow();
+    }
+    return res;
+  }
+
+  async function syncEntriesRemoved(opts) {
+    const res = playlist.syncEntriesRemoved(opts);
+    if (res.removedCount === 0) return res;
+    if (!res.nextTrack && playlist.getState().totalLoaded === 0) {
+      clearEntireAudioPlaylist();
+      return res;
+    }
+    if (res.currentRemoved && res.nextTrack) {
+      if (fgSession?.kind === "audio" && dialog.open) {
+        await loadTrackIntoForegroundAudio(res.nextTrack, { autoPlay: !fgSession.mediaEl.paused });
+      } else if (bgSession?.kind === "audio") {
+        await loadTrackIntoBackgroundAudio(res.nextTrack, { autoPlay: !bgSession.mediaEl.paused });
+      } else if (suspendedAudioSession) {
+        destroySuspendedAudioSession();
+        hydratedPausedActive = true;
+      } else {
+        syncMiniPlayerUI();
+      }
+    }
+    persistPlaylistNow();
+    return res;
+  }
+
+  function syncEntriesMoved(opts) {
+    const res = playlist.syncEntriesMoved(opts);
+    if (res.updatedCount > 0 || res.removedCount > 0) {
+      persistPlaylistNow();
+    }
+    return res;
+  }
+
+  function syncEntriesAdded(addedEntries) {
+    const res = playlist.syncEntriesAdded(addedEntries);
+    if (res.addedCount > 0) {
+      persistPlaylistNow();
+    }
+    return res;
+  }
+
   const openPreview = (selected, entries) => {
     items = entries.filter(item => item.kind !== "folder").map(item => ({ item, type: previewType(item) }));
     return show(items.findIndex(({ item }) => item.id === selected.id));
   };
+  openPreview.playlist = playlist;
+  openPreview.playNextTrack = playNextTrack;
+  openPreview.enqueueTracks = enqueueTracks;
+  openPreview.togglePlaylistPopover = togglePlaylistPopover;
+  openPreview.restorePersistedPlaylist = restorePersistedPlaylist;
+  openPreview.syncEntriesUpdated = syncEntriesUpdated;
+  openPreview.syncEntriesRemoved = syncEntriesRemoved;
+  openPreview.syncEntriesMoved = syncEntriesMoved;
+  openPreview.syncEntriesAdded = syncEntriesAdded;
   openPreview.stopBackground = destroyBackgroundSession;
-  openPreview.stopAll = () => {
+  openPreview.stopAll = ({ clearStorage = false } = {}) => {
+    setPlaylistOpen(false);
+    hydratedPausedActive = false;
+    destroySuspendedAudioSession();
     destroyBackgroundSession();
     clearForeground();
+    playlist.clear();
+    if (clearStorage) {
+      clearPersistedPlaylist();
+    }
     if (dialog.open) dialog.close();
   };
   return openPreview;

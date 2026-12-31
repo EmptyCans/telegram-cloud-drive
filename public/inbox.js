@@ -16,7 +16,7 @@ import { matchSidecarTracks, splitFileStem } from "./media-tracks.js";
 import { mountDiagnosticsConsole } from "./diagnostics.js";
 import { bindViewSwitch } from "./view-switch.js";
 import { createUploadFeedback, droppedItems, pastedFiles, selectedDirectoryItems, uploadDirectories, uploadFile } from "./uploads.js";
-import { bindAddDock, bindFilterDrawer, bindSidebarTreeToggle, copyTextSafely, createContextMenuController, createFloatingActionMenuController, createMoreIcon, createToastManager, enhanceSelects, joinMenuGroups, promptInput, runVisualRefresh, setAlertBox, syncHeaderHeight } from "./ui-feedback.js";
+import { bindAddDock, bindFilterDrawer, bindSidebarTreeToggle, choiceDialog, copyTextSafely, createContextMenuController, createFloatingActionMenuController, createMoreIcon, createToastManager, enhanceSelects, joinMenuGroups, promptInput, runVisualRefresh, setAlertBox, syncHeaderHeight } from "./ui-feedback.js";
 
 const $ = (id) => document.getElementById(id);
 localizeDrive();
@@ -85,6 +85,9 @@ let loadingMore = false;
 let searchTimer;
 let treeSnapshot;
 let folderCodeById = new Map();
+let inboxFoldersById = new Map();
+let sharedRootId = "";
+let inboxPlaylistRestored = false;
 let uploadAbort = null;
 
 const setSidebarOpen = bindSidebarTreeToggle({
@@ -256,6 +259,35 @@ async function resolveInboxSidecars(item, signal) {
   }).map((t) => ({ ...t, credentials: "omit" }));
 }
 
+function inboxFolderPath(folderId) {
+  const chain = [];
+  const seen = new Set();
+  for (let cur = inboxFoldersById.get(folderId); cur && !seen.has(cur.id); cur = inboxFoldersById.get(cur.parent_id)) {
+    seen.add(cur.id);
+    chain.unshift(cur);
+    if (sharedRootId && cur.id === sharedRootId) break;
+  }
+  return chain;
+}
+
+function resolveInboxFolderLabel(parentId) {
+  if (!parentId) return "/";
+  const chain = inboxFolderPath(parentId);
+  if (!chain.length) return "";
+  return "/" + chain.map((f) => f.name).join("/");
+}
+
+function isInboxFolderInScope(parentId, scopeRootId) {
+  if (!parentId || !scopeRootId) return false;
+  if (parentId === scopeRootId) return true;
+  const seen = new Set();
+  for (let cur = inboxFoldersById.get(parentId); cur && !seen.has(cur.id); cur = inboxFoldersById.get(cur.parent_id)) {
+    seen.add(cur.id);
+    if (cur.id === scopeRootId) return true;
+  }
+  return false;
+}
+
 const preview = createMediaPreview($("inbox-preview"), {
   load: async (item, _type, signal) => (await request(fileAddress(item), { signal })).blob(),
   download: downloadFile,
@@ -283,6 +315,46 @@ const preview = createMediaPreview($("inbox-preview"), {
     };
   },
   resolveSidecars: resolveInboxSidecars,
+  fetchContextPage: async ({ source, offset, limit, signal }) => {
+    const typeParam = source.queryAudioOnly ? "audio" : (source.fileType || "");
+    const targetCode = source.folderCode || folderCode;
+    const resp = await request(folderQuery({
+      q: source.query || "",
+      type: typeParam,
+      sort: source.sort || "created-desc",
+      offset: String(offset),
+      limit: String(limit),
+      tree: "0",
+      ...(source.recursive ? { recursive: "1" } : {})
+    }, targetCode), { signal });
+    return resp.json();
+  },
+  getViewContext: () => ({
+    scope: "inbox",
+    parentId: currentFolderId || null,
+    folderCode,
+    query,
+    tag: "",
+    fileType,
+    sort,
+    recursive: isRecursiveResults,
+    pageOffset: 0,
+    rawPageCount: visibleEntries.length,
+    hasMore
+  }),
+  resolveFolderLabel: resolveInboxFolderLabel,
+  isFolderInScope: isInboxFolderInScope,
+  onLargeFolderConfirm: ({ loadedCount }) => choiceDialog({
+    title: "播放列表",
+    message: translate("当前目录已加载 {count} 首音频，是否继续加载剩余全部音频？", { count: loadedCount }),
+    choices: [
+      { label: translate("继续全部加载"), value: "all", primary: true },
+      { label: translate("仅使用已加载曲目"), value: "partial" }
+    ]
+  }, translate).then((choice) => choice === "all"),
+  onPlaylistNotice: (msg, level) => toasts.show(msg, { level: level || "info" }),
+  playlistStorageKey: () => `tcd-playlist-inbox:${rootFolderCode || folderCode}`,
+  playlistStorageKind: "session",
   allowLocalTrackLoad: false,
   translate
 });
@@ -765,6 +837,13 @@ async function loadFolder(target = folderCode, offsetPage = 0, historyMode, filt
   mkdir.hidden = readOnly;
   $("inbox-entries").classList.toggle("is-image-host", isImageHost);
   if (data.folders) {
+    inboxFoldersById = new Map(
+      data.folders
+        .filter((f) => f?.id)
+        .map((f) => [f.id, f])
+    );
+    if (data.rootId) sharedRootId = data.rootId;
+    else if (data.root && data.id) sharedRootId = data.id;
     folderCodeById = new Map(
       data.folders
         .filter((f) => f?.id && f?.folder_code)
@@ -1217,6 +1296,10 @@ async function openSharedFolder() {
     if (startLoading) startLoading.hidden = true;
     panel.hidden = false;
     syncInboxListColumns();
+    if (!inboxPlaylistRestored) {
+      inboxPlaylistRestored = true;
+      preview.restorePersistedPlaylist();
+    }
   } catch (error) {
     if (startLoading) startLoading.hidden = true;
     startMessage.textContent = error.message;

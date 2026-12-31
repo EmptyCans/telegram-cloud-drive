@@ -46,7 +46,8 @@ export function normalizePlaylistTrack(entry, { resolveFolderLabel = null } = {}
     mediaMeta,
     ...(entry.folder_file_code ? { folder_file_code: String(entry.folder_file_code) } : {}),
     ...(entry.share_code ? { share_code: String(entry.share_code) } : {}),
-    ...(entry.created_at ? { created_at: String(entry.created_at) } : {})
+    ...(entry.created_at ? { created_at: String(entry.created_at) } : {}),
+    ...(Array.isArray(entry.tags) && entry.tags.length ? { tags: entry.tags.slice() } : {})
   };
 }
 
@@ -545,7 +546,13 @@ export function createAudioPlaylistController({
       let promptChecked = false;
       const newlyDiscoveredIds = [];
 
-      if (contextSource.headOffset > 0) {
+      if (!contextSource.queryAudioOnly) {
+        contextSource.queryAudioOnly = true;
+        contextSource.headOffset = 0;
+        contextSource.tailOffset = 0;
+        contextSource.hasMoreTail = true;
+        contextSource.offsetDrifted = false;
+      } else if (contextSource.headOffset > 0) {
         const beforeIds = new Set(tracks.map((t) => t.id));
         await ensureHeadLoadedFromZero();
         if (expectedEpoch !== sourceEpoch || mode !== "context" || !contextSource) return;
@@ -704,6 +711,15 @@ export function createAudioPlaylistController({
     const rawCount = Number.isFinite(sourceDescriptor?.rawPageCount)
       ? Number(sourceDescriptor.rawPageCount)
       : (Array.isArray(visibleEntries) ? visibleEntries.length : tracks.length);
+    const rawAudioInPage = Array.isArray(visibleEntries)
+      ? visibleEntries.filter((item) => isAudioEntry(item)).length
+      : tracks.length;
+    const viewFileType = String(sourceDescriptor?.fileType || "");
+    const queryAudioOnly = viewFileType === "audio" || pageOffset === 0;
+    const initialHeadOffset = viewFileType === "audio" ? pageOffset : (queryAudioOnly ? 0 : pageOffset);
+    const initialTailOffset = queryAudioOnly
+      ? initialHeadOffset + Math.max(0, viewFileType === "audio" ? rawCount : rawAudioInPage)
+      : pageOffset + Math.max(0, rawCount);
 
     contextSource = sourceDescriptor
       ? {
@@ -712,10 +728,12 @@ export function createAudioPlaylistController({
           folderCode: sourceDescriptor.folderCode ?? null,
           query: String(sourceDescriptor.query || ""),
           tag: String(sourceDescriptor.tag || ""),
+          fileType: viewFileType,
+          queryAudioOnly,
           sort: String(sourceDescriptor.sort || "created-desc"),
           recursive: Boolean(sourceDescriptor.recursive),
-          headOffset: pageOffset,
-          tailOffset: pageOffset + Math.max(0, rawCount),
+          headOffset: initialHeadOffset,
+          tailOffset: initialTailOffset,
           hasMoreTail: Boolean(sourceDescriptor.hasMore),
           watermarkSeq: Number(sourceDescriptor.headSeq) || 0,
           offsetDrifted: false,
@@ -1404,6 +1422,8 @@ export function createAudioPlaylistController({
             folderCode: contextSource.folderCode,
             query: contextSource.query,
             tag: contextSource.tag,
+            fileType: contextSource.fileType || "",
+            queryAudioOnly: contextSource.queryAudioOnly !== false,
             sort: contextSource.sort,
             recursive: contextSource.recursive,
             headOffset: contextSource.headOffset,
@@ -1454,6 +1474,8 @@ export function createAudioPlaylistController({
         folderCode: cs.folderCode ?? null,
         query: String(cs.query || ""),
         tag: String(cs.tag || ""),
+        fileType: String(cs.fileType || ""),
+        queryAudioOnly: cs.queryAudioOnly !== false,
         sort: String(cs.sort || "created-desc"),
         recursive: Boolean(cs.recursive),
         headOffset: Math.max(0, Number(cs.headOffset) || 0),

@@ -267,6 +267,49 @@ export function formatMediaDuration(seconds) {
   return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
 }
 
+export function playOrderLabelKey(playOrder) {
+  if (playOrder === "sequential") return "顺序播放";
+  if (playOrder === "one") return "单曲循环";
+  if (playOrder === "shuffle") return "随机播放";
+  return "列表循环";
+}
+
+export function createPlayOrderIcon(playOrder, size = 15.5) {
+  if (playOrder === "sequential") {
+    return makeSvg(["M3 7h15", "m14 3 4 4-4 4", "M3 17h18"], size);
+  }
+  if (playOrder === "one") {
+    return makeSvg([
+      "m17 2 4 4-4 4",
+      "M3 11v-1a4 4 0 0 1 4-4h14",
+      "m7 22-4-4 4-4",
+      "M21 13v1a4 4 0 0 1-4 4H3",
+      "M11 10.5 12.5 9v6"
+    ], size);
+  }
+  if (playOrder === "shuffle") {
+    return makeSvg([
+      "m18 14 4 4-4 4",
+      "m18 2 4 4-4 4",
+      "M2 18h1.97a4 4 0 0 0 3.3-1.7l5.46-8.6A4 4 0 0 1 16.03 6H22",
+      "M2 6h1.97a4 4 0 0 1 3.3 1.7l1.4 2.2",
+      "M13.5 14.3l1.23 2A4 4 0 0 0 18.03 18H22"
+    ], size);
+  }
+  return makeSvg(["m17 2 4 4-4 4", "M3 11v-1a4 4 0 0 1 4-4h14", "m7 22-4-4 4-4", "M21 13v1a4 4 0 0 1-4 4H3"], size);
+}
+
+export function createQueueListIcon(size = 15) {
+  return makeSvg([
+    "M3 6h13",
+    "M3 12h10",
+    "M3 18h10",
+    "M19 10v8",
+    "m19 10 3-1",
+    { tag: "circle", cx: 17, cy: 18, r: 2 }
+  ], size);
+}
+
 function makeSvg(paths, size = 16, viewBox = "0 0 24 24", strokeWidth = 1.85) {
   const ns = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(ns, "svg");
@@ -2821,7 +2864,9 @@ export function createAudioPlayer(src, {
   onMetadata = null,
   onError = null,
   onHotkey = null,
-  onCoverChange = null
+  onCoverChange = null,
+  onCyclePlayOrder = null,
+  onToggleQueue = null
 } = {}) {
   const root = document.createElement("div");
   root.className = "tcd-audio-deck" + (embedded ? " is-embedded" : " is-standalone");
@@ -2988,10 +3033,15 @@ export function createAudioPlayer(src, {
     return btn;
   };
 
+  const hasManagedPlaylist = typeof onCyclePlayOrder === "function";
   const loopBtn = mkDeckBtn(
-    makeSvg(["m17 2 4 4-4 4", "M3 11v-1a4 4 0 0 1 4-4h14", "m7 22-4-4 4-4", "M21 13v1a4 4 0 0 1-4 4H3"], 15.5),
-    "循环播放",
+    createPlayOrderIcon("loop", 15.5),
+    hasManagedPlaylist ? "列表循环" : "循环播放",
     () => {
+      if (hasManagedPlaylist) {
+        onCyclePlayOrder();
+        return;
+      }
       audio.loop = !audio.loop;
       loopBtn.setAttribute("aria-pressed", String(audio.loop));
     }
@@ -3122,6 +3172,24 @@ export function createAudioPlayer(src, {
   localizeValue(lyricsToggleBtn, () => translate("词"));
   bindLocalizedTip(lyricsToggleBtn, translate, "显示/收起歌词（C）");
   footRight.append(lyricsToggleBtn);
+
+  const queueToggleBtn = document.createElement("button");
+  queueToggleBtn.type = "button";
+  queueToggleBtn.className = "tcd-abtn tcd-queue-toggle-btn";
+  queueToggleBtn.hidden = true;
+  queueToggleBtn.setAttribute("aria-pressed", "false");
+  queueToggleBtn.setAttribute("aria-expanded", "false");
+  const queueCountSpan = document.createElement("span");
+  queueCountSpan.className = "tcd-queue-count-badge";
+  queueToggleBtn.append(createQueueListIcon(14.5), queueCountSpan);
+  bindLocalizedTip(queueToggleBtn, translate, "播放列表");
+  queueToggleBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    onToggleQueue?.(queueToggleBtn);
+  });
+  if (typeof onToggleQueue === "function") {
+    footRight.append(queueToggleBtn);
+  }
 
   const audioStatsBtn = mkDeckBtn(
     makeSvg(["M3 12h4l3-8 4 16 3-8h4"], 14.5),
@@ -4062,10 +4130,54 @@ export function createAudioPlayer(src, {
   audioStatsHud.resetLoadTimer();
   audio.src = src;
 
+  let currentManagedOrder = "";
+  function setPlaylistUI({
+    playOrder = "loop",
+    count = 0,
+    hasMore = false,
+    queueOpen = false,
+    displayTitle: nextTitle = ""
+  } = {}) {
+    if (hasManagedPlaylist) {
+      audio.loop = false;
+      if (currentManagedOrder !== playOrder) {
+        currentManagedOrder = playOrder;
+        loopBtn.replaceChildren(createPlayOrderIcon(playOrder, 15.5));
+        bindLocalizedTip(loopBtn, translate, playOrderLabelKey(playOrder));
+      }
+      loopBtn.setAttribute("aria-pressed", String(playOrder === "one" || playOrder === "shuffle"));
+    }
+    if (typeof onToggleQueue === "function") {
+      queueToggleBtn.hidden = !(count > 0);
+      queueCountSpan.textContent = count > 0 ? (hasMore ? `${count}+` : String(count)) : "";
+      queueToggleBtn.setAttribute("aria-pressed", String(Boolean(queueOpen)));
+      queueToggleBtn.setAttribute("aria-expanded", String(Boolean(queueOpen)));
+    }
+    if (nextTitle && !mediaMeta?.title && titleEl.textContent !== nextTitle) {
+      titleEl.textContent = nextTitle;
+      titleEl.title = nextTitle;
+    }
+  }
+
+  function replayFromStart() {
+    hideResumePill();
+    suppressSaveUntil = performance.now() + 250;
+    removeMediaProgress(mediaKey);
+    try { audio.currentTime = 0; } catch {}
+    syncTimeUI();
+    syncActiveLyric(true);
+    drawWaveform();
+    ensureWebAudio();
+    if (audioCtx?.state === "suspended") audioCtx.resume().catch(() => {});
+    void audio.play().catch(() => {});
+  }
+
   return {
     element: root,
     audio,
     togglePlay,
+    replayFromStart,
+    setPlaylistUI,
     getCoverSrc: () => coverObjectUrl || audioThumbDataUrl || "",
     refreshLayout() {
       drawWaveform();

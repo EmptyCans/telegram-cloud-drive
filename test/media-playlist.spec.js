@@ -338,4 +338,49 @@ describe("Audio Playlist State Machine, Sliding-Window Pagination & Worker Compa
     const f3 = await playlist.recordPlaybackFailure();
     expect(f3.circuitBroken).toBe(true);
   });
+
+  it("aligns queryAudioOnly tailOffset to audio count on mixed-media Page 1 without skipping tracks on Page 2", async () => {
+    const mixedDb = [
+      ...Array.from({ length: 8 }, (_, i) => ({
+        id: `img-${i}`,
+        parent_id: "folder-mixed",
+        kind: "file",
+        name: `photo-${i}.jpg`,
+        mime: "image/jpeg"
+      })),
+      ...Array.from({ length: 12 }, (_, i) => mockAudio(i + 1, { parent_id: "folder-mixed" }))
+    ];
+    const audioOnlyDb = mixedDb.filter((e) => e.mime.startsWith("audio/"));
+    const queries = [];
+
+    const playlist = createAudioPlaylistController({
+      pageSize: 10,
+      tailPrefetchThreshold: 1,
+      fetchContextPage: async ({ source, offset, limit }) => {
+        queries.push({ queryAudioOnly: source.queryAudioOnly, offset, limit });
+        const pool = source.queryAudioOnly ? audioOnlyDb : mixedDb;
+        return {
+          entries: pool.slice(offset, offset + limit),
+          hasMore: offset + limit < pool.length
+        };
+      }
+    });
+
+    // Page 1 (pageOffset: 0, fileType: "") contains 8 images + first 2 audio tracks (rawPageCount = 10, hasMore = true)
+    const page1Mixed = mixedDb.slice(0, 10);
+    playlist.openFromView(audioOnlyDb[0], page1Mixed, {
+      scope: "admin",
+      parentId: "folder-mixed",
+      fileType: "",
+      pageOffset: 0,
+      rawPageCount: 10,
+      hasMore: true
+    });
+
+    await new Promise((r) => setTimeout(r, 15));
+    // Must query queryAudioOnly=true starting at offset=2 (NOT offset=10!), loading all 12 audio tracks seamlessly!
+    expect(queries[0]).toEqual({ queryAudioOnly: true, offset: 2, limit: 10 });
+    expect(playlist.getState().totalLoaded).toBe(12);
+    expect(playlist.getState().tracks.map((t) => t.id)).toEqual(audioOnlyDb.map((t) => t.id));
+  });
 });
