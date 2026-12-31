@@ -1788,6 +1788,16 @@ func (s *Server) handleEntries(w http.ResponseWriter, r *http.Request) {
 		parentID = &p
 	}
 	offset, _ := strconv.Atoi(q.Get("offset"))
+	limit := 50
+	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+		if parsed, err := strconv.Atoi(rawLimit); err == nil && parsed > 0 {
+			if parsed > 200 {
+				parsed = 200
+			}
+			limit = parsed
+		}
+	}
+	compact := q.Get("compact") == "1"
 	focus := strings.TrimSpace(q.Get("focus"))
 	recursive := q.Get("recursive") == "1"
 	if q.Get("q") != "" && !q.Has("parent") && !q.Has("recursive") {
@@ -1802,7 +1812,7 @@ func (s *Server) handleEntries(w http.ResponseWriter, r *http.Request) {
 		Recursive: recursive,
 		Sort:      q.Get("sort"),
 		Offset:    offset,
-		Limit:     50,
+		Limit:     limit,
 		FocusID:   focus,
 	})
 	if errors.Is(err, store.ErrNotFound) {
@@ -1818,12 +1828,17 @@ func (s *Server) handleEntries(w http.ResponseWriter, r *http.Request) {
 		"entries": res.Entries,
 		"hasMore": res.HasMore,
 	}
+	if st, err := s.store.GetSyncState(r.Context()); err == nil {
+		out["headSeq"] = st.LastSeq
+	}
 	if focus != "" {
 		out["offset"] = res.Offset
 	}
-	snap := s.snapshot()
-	s.prefetchEntryDocsAsync(snap, res.Entries)
-	s.enqueueMediaBackfill(snap, res.Entries)
+	if !compact {
+		snap := s.snapshot()
+		s.prefetchEntryDocsAsync(snap, res.Entries)
+		s.enqueueMediaBackfill(snap, res.Entries)
+	}
 	writeJSON(w, http.StatusOK, out)
 }
 

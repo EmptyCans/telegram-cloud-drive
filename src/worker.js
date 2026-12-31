@@ -1289,6 +1289,16 @@ async function getFolderChain(db, folderId) {
   };
 }
 
+const compactColumns = "id, parent_id, kind, name, mime, size, storage_mode, storage_meta, sync_seq, created_at";
+
+function parsePageLimit(url, defaultLimit = 50, maxLimit = 200) {
+  const raw = url.searchParams.get("limit");
+  if (raw === null || raw === "") return defaultLimit;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed <= 0) return defaultLimit;
+  return Math.min(maxLimit, parsed);
+}
+
 async function list(db, url) {
   const q = (url.searchParams.get("q") ?? "").trim().slice(0, 120);
   const tag = (url.searchParams.get("tag") ?? "").trim().slice(0, 24);
@@ -1296,6 +1306,8 @@ async function list(db, url) {
   const filter = entryTypeFilter(url.searchParams.get("type"));
   const hasCriteria = Boolean(q || tag || filter.sql !== "1");
   const recursive = url.searchParams.get("recursive") === "1" && hasCriteria;
+  const limit = parsePageLimit(url, 50, 200);
+  const compact = url.searchParams.get("compact") === "1";
   let offset = Math.max(0, Math.min(1000000, Number.parseInt(url.searchParams.get("offset"), 10) || 0));
   const focus = url.searchParams.get("focus");
   const order = entrySort.get(url.searchParams.get("sort")) ?? entrySort.get("created-desc");
@@ -1334,12 +1346,38 @@ async function list(db, url) {
       FROM entries WHERE ${where}
     ) WHERE id = ?`).bind(...parameters, focus).first();
     if (!match) throw new HttpError(404, "文件已移动或删除，请重新打开链接管理");
-    offset = Math.floor(match.position / 50) * 50;
+    offset = Math.floor(match.position / limit) * limit;
+  }
+  if (compact) {
+    const [{ results }, headRes] = await db.batch([
+      db.prepare(
+        `${ctePrefix}SELECT ${compactColumns} FROM entries WHERE ${where} ORDER BY ${sortOrder} LIMIT ? OFFSET ?`
+      ).bind(...parameters, limit + 1, offset),
+      db.prepare("SELECT value FROM sync_meta WHERE key = 'entries_seq'")
+    ]);
+    const headSeq = Number(headRes.results?.[0]?.value ?? 1);
+    return json({
+      entries: results.slice(0, limit).map((entry) => ({
+        id: entry.id,
+        parent_id: entry.parent_id ?? null,
+        kind: entry.kind,
+        name: entry.name,
+        mime: entry.mime ?? null,
+        size: entry.size ?? null,
+        storage_mode: entry.storage_mode || "direct",
+        storage_meta: parseJsonColumn(entry.storage_meta),
+        sync_seq: Number(entry.sync_seq || 1),
+        created_at: entry.created_at
+      })),
+      hasMore: results.length > limit,
+      headSeq,
+      ...(focus ? { offset } : {})
+    });
   }
   const { results } = await db.prepare(
-    `${ctePrefix}SELECT ${columns} FROM entries WHERE ${where} ORDER BY ${sortOrder} LIMIT 51 OFFSET ?`
-  ).bind(...parameters, offset).all();
-  const withFolderCodes = await addFolderEntryCodes(db, results.slice(0, 50));
+    `${ctePrefix}SELECT ${columns} FROM entries WHERE ${where} ORDER BY ${sortOrder} LIMIT ? OFFSET ?`
+  ).bind(...parameters, limit + 1, offset).all();
+  const withFolderCodes = await addFolderEntryCodes(db, results.slice(0, limit));
   const entries = await ensureImageCodes(db, withFolderCodes, !recursive && !parent ? false : null);
   return json({
     entries: entries.map((entry) => ({
@@ -1354,7 +1392,7 @@ async function list(db, url) {
       sync_seq: Number(entry.sync_seq || 1),
       tags: JSON.parse(entry.tags)
     })),
-    hasMore: results.length > 50,
+    hasMore: results.length > limit,
     ...(focus ? { offset } : {})
   });
 }
@@ -2419,6 +2457,7 @@ async function publicFolder(request, db, env, url, code, folder) {
   }
 
   const offset = Math.max(0, Math.min(1000000, Number.parseInt(url.searchParams.get("offset"), 10) || 0));
+  const limit = parsePageLimit(url, 50, 200);
   const query = (url.searchParams.get("q") ?? "").trim().slice(0, 120);
   const sortKey = url.searchParams.get("sort");
   const order = (sortKey && !sortKey.startsWith("views-") ? entrySort.get(sortKey) : null) ?? entrySort.get("created-desc");
@@ -2432,23 +2471,23 @@ async function publicFolder(request, db, env, url, code, folder) {
         SELECT e.id FROM entries e JOIN scope_folders s ON e.parent_id = s.id
         WHERE e.kind = 'folder' AND e.deleted_at IS NULL
       )
-      SELECT id, kind, name, mime, size, image_host, storage_mode, storage_meta, created_at FROM entries
+      SELECT id, parent_id, kind, name, mime, size, image_host, storage_mode, storage_meta, created_at FROM entries
       WHERE parent_id IN (SELECT id FROM scope_folders) AND deleted_at IS NULL
       AND (?4 = '' OR instr(lower(name), lower(?4)) > 0)
       AND ${filter.sql}
-      ORDER BY kind DESC, ${order}, id LIMIT 51 OFFSET ?3`
-    : `SELECT id, kind, name, mime, size, image_host, storage_mode, storage_meta, created_at FROM entries
+      ORDER BY kind DESC, ${order}, id LIMIT ${limit + 1} OFFSET ?3`
+    : `SELECT id, parent_id, kind, name, mime, size, image_host, storage_mode, storage_meta, created_at FROM entries
       WHERE parent_id = ?1 AND deleted_at IS NULL AND ${hasSharedAncestor("?1", "?2")}
       AND (?4 = '' OR instr(lower(name), lower(?4)) > 0)
       AND ${filter.sql}
-      ORDER BY kind DESC, ${order}, id LIMIT 51 OFFSET ?3`;
+      ORDER BY kind DESC, ${order}, id LIMIT ${limit + 1} OFFSET ?3`;
   const entriesQuery = db.prepare(entriesSql).bind(id, code, offset, query, ...filter.values);
   if (url.searchParams.get("tree") === "0") {
     const { results } = await entriesQuery.all();
-    const entries = await addFolderEntryCodes(db, results.slice(0, 50), code);
+    const entries = await addFolderEntryCodes(db, results.slice(0, limit), code);
     return json({ id, name: folder.name, parent: folder.parent_id ?? null, root: id === rootId,
       imageHost, allowUpload, entries: entries.map((entry) => ({ ...entry, image_host: Boolean(entry.image_host), storage_meta: publicStorageMeta(entry.storage_meta) })),
-      hasMore: results.length > 50 });
+      hasMore: results.length > limit });
   }
   const tree = `WITH RECURSIVE tree(id, parent_id, name, image_host) AS (
     SELECT id, NULL, name, image_host FROM entries WHERE id = ?1 AND share_code = ?2 AND deleted_at IS NULL AND ${activeShare}
@@ -2470,7 +2509,7 @@ async function publicFolder(request, db, env, url, code, folder) {
     db.batch([createFolderLinks, entriesQuery, treeQuery]),
     getConfig(env)
   ]);
-  const entries = await addFolderEntryCodes(db, results.slice(0, 50), code);
+  const entries = await addFolderEntryCodes(db, results.slice(0, limit), code);
   return json({
     id,
     name: folder.name,
@@ -2481,7 +2520,7 @@ async function publicFolder(request, db, env, url, code, folder) {
     entries: entries.map((entry) => ({ ...entry, image_host: Boolean(entry.image_host), storage_meta: publicStorageMeta(entry.storage_meta) })),
     folders: folders.map((item) => ({ ...item, image_host: Boolean(item.image_host) })),
     rootId,
-    hasMore: results.length > 50,
+    hasMore: results.length > limit,
     maxUploadMiB,
     siteTitle
   });

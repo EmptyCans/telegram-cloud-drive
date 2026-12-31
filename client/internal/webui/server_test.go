@@ -1319,3 +1319,63 @@ func TestP1CacheReuseLockPersistenceSingleflightAndOrphanTempCleanup(t *testing.
 		t.Fatalf("expected clear-cache to sweep orphan .tmp file, stat err=%v", err)
 	}
 }
+
+func TestHandleEntriesCompactLimitAndHeadSeq(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "index.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	mimeType := "audio/flac"
+	size := int64(4096)
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	entries := make([]store.Entry, 0, 75)
+	for i := 1; i <= 75; i++ {
+		entries = append(entries, store.Entry{
+			ID:          fmt.Sprintf("00000000-0000-4000-8000-%012d", i),
+			Kind:        "file",
+			Name:        fmt.Sprintf("track-%02d.flac", i),
+			Mime:        &mimeType,
+			Size:        &size,
+			StorageMode: "direct",
+			Tags:        []string{},
+			SyncSeq:     int64(i),
+			CreatedAt:   now,
+		})
+	}
+	if err := st.ApplySyncBatch(context.Background(), entries, 75, "", 75, now); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{DataDir: dir}
+	srv := NewServer(cfg, st, nil, nil, nil, Options{
+		DesktopApp:    true,
+		InternalToken: "tok-compact",
+	})
+	intH := srv.HandlerWithMode(ModeInternal)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/entries?type=audio&sort=name-asc&compact=1&limit=120", nil)
+	req.Header.Set("X-Desktop-Token", "tok-compact")
+	rec := httptest.NewRecorder()
+	intH.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/entries?compact=1&limit=120 status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	var payload struct {
+		Entries []store.Entry `json:"entries"`
+		HasMore bool          `json:"hasMore"`
+		HeadSeq int64         `json:"headSeq"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode response failed: %v", err)
+	}
+	if len(payload.Entries) != 75 || payload.HasMore {
+		t.Fatalf("expected all 75 tracks with hasMore=false, got len=%d hasMore=%v", len(payload.Entries), payload.HasMore)
+	}
+	if payload.HeadSeq != 75 {
+		t.Fatalf("expected headSeq=75, got %d", payload.HeadSeq)
+	}
+}
