@@ -88,6 +88,44 @@
 ::selection { background: var(--accent-soft); color: var(--accent-strong); }
 input, textarea { caret-color: var(--accent); }
 
+/* Unified Mineral Floating Pill Scrollbars (arrowless, transparent track, inset rounded thumb).
+   Keep scrollbar-width inside @supports not selector(::-webkit-scrollbar) because Chromium 121+ /
+   WebView2 disables ::-webkit-scrollbar and restores Win32 ▲/▼ arrow buttons when scrollbar-width is set. */
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+*::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+*::-webkit-scrollbar-track,
+*::-webkit-scrollbar-corner {
+  background: transparent;
+}
+*::-webkit-scrollbar-track {
+  margin-block: 4px;
+}
+*::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+  background-color: rgba(161, 161, 170, 0.5);
+}
+*::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(113, 113, 122, 0.76);
+}
+*::-webkit-scrollbar-thumb:active {
+  background-color: rgba(82, 82, 91, 0.9);
+}
+@supports not selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar) transparent;
+  }
+}
+
 :is(html, body, #file-view, #links-view, #tokens-view, .file-scroll, .inbox-layout .inbox-panel) {
   scrollbar-width: none;
   -ms-overflow-style: none;
@@ -631,7 +669,7 @@ input[type="checkbox"]:focus-visible { outline: 1.5px solid color-mix(in srgb, v
   display: grid;
   gap: 2px;
   padding: 4px;
-  max-height: min(400px, calc(100dvh - 24px));
+  max-height: min(460px, calc(100dvh - 24px));
   overflow-y: auto;
   overscroll-behavior: contain;
   border: 1px solid var(--border);
@@ -640,6 +678,20 @@ input[type="checkbox"]:focus-visible { outline: 1.5px solid color-mix(in srgb, v
   color: var(--text);
   box-shadow: var(--shadow-float);
   animation: pop-in 130ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+:is(.ui-select-menu, .action-panel)::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+:is(.ui-select-menu, .action-panel)::-webkit-scrollbar-track {
+  margin-block: 6px;
+}
+:is(.ui-select-menu, .action-panel)::-webkit-scrollbar-thumb {
+  border-width: 1.5px;
+  background-color: rgba(161, 161, 170, 0.45);
+}
+:is(.ui-select-menu, .action-panel)::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(113, 113, 122, 0.72);
 }
 .ui-select-option {
   width: 100%;
@@ -750,11 +802,6 @@ input::placeholder, textarea::placeholder { color: var(--placeholder); opacity: 
 :is(button, summary, a, [tabindex]):focus-visible { outline: 1.5px solid color-mix(in srgb, var(--text) 60%, transparent); outline-offset: 2px; }
 .row, .toolbar, #breadcrumbs { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .toolbar { justify-content: space-between; gap: 16px; }
-
-:is(.directory-scroll, #entries-heading, .inbox-list-heading, dialog) {
-  scrollbar-width: thin;
-  scrollbar-color: var(--scrollbar) transparent;
-}
 
 #manager { display: grid; grid-template-columns: 240px minmax(0, 1fr); gap: 0; align-items: stretch; }
 .admin-rail { display: flex; flex-direction: column; min-width: 0; }
@@ -2109,8 +2156,6 @@ mark.search-hit {
   max-height: calc(100dvh - 16px);
   overflow-y: auto;
   overscroll-behavior: contain;
-  scrollbar-width: thin;
-  scrollbar-color: var(--scrollbar) transparent;
 }
 .action-panel.context-menu {
   min-width: 176px;
@@ -2940,8 +2985,6 @@ dialog::backdrop {
   padding: 16px 18px;
   overflow-y: auto;
   overscroll-behavior: contain;
-  scrollbar-width: thin;
-  scrollbar-color: var(--scrollbar) transparent;
 }
 .dialog-callout {
   margin: 0;
@@ -4534,6 +4577,20 @@ dialog.media-preview[open] {
   font-weight: 600;
 }
 
+:is(.tcd-cc-menu, .tcd-speed-menu)::-webkit-scrollbar {
+  width: 6px;
+}
+:is(.tcd-cc-menu, .tcd-speed-menu)::-webkit-scrollbar-track {
+  margin-block: 6px;
+}
+:is(.tcd-cc-menu, .tcd-speed-menu)::-webkit-scrollbar-thumb {
+  border-width: 1.5px;
+  background-color: rgba(226, 232, 240, 0.28);
+}
+:is(.tcd-cc-menu, .tcd-speed-menu)::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(248, 250, 252, 0.5);
+}
+
 /* Daylight "Mineral Studio Deck" Audio & Voice Player */
 .tcd-audio-deck {
   width: min(100%, 520px);
@@ -4670,8 +4727,6 @@ dialog.media-preview[open] {
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  scrollbar-width: thin;
-  scrollbar-color: #d4d4d8 transparent;
   -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 12%, #000 88%, transparent 100%);
   mask-image: linear-gradient(to bottom, transparent 0%, #000 12%, #000 88%, transparent 100%);
 }
@@ -5732,8 +5787,6 @@ body.is-settings-mode .toast-stack.is-top-right {
   overflow-y: auto;
   overscroll-behavior: contain;
   background: var(--surface);
-  scrollbar-width: thin;
-  scrollbar-color: var(--scrollbar) transparent;
 }
 .settings-canvas-inner {
   width: 100%;

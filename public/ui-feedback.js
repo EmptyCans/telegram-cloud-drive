@@ -1299,12 +1299,17 @@ export function enhanceSelects(root = document) {
       menu.style.minWidth = `${Math.round(Math.min(minW, maxW))}px`;
       menu.style.maxWidth = `${Math.round(maxW)}px`;
 
+      const spaceBelow = window.innerHeight - rect.bottom - 12;
+      const spaceAbove = rect.top - 12;
+      const naturalH = menu.scrollHeight || 0;
+      const openBelow = naturalH <= spaceBelow || spaceBelow >= spaceAbove;
+      const availSpace = Math.max(148, Math.min(460, openBelow ? spaceBelow : spaceAbove));
+      menu.style.maxHeight = `${Math.round(availSpace)}px`;
+
       const menuRect = menu.getBoundingClientRect();
       const preferredLeft = alignRight ? rect.right - menuRect.width : rect.left;
       const left = Math.max(8, Math.min(preferredLeft, window.innerWidth - menuRect.width - 8));
-      const spaceBelow = window.innerHeight - rect.bottom - 10;
-      const spaceAbove = rect.top - 10;
-      const top = menuRect.height <= spaceBelow || spaceBelow >= spaceAbove
+      const top = openBelow
         ? Math.min(rect.bottom + 6, Math.max(8, window.innerHeight - menuRect.height - 8))
         : Math.max(8, rect.top - menuRect.height - 6);
       menu.style.left = `${Math.round(left)}px`;
