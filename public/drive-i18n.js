@@ -965,6 +965,12 @@ const messages = new Map([
   ["重置字幕时间偏移",["Reset subtitle timing offset","자막 싱크 오프셋 초기화","字幕タイミング補正をリセット"]],
   ["同目录未检测到外挂字幕；若视频含内封或特效字幕，建议点击右侧「用系统应用打开」。",["No sidecar subtitles found in this folder. For embedded or styled ASS/PGS subtitles, use 'Open in system app'.","같은 폴더에 외부 자막이 없습니다. 내장 자막이나 특수효과 자막은 우측의 '시스템 앱으로 열기'를 권장합니다.","同じフォルダに外部字幕が見つかりません。内蔵字幕や特殊効果字幕は右側の「システムアプリで開く」をご利用ください。"]],
   ["同目录未检测到外挂字幕，可加载本地 .srt / .vtt / .ass 字幕试看。",["No sidecar subtitles found in this folder. You can load a local .srt / .vtt / .ass file.","같은 폴더에 외부 자막이 없습니다. 로컬 .srt / .vtt / .ass 자막을 불러올 수 있습니다.","同じフォルダに外部字幕が見つかりません。ローカルの .srt / .vtt / .ass 字幕を読み込めます。"]],
+  ["后台播放器",["Mini player","미니 플레이어","ミニプレーヤー"]],
+  ["画中画播放中",["Playing in Picture-in-Picture","PIP 모드로 재생 중","ピクチャ・イン・ピクチャ再生中"]],
+  ["返回预览窗口",["Return to preview","미리보기로 돌아가기","プレビューに戻る"]],
+  ["上一首",["Previous track","이전 곡","前の曲"]],
+  ["下一首",["Next track","다음 곡","次の曲"]],
+  ["停止播放",["Stop playback","재생 중지","再生を停止"]],
 ]);
 
 function preferredLanguage() {

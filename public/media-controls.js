@@ -359,6 +359,19 @@ function isTextInputTarget(target) {
   return Boolean(target?.closest?.("input:not([type='range']), textarea, select, [contenteditable]:not([contenteditable='false'])"));
 }
 
+function isPlayerKeyboardActive(root) {
+  if (!root?.isConnected) return false;
+  if (root.closest(".tcd-bg-media-park")) return false;
+  const hostDialog = root.closest("dialog");
+  if (hostDialog && !hostDialog.open) return false;
+  const openDialogs = document.querySelectorAll("dialog[open]");
+  if (openDialogs.length > 0) {
+    const topDialog = openDialogs[openDialogs.length - 1];
+    if (topDialog !== hostDialog) return false;
+  }
+  return true;
+}
+
 function formatHudBytes(bytes) {
   const n = Number(bytes);
   if (!Number.isFinite(n) || n <= 0) return "0 B";
@@ -1381,7 +1394,9 @@ export function createVideoPlayer(src, {
   embedded = false,
   onMetadata = null,
   onError = null,
-  onHotkey = null
+  onHotkey = null,
+  onPipChange = null,
+  onCoverChange = null
 } = {}) {
   const root = document.createElement("div");
   root.className = "tcd-video-player is-paused" + (embedded ? " is-embedded" : " is-standalone");
@@ -1413,6 +1428,7 @@ export function createVideoPlayer(src, {
         if (!blob || blob.size === 0 || posterAbort.signal.aborted) return;
         posterObjectUrl = URL.createObjectURL(blob);
         video.poster = posterObjectUrl;
+        onCoverChange?.(posterObjectUrl);
       })
       .catch(() => {});
   }
@@ -2262,7 +2278,7 @@ export function createVideoPlayer(src, {
   document.addEventListener("fullscreenchange", onFullscreenChange);
 
   const onKeydown = (e) => {
-    if (!root.isConnected || e.defaultPrevented || e.isComposing || e.altKey || e.ctrlKey || e.metaKey) return;
+    if (!isPlayerKeyboardActive(root) || e.defaultPrevented || e.isComposing || e.altKey || e.ctrlKey || e.metaKey) return;
     if (isTextInputTarget(e.target)) return;
     if (e.key === "Escape") {
       if (!speedMenu.hidden || !ccMenu.hidden) {
@@ -2274,6 +2290,7 @@ export function createVideoPlayer(src, {
       }
       if (embedded && onHotkey) {
         e.preventDefault();
+        e.stopPropagation();
         onHotkey("Escape");
       }
       return;
@@ -2297,9 +2314,6 @@ export function createVideoPlayer(src, {
     } else if (e.key.toLowerCase() === "f") {
       e.preventDefault();
       void toggleFullscreen();
-    } else if (e.key.toLowerCase() === "c" && lyricSources.length > 0) {
-      e.preventDefault();
-      setLyricsOpen(!lyricsOpen, true);
     } else if (e.key.toLowerCase() === "i" && isDiagnosticsEnabled()) {
       e.preventDefault();
       statsHud.toggle();
@@ -2502,10 +2516,12 @@ export function createVideoPlayer(src, {
   const onEnterPip = () => {
     syncPipTextTrack();
     renderActiveSubtitles(true);
+    onPipChange?.(true);
   };
   const onLeavePip = () => {
     if (pipTextTrack) pipTextTrack.mode = "disabled";
     renderActiveSubtitles(true);
+    onPipChange?.(false);
   };
   video.addEventListener("enterpictureinpicture", onEnterPip);
   video.addEventListener("leavepictureinpicture", onLeavePip);
@@ -2713,6 +2729,12 @@ export function createVideoPlayer(src, {
   return {
     element: root,
     video,
+    togglePlay,
+    getCoverSrc: () => posterObjectUrl || thDataUrl || "",
+    refreshLayout() {
+      applyVideoRotation();
+      renderActiveSubtitles(true);
+    },
     setSidecarTracks,
     setSidecarContext,
     destroy() {
@@ -2723,6 +2745,9 @@ export function createVideoPlayer(src, {
       subAbort.abort();
       video.removeEventListener("enterpictureinpicture", onEnterPip);
       video.removeEventListener("leavepictureinpicture", onLeavePip);
+      if (document.pictureInPictureElement === video) {
+        void document.exitPictureInPicture().catch(() => {});
+      }
       clearTimeout(spritePollTimer);
       clearTimeout(spriteStartTimer);
       if (posterObjectUrl) {
@@ -2795,7 +2820,8 @@ export function createAudioPlayer(src, {
   embedded = false,
   onMetadata = null,
   onError = null,
-  onHotkey = null
+  onHotkey = null,
+  onCoverChange = null
 } = {}) {
   const root = document.createElement("div");
   root.className = "tcd-audio-deck" + (embedded ? " is-embedded" : " is-standalone");
@@ -2861,6 +2887,7 @@ export function createAudioPlayer(src, {
         if (!blob || blob.size === 0 || coverAbort.signal.aborted) return;
         coverObjectUrl = URL.createObjectURL(blob);
         mountAlbumCover(coverObjectUrl, false);
+        onCoverChange?.(coverObjectUrl);
       })
       .catch(() => {});
   }
@@ -3520,11 +3547,12 @@ export function createAudioPlayer(src, {
   waveStage.addEventListener("pointercancel", finishWaveScrub);
 
   const onKeydown = (e) => {
-    if (!root.isConnected || e.defaultPrevented || e.isComposing || e.altKey || e.ctrlKey || e.metaKey) return;
+    if (!isPlayerKeyboardActive(root) || e.defaultPrevented || e.isComposing || e.altKey || e.ctrlKey || e.metaKey) return;
     if (isTextInputTarget(e.target)) return;
     if (e.key === "Escape") {
       if (embedded && onHotkey) {
         e.preventDefault();
+        e.stopPropagation();
         onHotkey("Escape");
       }
       return;
@@ -4037,6 +4065,14 @@ export function createAudioPlayer(src, {
   return {
     element: root,
     audio,
+    togglePlay,
+    getCoverSrc: () => coverObjectUrl || audioThumbDataUrl || "",
+    refreshLayout() {
+      drawWaveform();
+      if (lyricsOpen && activeLyricIdx >= 0 && lyricLineNodes[activeLyricIdx]) {
+        centerLyricNode(lyricLineNodes[activeLyricIdx], false);
+      }
+    },
     setSidecarTracks,
     setSidecarContext,
     destroy() {

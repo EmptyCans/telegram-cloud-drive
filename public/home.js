@@ -124,6 +124,19 @@ const preview = createMediaPreview($("home-preview"), {
   },
   openTab: (item) => window.open(shareAddress(item), "_blank", "noopener,noreferrer"),
   openClient: openInLocalClient,
+  resolveMediaSource: (item) => {
+    const dl = downloadAddress(item);
+    const ver = String(item.size ?? "");
+    const mediaMeta = getEntryMediaMeta(item);
+    return {
+      src: `${dl}?preview=1${ver ? `&v=${encodeURIComponent(ver)}` : ""}`,
+      downloadUrl: dl,
+      coverUrl: mediaMeta?.has_thumb ? `${dl}?thumb=1${ver ? `&v=${encodeURIComponent(ver)}` : ""}` : "",
+      mediaKey: `share:${item.share_code}`,
+      mediaMeta,
+      publicAccess: true
+    };
+  },
   translate
 });
 

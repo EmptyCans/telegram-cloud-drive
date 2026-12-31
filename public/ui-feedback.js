@@ -102,6 +102,113 @@ function toastIconPaths(level) {
   return ["M20 6 9 17l-5-5"];
 }
 
+const supportsToastPopover = typeof HTMLElement !== "undefined" && typeof HTMLElement.prototype.showPopover === "function";
+const trackedToastStacks = new Set();
+let toastTopLayerWired = false;
+
+function resolveTopModalDialog() {
+  if (typeof document === "undefined") return null;
+  const dialogs = document.querySelectorAll("dialog[open]");
+  for (let i = dialogs.length - 1; i >= 0; i -= 1) {
+    const dlg = dialogs[i];
+    try {
+      if (dlg.matches(":modal")) return dlg;
+    } catch {
+      return dlg;
+    }
+  }
+  return null;
+}
+
+/**
+ * Keeps non-empty toast stacks promoted to the browser #top-layer and hosted inside
+ * the active modal <dialog> (per WHATWG HTML §6.4.4 modal inertness rules) so notifications
+ * always render above preview/confirm modals and remain clickable without closing the backdrop.
+ */
+function syncToastStackHost(stack, { forceTop = false } = {}) {
+  if (!stack || typeof document === "undefined" || !document.body) return;
+  const hasItems = stack.childElementCount > 0;
+  if (!hasItems) {
+    if (supportsToastPopover) {
+      try {
+        if (stack.matches(":popover-open")) stack.hidePopover();
+      } catch {}
+    }
+    if (stack.parentElement !== document.body) {
+      document.body.append(stack);
+    }
+    return;
+  }
+  const desiredHost = resolveTopModalDialog() || document.body;
+  const hostChanged = !stack.isConnected || stack.parentElement !== desiredHost;
+  if (hostChanged) {
+    desiredHost.append(stack);
+  }
+  if (supportsToastPopover && (hostChanged || forceTop || !stack.matches(":popover-open"))) {
+    try {
+      if (stack.matches(":popover-open")) stack.hidePopover();
+      stack.showPopover();
+    } catch {}
+  }
+}
+
+function syncAllToastStacks(opts = {}) {
+  for (const stack of trackedToastStacks) {
+    syncToastStackHost(stack, opts);
+  }
+}
+
+function wireToastTopLayerObserver() {
+  if (toastTopLayerWired || typeof document === "undefined") return;
+  toastTopLayerWired = true;
+  if (typeof MutationObserver === "function" && document.documentElement) {
+    const dialogObserver = new MutationObserver((mutations) => {
+      let hasActiveToasts = false;
+      for (const s of trackedToastStacks) {
+        if (s.childElementCount > 0 || !s.isConnected) {
+          hasActiveToasts = true;
+          break;
+        }
+      }
+      if (!hasActiveToasts) return;
+      let shouldSync = false;
+      for (const m of mutations) {
+        if (m.type === "attributes" && m.target?.nodeName === "DIALOG") {
+          shouldSync = true;
+          break;
+        }
+        if (m.type === "childList") {
+          for (const n of m.addedNodes) {
+            if (n?.nodeName === "DIALOG") { shouldSync = true; break; }
+          }
+          if (shouldSync) break;
+          for (const n of m.removedNodes) {
+            if (n?.nodeName === "DIALOG") { shouldSync = true; break; }
+          }
+          if (shouldSync) break;
+        }
+      }
+      if (shouldSync) {
+        queueMicrotask(() => {
+          syncAllToastStacks({ forceTop: true });
+          setTimeout(() => syncAllToastStacks({ forceTop: true }), 0);
+        });
+      }
+    });
+    dialogObserver.observe(document.documentElement, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ["open"]
+    });
+  }
+  document.addEventListener("close", (ev) => {
+    if (ev.target?.nodeName === "DIALOG") {
+      syncAllToastStacks({ forceTop: true });
+    }
+  }, true);
+}
+
 /**
  * Returns or lazily creates the fixed corner notification stack container.
  */
@@ -113,9 +220,23 @@ export function getToastStack(placement = "bottom-right", translate = null) {
     stack = document.createElement("div");
     stack.className = "toast-stack " + (isTop ? "is-top-right" : "is-bottom-right");
     stack.setAttribute("role", "region");
+    if (supportsToastPopover) {
+      stack.setAttribute("popover", "manual");
+    }
     if (translate) localizeValue(stack, () => translate("通知"), "@aria-label");
     else stack.setAttribute("aria-label", "通知");
-    document.body.append(stack);
+    for (const evt of ["pointerdown", "mousedown", "click", "dblclick"]) {
+      stack.addEventListener(evt, (event) => event.stopPropagation());
+    }
+    trackedToastStacks.add(stack);
+    wireToastTopLayerObserver();
+    if (typeof MutationObserver === "function") {
+      const childObserver = new MutationObserver(() => {
+        syncToastStackHost(stack, { forceTop: stack.childElementCount > 0 });
+      });
+      childObserver.observe(stack, { childList: true });
+    }
+    (resolveTopModalDialog() || document.body).append(stack);
   }
   return stack;
 }
@@ -200,6 +321,7 @@ export function createToastManager(translate) {
         stack.append(toast);
         while (stack.childElementCount > 4) stack.firstElementChild.remove();
       }
+      syncToastStackHost(stack, { forceTop: true });
     }
 
     syncPresentation(level);

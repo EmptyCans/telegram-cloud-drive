@@ -269,6 +269,19 @@ const preview = createMediaPreview($("inbox-preview"), {
   },
   openTab: item => window.open(previewAddress(item), "_blank", "noopener,noreferrer"),
   openClient: openInLocalClient,
+  resolveMediaSource: (item) => {
+    const dl = fileAddress(item);
+    const ver = String(item.size ?? "");
+    const mediaMeta = getEntryMediaMeta(item);
+    return {
+      src: `${dl}?preview=1${ver ? `&v=${encodeURIComponent(ver)}` : ""}`,
+      downloadUrl: dl,
+      coverUrl: mediaMeta?.has_thumb ? `${dl}?thumb=1${ver ? `&v=${encodeURIComponent(ver)}` : ""}` : "",
+      mediaKey: `share:${item.folder_file_code}`,
+      mediaMeta,
+      publicAccess: true
+    };
+  },
   resolveSidecars: resolveInboxSidecars,
   allowLocalTrackLoad: false,
   translate

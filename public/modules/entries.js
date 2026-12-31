@@ -893,18 +893,68 @@ export function initEntriesModule(ctx) {
     }).map((t) => ({ ...t, credentials: "same-origin" }));
   }
 
+  async function resolveAdminMediaSource(item, kind, signal) {
+    const ver = String(item.sync_seq ?? item.size ?? "");
+    const mediaMeta = getEntryMediaMeta(item);
+    const mediaKey = `entry:${item.id}`;
+    if (state.isLocalClient) {
+      const baseStream = `/stream/${encodeURIComponent(item.id)}/${encodeURIComponent(item.name)}`;
+      const vQuery = ver ? `?v=${encodeURIComponent(ver)}` : "";
+      return {
+        src: baseStream + vQuery,
+        downloadUrl: `${baseStream}?download=1`,
+        coverUrl: `${itemPath(item)}/preview?thumb=1${ver ? `&v=${encodeURIComponent(ver)}` : ""}`,
+        spriteUrl: kind === "video" ? `/api/local/sprites/${encodeURIComponent(item.id)}${vQuery}` : "",
+        mediaKey,
+        mediaMeta,
+        publicAccess: false
+      };
+    }
+    const dl = `${itemPath(item)}/download`;
+    if (!state.token) {
+      return {
+        src: `${dl}?preview=1${ver ? `&v=${encodeURIComponent(ver)}` : ""}`,
+        downloadUrl: dl,
+        coverUrl: mediaMeta?.has_thumb
+          ? `${itemPath(item)}/preview?thumb=1${ver ? `&v=${encodeURIComponent(ver)}` : ""}`
+          : "",
+        mediaKey,
+        mediaMeta,
+        publicAccess: false
+      };
+    }
+    const type = previewType(item) || (kind === "video" ? "video/mp4" : "audio/mpeg");
+    const blob = await api(dl, { signal }, "blob");
+    const objectUrl = URL.createObjectURL(blob.slice(0, blob.size, type));
+    return {
+      src: objectUrl,
+      objectUrl,
+      downloadUrl: "",
+      coverUrl: mediaMeta?.has_thumb
+        ? `${itemPath(item)}/preview?thumb=1${ver ? `&v=${encodeURIComponent(ver)}` : ""}`
+        : "",
+      mediaKey,
+      mediaMeta,
+      authHeaders: { Authorization: "Bearer " + state.token },
+      inMemoryBlob: blob,
+      publicAccess: false
+    };
+  }
+
   const preview = createMediaPreview($("preview-dialog"), {
     load: (item, type, signal) => api(itemPath(item) + (type.startsWith("image/") ? "/preview" : "/download"), { signal }, "blob"),
     download,
     address: previewAddress,
     openTab: (item) => commands.openPreviewTab(item),
     openClient: (item) => commands.openInLocalClient(item),
+    resolveMediaSource: resolveAdminMediaSource,
     resolveSidecars: resolveAdminSidecars,
     allowLocalTrackLoad: true,
     isLocalMode: () => state.isLocalClient,
     isDesktopApp: () => state.isDesktopApp,
     translate
   });
+  ctx.onLogout?.(() => preview.stopAll());
 
   async function remove(item, refreshAfter = true) {
     const path = itemPath(item);
