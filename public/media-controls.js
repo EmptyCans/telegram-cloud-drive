@@ -1946,6 +1946,7 @@ export function createVideoPlayer(src, {
     removeMediaProgress(mediaKey);
     video.currentTime = 0;
     syncTimeAndProgress();
+    renderActiveSubtitles(true);
     showChromeTemporarily();
   });
 
@@ -2004,6 +2005,7 @@ export function createVideoPlayer(src, {
   function seekBy(deltaSec) {
     if (!Number.isFinite(video.duration) || video.duration <= 0) return;
     video.currentTime = Math.max(0, Math.min(video.duration, (video.currentTime || 0) + deltaSec));
+    renderActiveSubtitles(true);
     showChromeTemporarily();
   }
 
@@ -2083,6 +2085,7 @@ export function createVideoPlayer(src, {
       }
     }
     syncTimeAndProgress();
+    renderActiveSubtitles(true);
     applyVideoRotation();
     onMetadata?.({
       duration: Number.isFinite(video.duration) && video.duration > 0 ? video.duration : undefined,
@@ -2361,6 +2364,7 @@ export function createVideoPlayer(src, {
   let activeSubTimeline = null;
   let lastRenderedSignature = "";
   let subLoadSeq = 0;
+  let lastSubSidecarSig = null;
   let pipTextTrack = null;
 
   function applySubScale(scaleKey, persist = false) {
@@ -2658,11 +2662,18 @@ export function createVideoPlayer(src, {
 
   function setSidecarTracks(tracks) {
     if (!Array.isArray(tracks)) return;
+    const valid = tracks.filter((t) => t && t.url);
+    const sig = valid.map((t) => `${t.id || ""}:${t.url}`).join("|");
+    if (sig === lastSubSidecarSig) return;
+    lastSubSidecarSig = sig;
+
+    const prevMap = new Map(subtitleTracks.filter((t) => t.kind === "sidecar").map((t) => [t.id, t]));
     const keptLocal = subtitleTracks.filter((t) => t.kind === "local");
-    const mapped = tracks
-      .filter((t) => t && t.url)
-      .map((t) => ({
-        id: `sidecar:${t.id || t.url}`,
+    const mapped = valid.map((t) => {
+      const id = `sidecar:${t.id || t.url}`;
+      const existing = prevMap.get(id);
+      return existing || {
+        id,
         kind: "sidecar",
         name: t.name || "",
         label: t.label || "",
@@ -2670,7 +2681,8 @@ export function createVideoPlayer(src, {
         url: t.url,
         credentials: t.credentials || (publicAccess ? "omit" : "same-origin"),
         timeline: null
-      }));
+      };
+    });
     subtitleTracks = [...keptLocal, ...mapped];
     rebuildCcMenuUI();
     if (!activeSubTrackId && mapped.length > 0 && keptLocal.length === 0) {
@@ -3233,6 +3245,7 @@ export function createAudioPlayer(src, {
     removeMediaProgress(mediaKey);
     audio.currentTime = 0;
     syncTimeUI();
+    syncActiveLyric(true);
     drawWaveform();
   });
 
@@ -3360,6 +3373,7 @@ export function createAudioPlayer(src, {
     if (!Number.isFinite(audio.duration) || audio.duration <= 0) return;
     audio.currentTime = Math.max(0, Math.min(audio.duration, (audio.currentTime || 0) + deltaSec));
     syncTimeUI();
+    syncActiveLyric(true);
     drawWaveform();
   }
 
@@ -3422,6 +3436,7 @@ export function createAudioPlayer(src, {
       }
     }
     syncTimeUI();
+    syncActiveLyric(true);
     drawWaveform();
     if (Number.isFinite(audio.duration) && audio.duration > 0) {
       onMetadata?.({ duration: audio.duration });
@@ -3585,6 +3600,7 @@ export function createAudioPlayer(src, {
   let manualScrollPauseUntil = 0;
   let programmaticScrollUntil = 0;
   let lyricsLoadSeq = 0;
+  let lastLyricSidecarSig = null;
 
   function syncOffsetReadout() {
     offsetResetBtn.textContent = formatOffsetLabel(lyricsOffsetSec);
@@ -3843,11 +3859,18 @@ export function createAudioPlayer(src, {
 
   function setSidecarTracks(tracks) {
     if (!Array.isArray(tracks)) return;
+    const valid = tracks.filter((t) => t && t.url);
+    const sig = valid.map((t) => `${t.id || ""}:${t.url}`).join("|");
+    if (sig === lastLyricSidecarSig) return;
+    lastLyricSidecarSig = sig;
+
+    const prevSidecars = new Map(lyricSources.filter((s) => s.kind === "sidecar").map((s) => [s.id, s]));
     lyricSources = lyricSources.filter((s) => s.kind !== "sidecar");
-    for (const t of tracks) {
-      if (!t?.url) continue;
-      lyricSources.push({
-        id: `sidecar:${t.id || t.url}`,
+    for (const t of valid) {
+      const id = `sidecar:${t.id || t.url}`;
+      const existing = prevSidecars.get(id);
+      lyricSources.push(existing || {
+        id,
         kind: "sidecar",
         label: t.label || t.format || "LRC",
         url: t.url,
@@ -3859,9 +3882,11 @@ export function createAudioPlayer(src, {
       const rank = (k) => (k === "local" ? 0 : (k === "sidecar" ? 1 : 2));
       return rank(a.kind) - rank(b.kind);
     });
-    const hasSidecars = tracks.length > 0;
-    root.classList.toggle("has-lyrics", lyricSources.length > 0);
-    lyricsToggleBtn.hidden = lyricSources.length === 0;
+    const hasSidecars = valid.length > 0;
+    if (lyricSources.some((s) => s.parsed)) {
+      root.classList.toggle("has-lyrics", true);
+      lyricsToggleBtn.hidden = false;
+    }
     syncLyricsSourceControls();
 
     const cur = lyricSources.find((s) => s.id === activeLyricSourceId);
