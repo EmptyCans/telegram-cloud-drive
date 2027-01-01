@@ -551,14 +551,24 @@ export function initEntriesModule(ctx) {
     mkdirBtn.disabled = state.uploading;
     addGroup.push(mkdirBtn);
 
+    const targetScope = folder || { id: "", name: "/" };
+    const hasFilter = !fromTree && Boolean(state.query || state.tag);
+    const scopeOpts = hasFilter
+      ? { query: state.query, tag: state.tag, recursive: state.isRecursiveResults }
+      : { recursive: true };
+    const playlistGroup = [
+      localizedButton("播放全部音频", () => void enqueueAdminFolderAudio(targetScope, { replace: true, ...scopeOpts })),
+      localizedButton("加入播放列表", () => void enqueueAdminFolderAudio(targetScope, { replace: false, ...scopeOpts }))
+    ];
+
     const navGroup = [];
     if (fromTree && (currentFolder() || $("file-view").hidden)) {
       navGroup.push(localizedButton("返回根目录", () => commands.goRoot()));
     }
     navGroup.push(localizedButton("刷新", () => refreshFilesWithFeedback()));
 
-    if (!folder) return joinMenuGroups([addGroup, navGroup]);
-    return joinMenuGroups([addGroup, navGroup, ...buildFolderManageGroups(folder, { onRename: () => renameFolderDialog(folder) })]);
+    if (!folder) return joinMenuGroups([addGroup, playlistGroup, navGroup]);
+    return joinMenuGroups([addGroup, playlistGroup, navGroup, ...buildFolderManageGroups(folder, { onRename: () => renameFolderDialog(folder) })]);
   }
 
   function refreshFilesWithFeedback() {
@@ -1080,19 +1090,21 @@ export function initEntriesModule(ctx) {
     }
   }
 
-  async function fetchAdminFolderAudioEntries(folderId, promptState) {
+  async function fetchAdminFolderAudioEntries(folderId, promptState, { query = "", tag = "", recursive = true } = {}) {
     const collected = [];
     let offset = 0;
     while (true) {
       const params = new URLSearchParams({
-        parent: folderId,
+        parent: folderId || "",
         type: "audio",
-        recursive: "1",
         sort: "name-asc",
         offset: String(offset),
         limit: "200",
         compact: "1"
       });
+      if (recursive) params.set("recursive", "1");
+      if (query) params.set("q", query);
+      if (tag) params.set("tag", tag);
       const res = await api("/api/entries?" + params.toString());
       const batch = Array.isArray(res?.entries) ? res.entries : [];
       collected.push(...batch);
@@ -1116,24 +1128,26 @@ export function initEntriesModule(ctx) {
       if (promptState.prompted && !promptState.keepAll) break;
     }
     return sortTracksNaturallyByPath(collected, {
-      rootFolderId: folderId,
+      rootFolderId: folderId || null,
       folderMap: state.folderIndex
     });
   }
 
-  async function enqueueAdminFolderAudio(folder, { replace = false } = {}) {
+  async function enqueueAdminFolderAudio(folder, { replace = false, query = "", tag = "", recursive = true } = {}) {
     if (folderEnqueueBusy) return;
     folderEnqueueBusy = true;
+    const folderId = folder?.id || "";
+    const folderName = folder?.name || "/";
     let loadingToast = null;
     const toastTimer = setTimeout(() => {
       loadingToast = toasts.show(
-        translate("正在读取「{name}」中的音频…", { name: folder.name }),
+        translate("正在读取「{name}」中的音频…", { name: folderName }),
         { level: "info", duration: 0 }
       );
     }, 350);
     try {
       const promptState = { totalFetched: 0, prompted: false, keepAll: true };
-      const sortedEntries = await fetchAdminFolderAudioEntries(folder.id, promptState);
+      const sortedEntries = await fetchAdminFolderAudioEntries(folderId, promptState, { query, tag, recursive });
       clearTimeout(toastTimer);
       loadingToast?.close();
       loadingToast = null;
@@ -1158,7 +1172,7 @@ export function initEntriesModule(ctx) {
         return;
       }
       const mainText = replace
-        ? translate("开始播放「{name}」中的 {count} 首音频", { name: folder.name, count: res.totalCount })
+        ? translate("开始播放「{name}」中的 {count} 首音频", { name: folderName, count: res.totalCount })
         : translate("已将 {count} 首音频加入播放列表", { count: res.addedCount });
       notice(mainText + skipSuffix, res.skippedClientOnly > 0 ? "info" : "success");
     } catch (error) {

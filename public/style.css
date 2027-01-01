@@ -679,18 +679,18 @@ input[type="checkbox"]:focus-visible { outline: 1.5px solid color-mix(in srgb, v
   box-shadow: var(--shadow-float);
   animation: pop-in 130ms cubic-bezier(0.16, 1, 0.3, 1);
 }
-:is(.ui-select-menu, .action-panel)::-webkit-scrollbar {
+:is(.ui-select-menu, .action-panel, .tcd-playlist-viewport)::-webkit-scrollbar {
   width: 7px;
   height: 7px;
 }
-:is(.ui-select-menu, .action-panel)::-webkit-scrollbar-track {
+:is(.ui-select-menu, .action-panel, .tcd-playlist-viewport)::-webkit-scrollbar-track {
   margin-block: 6px;
 }
-:is(.ui-select-menu, .action-panel)::-webkit-scrollbar-thumb {
+:is(.ui-select-menu, .action-panel, .tcd-playlist-viewport)::-webkit-scrollbar-thumb {
   border-width: 1.5px;
   background-color: rgba(161, 161, 170, 0.45);
 }
-:is(.ui-select-menu, .action-panel)::-webkit-scrollbar-thumb:hover {
+:is(.ui-select-menu, .action-panel, .tcd-playlist-viewport)::-webkit-scrollbar-thumb:hover {
   background-color: rgba(113, 113, 122, 0.72);
 }
 .ui-select-option {
@@ -7347,12 +7347,13 @@ body.is-settings-mode .tcd-mini-player {
 }
 .tcd-playlist-popover:not([hidden]) {
   position: fixed;
-  inset: auto;
-  left: 50%;
+  top: auto;
+  left: 0;
+  right: 0;
   bottom: calc(clamp(14px, 2.4vw, 22px) + 58px);
-  transform: translateX(-50%);
   z-index: 2147483644;
-  margin: 0;
+  margin-block: 0;
+  margin-inline: auto;
   padding: 0;
   width: min(448px, calc(100vw - 24px));
   max-height: min(416px, calc(100dvh - 110px));
@@ -7368,7 +7369,8 @@ body.is-settings-mode .tcd-mini-player {
   animation: pop-in 150ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 .tcd-playlist-popover.is-anchored:not([hidden]) {
-  transform: none;
+  right: auto;
+  margin: 0;
 }
 body.has-diag-drawer .tcd-playlist-popover:not(.is-anchored):not([hidden]) {
   bottom: calc(var(--diag-drawer-h, 360px) + 76px);
@@ -7468,8 +7470,8 @@ body.is-settings-mode .tcd-playlist-popover:not(.is-anchored):not([hidden]) {
 }
 
 .tcd-playlist-viewport {
-  flex: 1 1 auto;
-  min-height: 144px;
+  flex: 0 1 auto;
+  min-height: 0;
   max-height: 336px;
   overflow-y: auto;
   overflow-x: hidden;
@@ -7513,6 +7515,9 @@ body.is-settings-mode .tcd-playlist-popover:not(.is-anchored):not([hidden]) {
   border-bottom: 1px solid var(--border-subtle);
   background: var(--surface);
   transition: background-color 120ms ease;
+}
+.tcd-playlist-row.is-last {
+  border-bottom: 0;
 }
 .tcd-playlist-row:hover {
   background: var(--row-hover);

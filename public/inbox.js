@@ -388,14 +388,15 @@ async function enqueueInboxSingleTrack(item) {
   }
 }
 
-async function enqueueInboxFolderAudio(folder, { replace = false } = {}) {
+async function enqueueInboxFolderAudio(folder, { replace = false, query: filterQuery = "", recursive: useRecursive = true } = {}) {
   const targetCode = folder?.folder_code;
   if (!targetCode || inboxFolderEnqueueBusy) return;
   inboxFolderEnqueueBusy = true;
+  const folderName = folder?.name || "/";
   let loadingToast = null;
   const toastTimer = setTimeout(() => {
     loadingToast = toasts.show(
-      translate("正在读取「{name}」中的音频…", { name: folder.name }),
+      translate("正在读取「{name}」中的音频…", { name: folderName }),
       { level: "info", duration: 0 }
     );
   }, 350);
@@ -406,11 +407,12 @@ async function enqueueInboxFolderAudio(folder, { replace = false } = {}) {
     while (true) {
       const resp = await request(folderQuery({
         type: "audio",
-        recursive: "1",
         sort: "name-asc",
         offset: String(offset),
         limit: "200",
-        tree: "0"
+        tree: "0",
+        ...(useRecursive ? { recursive: "1" } : {}),
+        ...(filterQuery ? { q: filterQuery } : {})
       }, targetCode));
       const data = await resp.json();
       const batch = Array.isArray(data?.entries) ? data.entries : [];
@@ -457,7 +459,7 @@ async function enqueueInboxFolderAudio(folder, { replace = false } = {}) {
       return;
     }
     const mainText = replace
-      ? translate("开始播放「{name}」中的 {count} 首音频", { name: folder.name, count: res.totalCount })
+      ? translate("开始播放「{name}」中的 {count} 首音频", { name: folderName, count: res.totalCount })
       : translate("已将 {count} 首音频加入播放列表", { count: res.addedCount });
     toasts.show(mainText + skipSuffix, { level: res.skippedClientOnly > 0 ? "info" : "success" });
   } catch (error) {
@@ -1265,6 +1267,22 @@ function buildBlankAreaContextItems({ fromTree = false } = {}) {
       void createInboxFolder(targetCode, fromTree ? rootFolderName : $("inbox-title")?.textContent?.trim())
     ));
   }
+  const playlistGroup = !isImageHost
+    ? (() => {
+        const targetFolder = {
+          id: fromTree ? (sharedRootId || null) : (currentFolderId || null),
+          folder_code: targetCode,
+          name: fromTree ? (rootFolderName || "/") : ($("inbox-title")?.textContent?.trim() || "/")
+        };
+        const scopeOpts = !fromTree && query
+          ? { query, recursive: isRecursiveResults }
+          : { recursive: true };
+        return [
+          localizedButton("播放全部音频", () => void enqueueInboxFolderAudio(targetFolder, { replace: true, ...scopeOpts })),
+          localizedButton("加入播放列表", () => void enqueueInboxFolderAudio(targetFolder, { replace: false, ...scopeOpts }))
+        ];
+      })()
+    : [];
   const navGroup = [];
   if (fromTree && !isAtSharedRoot && rootFolderCode) {
     navGroup.push(localizedButton("返回根目录", () => {
@@ -1278,7 +1296,7 @@ function buildBlankAreaContextItems({ fromTree = false } = {}) {
         void copyTextSafely(url, (msg) => toasts.show(msg), "已复制公开链接", translate);
       })]
     : [];
-  return joinMenuGroups([addGroup, navGroup, shareGroup]);
+  return joinMenuGroups([addGroup, playlistGroup, navGroup, shareGroup]);
 }
 
 document.addEventListener("click", event => {

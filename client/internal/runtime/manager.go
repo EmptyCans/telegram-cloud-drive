@@ -427,8 +427,23 @@ func (m *Manager) pushRuntimeToWebServer() {
 	}
 }
 
+// desktopInternalPreferredPorts pins WebView2 to a stable loopback origin across
+// desktop restarts so browser localStorage (audio playlist, media resume progress,
+// language, layout preferences) survives app restarts instead of being reset by
+// an ephemeral port. Falls back cleanly if a port is occupied.
+var desktopInternalPreferredPorts = []int{38788, 38789, 38790, 38791}
+
+func listenDesktopInternal() (net.Listener, error) {
+	for _, port := range desktopInternalPreferredPorts {
+		if ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port)); err == nil {
+			return ln, nil
+		}
+	}
+	return net.Listen("tcp", "127.0.0.1:0")
+}
+
 func (m *Manager) startInternalServer() error {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := listenDesktopInternal()
 	if err != nil {
 		return fmt.Errorf("bind internal desktop server: %w", err)
 	}

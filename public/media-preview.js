@@ -765,7 +765,8 @@ export function createMediaPreview(dialog, {
       const row = document.createElement("div");
       row.className = "tcd-playlist-row"
         + (isActive ? " is-active" : "")
-        + (isActive && playingNow ? " is-playing" : "");
+        + (isActive && playingNow ? " is-playing" : "")
+        + (i === list.length - 1 ? " is-last" : "");
       row.style.top = `${i * PLAYLIST_ROW_HEIGHT}px`;
       row.dataset.trackId = track.id;
 
@@ -1897,6 +1898,9 @@ export function createMediaPreview(dialog, {
         status.textContent = "";
         content.append(sess.player.element);
         syncActiveAudioDeckPlaylistUI();
+        if (sess.kind === "audio") {
+          persistPlaylistNow();
+        }
         return;
       }
       if (isDocumentPreview(type) || isRichMedia) {
@@ -2122,7 +2126,7 @@ export function createMediaPreview(dialog, {
     if (playlistUi.root.contains(event.target)) return;
     if (event.target?.closest?.(".tcd-queue-toggle-btn, .tcd-mini-queue-btn")) return;
     setPlaylistOpen(false);
-  });
+  }, true);
 
   document.addEventListener("keydown", (event) => {
     if (playlistOpen && event.key === "Escape") {
@@ -2138,6 +2142,12 @@ export function createMediaPreview(dialog, {
       renderVirtualPlaylistRows(false);
     }
   });
+
+  const flushPersistOnUnload = () => {
+    if (persistTimer) persistPlaylistNow();
+  };
+  window.addEventListener("pagehide", flushPersistOnUnload);
+  window.addEventListener("beforeunload", flushPersistOnUnload);
 
   function navigateByArrow(key) {
     const isPrev = key === "ArrowLeft";

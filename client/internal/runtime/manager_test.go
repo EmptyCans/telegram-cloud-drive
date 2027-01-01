@@ -386,3 +386,43 @@ func TestMTProtoAutoReconnectAndUnexpectedExitRecovery(t *testing.T) {
 		t.Fatalf("expected auto-reconnect after unexpected exit (attempts >= 4), got %d", attempts.Load())
 	}
 }
+
+func TestDesktopInternalOriginStableAcrossRestartsAndFallbackOnConflict(t *testing.T) {
+	startDesktop := func(t *testing.T) *Manager {
+		t.Helper()
+		dir := t.TempDir()
+		mgr, err := NewManager(Options{
+			ConfigPath:     filepath.Join(dir, "config.toml"),
+			DesktopApp:     true,
+			CloudOnly:      true,
+			ListenOverride: "127.0.0.1:0",
+		})
+		if err != nil {
+			t.Fatalf("NewManager failed: %v", err)
+		}
+		if err := mgr.Start(context.Background()); err != nil {
+			t.Fatalf("Start failed: %v", err)
+		}
+		return mgr
+	}
+
+	// 1. Sequential restarts must bind the exact same loopback origin so WebView2 localStorage persists.
+	m1 := startDesktop(t)
+	origin1 := m1.InternalOrigin()
+	_ = m1.Close()
+
+	m2 := startDesktop(t)
+	defer m2.Close()
+	origin2 := m2.InternalOrigin()
+	if origin1 == "" || origin1 != origin2 {
+		t.Fatalf("expected stable desktop internal origin across restarts, got %q then %q", origin1, origin2)
+	}
+
+	// 2. A concurrent second instance must gracefully fall back to another loopback port without error.
+	m3 := startDesktop(t)
+	defer m3.Close()
+	origin3 := m3.InternalOrigin()
+	if origin3 == "" || origin3 == origin2 {
+		t.Fatalf("expected fallback origin when primary port is occupied, got %q (same as %q)", origin3, origin2)
+	}
+}
