@@ -7160,8 +7160,8 @@ body.is-resizing-diag .diag-resize-handle::after {
 body.has-diag-drawer .tcd-mini-player {
   bottom: calc(var(--diag-drawer-h, 360px) + 18px);
 }
-body.is-settings-mode .tcd-mini-player {
-  bottom: 78px;
+body.is-settings-mode:not(.has-diag-drawer):has(#settings-save-dock:not([hidden])) .tcd-mini-player {
+  bottom: 84px;
 }
 .tcd-mini-lead {
   flex: 1 1 auto;
@@ -7375,8 +7375,8 @@ body.is-settings-mode .tcd-mini-player {
 body.has-diag-drawer .tcd-playlist-popover:not(.is-anchored):not([hidden]) {
   bottom: calc(var(--diag-drawer-h, 360px) + 76px);
 }
-body.is-settings-mode .tcd-playlist-popover:not(.is-anchored):not([hidden]) {
-  bottom: 136px;
+body.is-settings-mode:not(.has-diag-drawer):has(#settings-save-dock:not([hidden])) .tcd-playlist-popover:not(.is-anchored):not([hidden]) {
+  bottom: 142px;
 }
 
 .tcd-playlist-head {

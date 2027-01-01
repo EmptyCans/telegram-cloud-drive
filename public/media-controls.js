@@ -2851,6 +2851,7 @@ export function createAudioPlayer(src, {
   fileSize = 0,
   isLocalMode = false,
   mediaKey = "",
+  resumeProgress = true,
   mediaMeta = null,
   coverUrl = "",
   authHeaders = null,
@@ -3523,11 +3524,15 @@ export function createAudioPlayer(src, {
   audio.addEventListener("loadedmetadata", () => {
     if (!resumeChecked) {
       resumeChecked = true;
-      const savedSec = readMediaProgress(mediaKey, audio.duration);
-      if (savedSec !== null) {
-        suppressSaveUntil = performance.now() + 450;
-        try { audio.currentTime = savedSec; } catch {}
-        showResumePill(savedSec);
+      if (resumeProgress) {
+        const savedSec = readMediaProgress(mediaKey, audio.duration);
+        if (savedSec !== null) {
+          suppressSaveUntil = performance.now() + 450;
+          try { audio.currentTime = savedSec; } catch {}
+          showResumePill(savedSec);
+        }
+      } else if (mediaKey) {
+        removeMediaProgress(mediaKey);
       }
     }
     syncTimeUI();

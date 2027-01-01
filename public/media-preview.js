@@ -1377,7 +1377,7 @@ export function createMediaPreview(dialog, {
     }, 280);
   }
 
-  async function createRichMediaSession(item, type, playlistSnapshot, playlistPosition, controller, { autoPlay = false } = {}) {
+  async function createRichMediaSession(item, type, playlistSnapshot, playlistPosition, controller, { autoPlay = false, resumeProgress = true } = {}) {
     const kind = type.startsWith("video/") ? "video" : "audio";
     const sidecarsPromise = typeof resolveSidecars === "function"
       ? Promise.resolve().then(() => resolveSidecars(item, controller.signal)).catch(() => [])
@@ -1484,6 +1484,7 @@ export function createMediaPreview(dialog, {
         })
       : createAudioPlayer(resolved.src, {
           ...commonOpts,
+          resumeProgress,
           coverUrl: resolved?.coverUrl || "",
           inMemoryBlob: resolved?.inMemoryBlob || null,
           downloadUrl: resolved?.downloadUrl || "",
@@ -1549,7 +1550,7 @@ export function createMediaPreview(dialog, {
     return sess;
   }
 
-  async function loadTrackIntoBackgroundAudio(track, { autoPlay = true } = {}) {
+  async function loadTrackIntoBackgroundAudio(track, { autoPlay = true, resumeProgress = false } = {}) {
     if (!track || typeof resolveMediaSource !== "function") return false;
     const type = previewType(track) || track.mime || "audio/mpeg";
     bgSwitchController?.abort();
@@ -1562,7 +1563,7 @@ export function createMediaPreview(dialog, {
         items.slice(),
         index,
         controller,
-        { autoPlay }
+        { autoPlay, resumeProgress }
       );
       if (!nextSess || controller.signal.aborted) {
         destroySession(nextSess);
@@ -1586,7 +1587,7 @@ export function createMediaPreview(dialog, {
     }
   }
 
-  async function loadTrackIntoForegroundAudio(track, { autoPlay = true } = {}) {
+  async function loadTrackIntoForegroundAudio(track, { autoPlay = true, resumeProgress = false } = {}) {
     if (!track || typeof resolveMediaSource !== "function") return false;
     const type = previewType(track) || track.mime || "audio/mpeg";
     const foundInItems = items.findIndex((entry) => entry.item.id === track.id);
@@ -1605,7 +1606,7 @@ export function createMediaPreview(dialog, {
     renderDetails(track);
     localizeValue(status, () => translate("正在加载预览…"));
 
-    const sess = await createRichMediaSession(track, type, items.slice(), index, controller, { autoPlay });
+    const sess = await createRichMediaSession(track, type, items.slice(), index, controller, { autoPlay, resumeProgress });
     if (!sess || controller.signal.aborted || !dialog.open) {
       destroySession(sess);
       return false;
@@ -1625,7 +1626,7 @@ export function createMediaPreview(dialog, {
   async function materializeHydratedAndPlay() {
     const curTrack = playlist.getState().currentTrack;
     if (!curTrack) return;
-    await loadTrackIntoBackgroundAudio(curTrack, { autoPlay: true });
+    await loadTrackIntoBackgroundAudio(curTrack, { autoPlay: true, resumeProgress: true });
   }
 
   async function activatePlaylistTrack(trackId) {
