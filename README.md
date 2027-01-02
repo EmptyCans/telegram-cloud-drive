@@ -1,4 +1,4 @@
-# Telegram Cloud Drive
+# fy-hub
 
 基于 **Cloudflare Workers + D1 + KV + Telegram** 的轻量个人云盘，采用 **「云端轻量网页 + 本地桌面/命令行客户端」双端协同架构**：
 
@@ -94,6 +94,6 @@ go -C client test ./...
 - [PRODUCT.md](PRODUCT.md)：产品定位、受众边界与能力约束说明
 - [DESIGN.md](DESIGN.md)：Mineral Ledger 视觉设计系统规范
 
-## 许可证
+## 许可证与致谢
 
-本项目使用 [MIT License](LICENSE)。项目参考了 [AndySkaura/mifun-storage](https://github.com/AndySkaura/mifun-storage) 的 Telegram 频道存储思路，并为 Cloudflare Workers 及本地 MTProto 客户端实现了独立的数据库、同步协议与接口。
+本项目使用 [MIT License](LICENSE)。项目早期衍生自 [innboom/telegram-cloud-drive](https://github.com/innboom/telegram-cloud-drive)（参考了 [AndySkaura/mifun-storage](https://github.com/AndySkaura/mifun-storage) 的 Telegram 频道存储思路），现已作为独立项目演进为 Cloudflare Workers 云端与本地 Go/Wails MTProto 客户端双端协同架构。
