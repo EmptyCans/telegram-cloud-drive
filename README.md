@@ -96,4 +96,4 @@ go -C client test ./...
 
 ## 许可证与致谢
 
-本项目使用 [MIT License](LICENSE)。项目早期衍生自 [innboom/telegram-cloud-drive](https://github.com/innboom/telegram-cloud-drive)（参考了 [AndySkaura/mifun-storage](https://github.com/AndySkaura/mifun-storage) 的 Telegram 频道存储思路），现已作为独立项目演进为 Cloudflare Workers 云端与本地 Go/Wails MTProto 客户端双端协同架构。
+本项目采用 [Apache License 2.0](LICENSE) 开源许可协议分发（上游衍生版权声明见 [NOTICE](NOTICE)）。项目早期衍生自 [innboom/telegram-cloud-drive](https://github.com/innboom/telegram-cloud-drive)（MIT License，参考了 [AndySkaura/mifun-storage](https://github.com/AndySkaura/mifun-storage) 的 Telegram 频道存储思路），现已作为独立项目演进为 Cloudflare Workers 云端与本地 Go/Wails MTProto 客户端双端协同架构。

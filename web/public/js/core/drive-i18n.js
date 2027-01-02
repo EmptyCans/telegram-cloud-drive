@@ -131,7 +131,7 @@ const messages = new Map([
   ["公开分享",["Public shares","공개 공유","公開共有"]],
   ["正在加载公开分享…",["Loading public shares…","공개 공유를 불러오는 중…","公開共有を読み込んでいます…"]],
   ["加载更多",["Load more","더 보기","もっと見る"]],
-  ["Telegram Cloud Drive · MIT 许可证",["Telegram Cloud Drive · MIT License","Telegram Cloud Drive · MIT 라이선스","Telegram Cloud Drive · MIT ライセンス"]],
+  ["fy-hub · Apache-2.0 许可证",["fy-hub · Apache-2.0 License","fy-hub · Apache-2.0 라이선스","fy-hub · Apache-2.0 ライセンス"]],
   ["目标目录",["Destination folder","대상 폴더","移動先フォルダー"]],
   ["取消",["Cancel","취소","キャンセル"]],
   ["移动",["Move","이동","移動"]],
