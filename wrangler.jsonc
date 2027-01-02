@@ -1,14 +1,14 @@
 {
   "name": "telegram-cloud-drive",
-  "main": "src/worker.js",
+  "main": "server/src/worker.js",
   "compatibility_date": "2026-04-21",
   "build": {
     "command": "npm run build:preview",
-    "watch_dir": "src"
+    "watch_dir": "web/bundle-src"
   },
   "assets": {
     "binding": "ASSETS",
-    "directory": "./public",
+    "directory": "./web/public",
     "run_worker_first": [
       "/api/*",
       "/f/*",
@@ -26,7 +26,7 @@
   "d1_databases": [
     {
       "binding": "DB",
-      "migrations_dir": "migrations"
+      "migrations_dir": "server/migrations"
     }
   ],
   "triggers": {

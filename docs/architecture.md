@@ -27,7 +27,7 @@ flowchart LR
   BotB <--> Channel
 ```
 
-前端采用原生 HTML、CSS 与 JavaScript ES Modules，无 React/Vue 等运行时框架，云端管理端与本地桌面端共用同一套 `public/` 页面资源；仅离线文档与工作簿渲染器通过 `esbuild` 打包输出至 `public/renderers/`。`wrangler.jsonc` 将 `/api/*`、`/s/*`、`/i/*`、`/f/*` 及 `/dav`、`/dav/*` 优先路由给 Worker，其余静态资源直接由 Workers Static Assets 分发。
+前端采用原生 HTML、CSS 与 JavaScript ES Modules，无 React/Vue 等运行时框架，云端管理端与本地桌面端共用同一套 `web/public/` 页面资源；仅离线文档与工作簿渲染器（`web/bundle-src/`）通过 `esbuild` 打包输出至 `web/public/renderers/`。`wrangler.jsonc` 将 `/api/*`、`/s/*`、`/i/*`、`/f/*` 及 `/dav`、`/dav/*` 优先路由给 Worker，其余静态资源直接由 Workers Static Assets 分发。
 
 > 云端网页与本地客户端的逐项能力差异、技术成因及可抹平边界，见根目录 [README.md · 云端网页 vs 本地客户端功能差异](../README.md#云端网页-vs-本地客户端功能差异)。
 
@@ -35,15 +35,16 @@ flowchart LR
 
 | 路径 | 职责 |
 | --- | --- |
-| `migrations/` | 云端 D1 标准 SQL 迁移目录（幂等基线 `0001_baseline_schema.sql` 及后续增量迁移） |
-| `src/worker.js` | 云端鉴权、空库自愈兜底、文件/目录/分享/图床/凭证路由、`/api/sync` 与 `/api/entries/register` 同步协议、Bot A 代理 |
-| `src/webdav.js` | 云端 `/dav` WebDAV 协议实现（Basic / Bearer 鉴权、`PROPFIND` / `GET` / `PUT` / `MKCOL` / `MOVE` / `COPY` / `DELETE` / `LOCK` / `UNLOCK`） |
-| `src/document-renderers.js`、`src/workbook-*.js` | 离线文档与工作簿预览渲染器（Marked、DOMPurify、docx-preview、read-excel-file、JSZip），由 `npm run build:preview` 打包 |
-| `public/index.html`、`public/home.js` | 公开分享首页 |
-| `public/admin.html`、`public/app.js`、`public/modules/*.js` | 统一管理控制台（兼容云端管理端与本地客户端模式；按 `admin-context` / `entries` / `transfer-queue` / `links` / `tokens` / `local-settings` / `deep-link` 领域模块化组织） |
-| `public/inbox.html`、`public/inbox.js` | 公开目录浏览、目录树与访客上传收件箱 |
-| `public/html-preview.html`、`public/html-preview.js`、`public/media-types.js` | 独立与嵌入式多格式在线预览及本地流媒体直连播放 |
-| `public/media-covers.js`、`public/drive-i18n.js`、`public/ui-feedback.js` | 缩略图懒加载、中/英/韩/日四语本地化、通用弹窗/吐司/自定义右键菜单 |
+| `server/migrations/` | 云端 D1 标准 SQL 迁移目录（幂等基线 `0001_baseline_schema.sql` 及后续增量迁移） |
+| `server/src/worker.js` | 云端鉴权、空库自愈兜底、文件/目录/分享/图床/凭证路由、`/api/sync` 与 `/api/entries/register` 同步协议、Bot A 代理 |
+| `server/src/webdav.js` | 云端 `/dav` WebDAV 协议实现（Basic / Bearer 鉴权、`PROPFIND` / `GET` / `PUT` / `MKCOL` / `MOVE` / `COPY` / `DELETE` / `LOCK` / `UNLOCK`） |
+| `server/test/` | 云端控制面、同步协议、媒体元数据与 WebDAV 集成测试 |
+| `web/bundle-src/` | 离线文档与工作簿预览渲染器源码（Marked、DOMPurify、docx-preview、read-excel-file、JSZip），由 `npm run build:preview` 打包 |
+| `web/public/index.html`、`web/public/js/pages/home.js` | 公开分享首页 |
+| `web/public/admin.html`、`web/public/js/pages/app.js`、`web/public/js/admin/*.js` | 统一管理控制台（兼容云端管理端与本地客户端模式；按 `admin-context` / `entries` / `transfer-queue` / `links` / `tokens` / `local-settings` / `deep-link` 领域模块化组织） |
+| `web/public/inbox.html`、`web/public/js/pages/inbox.js` | 公开目录浏览、目录树与访客上传收件箱 |
+| `web/public/html-preview.html`、`web/public/js/pages/html-preview.js`、`web/public/js/media/*.js` | 独立与嵌入式多格式在线预览、播放列表、歌词字幕轨道及本地流媒体直连播放 |
+| `web/public/js/core/*.js` | 中/英/韩/日四语本地化、诊断控制台、上传组件、图床外链与通用弹窗/吐司/自定义右键菜单 |
 | `client/cmd/tcd-desktop/` | Wails v3 + WebView2 原生 Windows 桌面端入口（系统托盘、单实例、刷新快捷键、禁原生右键菜单、日志轮转） |
 | `client/cmd/tcd-client/` | 无界面本地守护进程与命令行工具（`serve` / `sync` / `ls` / `mkdir` / `status` / `bind-channel` / `upload` / `download` / `rm`） |
 | `client/internal/config/` | `config.toml` 便携/AppData 自动发现、校验、热重载克隆与原子持久化 |

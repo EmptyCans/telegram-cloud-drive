@@ -3,8 +3,8 @@ node_modules/
 .dev.vars*
 !.dev.vars.example
 .env*
-/public/document-renderers.js
-/public/renderers/
+/web/public/document-renderers.js
+/web/public/renderers/
 client/config.toml
 client/data/
 client/*.db

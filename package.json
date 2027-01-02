@@ -7,7 +7,7 @@
     "deploy": "wrangler deploy",
     "db:migrate:local": "wrangler d1 migrations apply DB --local",
     "db:migrate:remote": "wrangler d1 migrations apply DB --remote",
-    "build:preview": "node -e \"import('node:fs').then(fs=>fs.rmSync('public/renderers',{recursive:true,force:true}))\" && esbuild src/document-renderers.js --bundle --splitting --format=esm --platform=browser --minify --legal-comments=eof --outdir=public --entry-names=[name] --chunk-names=renderers/[name]-[hash]",
+    "build:preview": "node -e \"import('node:fs').then(fs=>fs.rmSync('web/public/renderers',{recursive:true,force:true}))\" && esbuild web/bundle-src/document-renderers.js --bundle --splitting --format=esm --platform=browser --minify --legal-comments=eof --outdir=web/public --entry-names=[name] --chunk-names=renderers/[name]-[hash]",
     "check": "node scripts/check.mjs",
     "test": "vitest run",
     "test:watch": "vitest"

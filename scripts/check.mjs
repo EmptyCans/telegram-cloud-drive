@@ -28,12 +28,14 @@ function rel(filePath) {
   return path.relative(repoRoot, filePath).replaceAll("\\", "/");
 }
 
-// 1. Syntax check across src/, public/ (excluding generated public/renderers/), test/, scripts/
-const excluded = new Set([path.join(repoRoot, "public", "renderers")]);
+// 1. Syntax check across server/src/, web/bundle-src/, web/public/ (excluding generated renderers), server/test/, scripts/
+const excluded = new Set([path.join(repoRoot, "web", "public", "renderers")]);
+const generatedFiles = new Set([path.join(repoRoot, "web", "public", "document-renderers.js")]);
 const jsFiles = [
-  ...collectJsFiles(path.join(repoRoot, "src"), excluded),
-  ...collectJsFiles(path.join(repoRoot, "public"), excluded),
-  ...collectJsFiles(path.join(repoRoot, "test"), excluded),
+  ...collectJsFiles(path.join(repoRoot, "server", "src"), excluded),
+  ...collectJsFiles(path.join(repoRoot, "web", "bundle-src"), excluded),
+  ...collectJsFiles(path.join(repoRoot, "web", "public"), excluded).filter((f) => !generatedFiles.has(f)),
+  ...collectJsFiles(path.join(repoRoot, "server", "test"), excluded),
   ...collectJsFiles(path.join(repoRoot, "scripts"), excluded)
 ];
 
@@ -47,8 +49,19 @@ await Promise.all(
   })
 );
 
+for (const file of jsFiles) {
+  const src = fs.readFileSync(file, "utf8");
+  const dir = path.dirname(file);
+  for (const m of src.matchAll(/^\s*import\s+(?:[\s\S]*?\s+from\s+)?["'](\.\.?\/[^"']+)["']/gm)) {
+    const resolved = path.resolve(dir, m[1]);
+    if (!fs.existsSync(resolved)) {
+      throw new Error(`${rel(file)}: relative import '${m[1]}' does not exist at ${rel(resolved)}`);
+    }
+  }
+}
+
 // 2. HTML importmap, modulepreload & stylesheet integrity + cross-page ?v= version parity
-const publicDir = path.join(repoRoot, "public");
+const publicDir = path.join(repoRoot, "web", "public");
 const htmlFiles = fs
   .readdirSync(publicDir)
   .filter((name) => name.endsWith(".html"))
@@ -63,7 +76,7 @@ function assertPublicAssetExists(htmlName, assetUrl) {
   const cleanPath = assetUrl.split("?")[0].replace(/^\/+/, "");
   const diskPath = path.join(publicDir, cleanPath);
   if (!fs.existsSync(diskPath)) {
-    throw new Error(`${htmlName}: referenced asset '${assetUrl}' does not exist at public/${cleanPath}`);
+    throw new Error(`${htmlName}: referenced asset '${assetUrl}' does not exist at web/public/${cleanPath}`);
   }
 }
 
@@ -129,9 +142,9 @@ for (const htmlFile of htmlFiles) {
 }
 
 // 3. Frontend module architecture boundary & state/commands contract check
-const modulesDir = path.join(publicDir, "modules");
+const modulesDir = path.join(publicDir, "js", "admin");
 const moduleFiles = collectJsFiles(modulesDir);
-const adminFiles = [path.join(publicDir, "app.js"), ...moduleFiles];
+const adminFiles = [path.join(publicDir, "js", "pages", "app.js"), ...moduleFiles];
 
 for (const modFile of moduleFiles) {
   const modName = path.basename(modFile);
@@ -179,11 +192,11 @@ for (const { file, name } of calledCommands) {
 }
 
 // 4. i18n dictionary integrity check (no duplicate keys & valid 3-locale translation tuples)
-const i18nPath = path.join(publicDir, "drive-i18n.js");
+const i18nPath = path.join(publicDir, "js", "core", "drive-i18n.js");
 const i18nSrc = fs.readFileSync(i18nPath, "utf8");
 const i18nMapBody = i18nSrc.match(/const messages = new Map\(\[([\s\S]*?)\n\]\);/)?.[1] ?? "";
 if (!i18nMapBody) {
-  throw new Error("public/drive-i18n.js: could not locate 'const messages = new Map([...])'");
+  throw new Error("web/public/js/core/drive-i18n.js: could not locate 'const messages = new Map([...])'");
 }
 const seenI18nKeys = new Set();
 const duplicateI18nKeys = [];
@@ -193,7 +206,7 @@ for (const m of i18nMapBody.matchAll(/^\s*\[("(?:\.|[^"\\])*")\s*,\s*\[/gm)) {
   seenI18nKeys.add(key);
 }
 if (duplicateI18nKeys.length > 0) {
-  throw new Error(`public/drive-i18n.js contains duplicate keys: ${duplicateI18nKeys.join(", ")}`);
+  throw new Error(`web/public/js/core/drive-i18n.js contains duplicate keys: ${duplicateI18nKeys.join(", ")}`);
 }
 
 console.log(

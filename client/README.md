@@ -22,15 +22,15 @@
 # 一键构建内嵌最新前端资源的单文件桌面客户端 + CLI（输出到 client/bin/）
 .\client\build-desktop.ps1
 
-# 仅编译桌面客户端（无控制台黑框，内嵌 public/）
+# 仅编译桌面客户端（无控制台黑框，内嵌 web/public/）
 .\client\build-desktop.ps1 -DesktopOnly
 
-# 开发期直接复用仓库 public/ 快速编译（修改 public/ 后桌面端 F5 即生效）
+# 开发期直接复用仓库 web/public/ 快速编译（修改 web/public/ 后桌面端 F5 即生效）
 go -C client build -ldflags "-H=windowsgui" -o bin/tcd-desktop.exe ./cmd/tcd-desktop
 go -C client build -o bin/tcd-client.exe ./cmd/tcd-client
 ```
 
-> **资源加载优先级**：运行时优先自动加载仓库/同级的 `public/` 目录（便于前端热调）；将 `tcd-desktop.exe` 复制到任意独立目录运行时，自动使用编译时 `-tags embed_public` 嵌入的前端资源。
+> **资源加载优先级**：运行时优先自动加载仓库 `web/public/`（或同级 `public/`）目录（便于前端热调）；将 `tcd-desktop.exe` 复制到任意独立目录运行时，自动使用编译时 `-tags embed_public` 嵌入的前端资源。
 
 ## 2. 桌面客户端首次配置
 

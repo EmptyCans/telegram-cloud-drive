@@ -313,15 +313,28 @@ func resolveWebAssets(cfg *config.Config, explicitDir string) (fs.FS, string) {
 		candidates = append(candidates, explicitDir)
 	}
 	if cwd, err := os.Getwd(); err == nil {
-		candidates = append(candidates, filepath.Join(cwd, "public"), filepath.Join(cwd, "..", "public"))
+		candidates = append(candidates,
+			filepath.Join(cwd, "web", "public"),
+			filepath.Join(cwd, "..", "web", "public"),
+			filepath.Join(cwd, "public"),
+			filepath.Join(cwd, "..", "public"),
+		)
 	}
 	if cfg != nil && cfg.ConfigPath != "" {
 		cfgDir := filepath.Dir(cfg.ConfigPath)
-		candidates = append(candidates, filepath.Join(cfgDir, "public"), filepath.Join(cfgDir, "..", "public"))
+		candidates = append(candidates,
+			filepath.Join(cfgDir, "web", "public"),
+			filepath.Join(cfgDir, "..", "web", "public"),
+			filepath.Join(cfgDir, "public"),
+			filepath.Join(cfgDir, "..", "public"),
+		)
 	}
 	if exe, err := os.Executable(); err == nil {
 		exeDir := filepath.Dir(exe)
 		candidates = append(candidates,
+			filepath.Join(exeDir, "web", "public"),
+			filepath.Join(exeDir, "..", "web", "public"),
+			filepath.Join(exeDir, "..", "..", "web", "public"),
 			filepath.Join(exeDir, "public"),
 			filepath.Join(exeDir, "..", "public"),
 			filepath.Join(exeDir, "..", "..", "public"),

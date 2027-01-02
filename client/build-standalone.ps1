@@ -12,8 +12,8 @@ try {
 
   $embedDir = Join-Path $repoRoot "client/internal/webui/embedded_public"
   if (Test-Path $embedDir) { Remove-Item -Recurse -Force $embedDir }
-  Write-Host "2/3 Copying public/ assets for single-binary embed..."
-  Copy-Item -Recurse -Force (Join-Path $repoRoot "public") $embedDir
+  Write-Host "2/3 Copying web/public/ assets for single-binary embed..."
+  Copy-Item -Recurse -Force (Join-Path $repoRoot "web/public") $embedDir
 
   Write-Host "3/3 Compiling standalone tcd-client (-tags embed_public)..."
   $outPath = if ([System.IO.Path]::IsPathRooted($Out)) { $Out } else { Join-Path $repoRoot $Out }

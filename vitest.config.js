@@ -3,7 +3,7 @@ import { cloudflareTest, readD1Migrations } from "@cloudflare/vitest-plugin";
 import { defineConfig } from "vitest/config";
 
 export default defineConfig(async () => {
-  const migrationsPath = path.join(import.meta.dirname, "migrations");
+  const migrationsPath = path.join(import.meta.dirname, "server", "migrations");
   const migrations = await readD1Migrations(migrationsPath);
 
   return {
@@ -23,8 +23,8 @@ export default defineConfig(async () => {
       })
     ],
     test: {
-      include: ["test/**/*.spec.js"],
-      setupFiles: ["./test/setup.js"]
+      include: ["server/test/**/*.spec.js"],
+      setupFiles: ["./server/test/setup.js"]
     }
   };
 });
